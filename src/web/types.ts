@@ -35,6 +35,14 @@ export type SessionState =
  */
 export type ConnectionState =
   | { status: "loading" }
-  | { status: "disconnected" }
   | { status: "connected"; session: SessionState }
+  | { status: "disconnected" }
   | { status: "error"; detail: ErrorDetail };
+
+/**
+ * Content screens reachable from the application shell's navigation
+ * (design task 2.1). The settings hub is not a screen: its entry is part
+ * of the shell's secondary navigation and it renders in place of the
+ * active screen (task 1.4).
+ */
+export type NavScreen = "articles" | "drafts" | "published" | "sites" | "help";

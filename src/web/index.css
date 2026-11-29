@@ -4,6 +4,7 @@
  * until later UI tasks migrate them to the tokens. */
 @import "./theme/tokens.css";
 @import "./components/settings.css";
+@import "./components/shell.css";
 
 * {
   box-sizing: border-box;
