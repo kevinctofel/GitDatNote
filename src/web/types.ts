@@ -46,3 +46,33 @@ export type ConnectionState =
  * active screen (task 1.4).
  */
 export type NavScreen = "articles" | "drafts" | "published" | "sites" | "help";
+
+/**
+ * Privileged screens (design task 2.3, §5.1 "Not connected"): content
+ * screens that require a live connected session. While the session is
+ * loading, disconnected, or in error, the shell must not expose these
+ * screens as reachable — only Help, the Settings entry, and the Connect
+ * GitHub action remain.
+ */
+export const PRIVILEGED_SCREENS: ReadonlySet<NavScreen> = new Set<NavScreen>([
+  "articles",
+  "drafts",
+  "published",
+  "sites",
+]);
+
+/**
+ * Navigation gate (task 2.3): a content screen is reachable only with a
+ * live connected session; Help and the Settings entry are always
+ * reachable.
+ */
+export function canNavigateTo(
+  screen: NavScreen | "settings",
+  connection: ConnectionState,
+): boolean {
+  return (
+    connection.status === "connected" ||
+    screen === "settings" ||
+    !PRIVILEGED_SCREENS.has(screen)
+  );
+}

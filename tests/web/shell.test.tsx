@@ -20,6 +20,7 @@ import { act } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ApiError } from "../../src/web/api";
 import type { ApiClient, ErrorDetail, SessionOutcome, SessionState } from "../../src/web/api";
+import { canNavigateTo, PRIVILEGED_SCREENS, type ConnectionState } from "../../src/web/types";
 import { App } from "../../src/web/App";
 import { ThemeProvider } from "../../src/web/theme/theme-provider";
 import { flush, mount } from "./test-utils";
@@ -450,18 +451,23 @@ describe("app shell — mobile layout (< 640px)", () => {
 });
 
 describe("app shell — disconnected and error states", () => {
-  it("shows 'Not signed in' in the user area and keeps connect reachable", async () => {
+  it("a 401/disconnected session exposes no privileged navigation and a prominent Connect action", async () => {
     const { host, unmount } = await renderAt(1024, makeClient({ state: DISCONNECTED_SESSION }));
     try {
       expect(host.textContent).toContain("Not signed in");
       expect(host.textContent).not.toContain("Signed in as");
+      // No privileged screens or controls are reachable while signed out.
+      for (const label of ["Articles", "Drafts", "Published", "Sites"]) {
+        expect(buttonByText(host, label)).toBeUndefined();
+      }
+      // The prominent, keyboard-accessible Connect GitHub action.
+      const connect = host.querySelector(".shell-connect-action")!;
+      expect(connect).not.toBeNull();
+      expect(connect.textContent).toContain("Connect GitHub");
+      // Useful settings access is preserved while signed out.
+      expect(buttonByText(host, "Settings")).toBeDefined();
+      expect(buttonByText(host, "Help")).toBeDefined();
       // The disconnected view still offers GitHub connect.
-      expect(buttonByText(host, "Connect GitHub")).toBeDefined();
-      // Primary nav is operable: the placeholder offers its own connect action.
-      await act(async () => {
-        buttonByText(host, "Articles")!.click();
-      });
-      expect(headingWith(host, "Articles")).toBe(true);
       expect(buttonByText(host, "Connect GitHub")).toBeDefined();
     } finally {
       unmount();
@@ -484,6 +490,12 @@ describe("app shell — disconnected and error states", () => {
       expect(host.textContent).toMatch(/Connection problem/);
       // The generic error recovery offers a retry action.
       expect(buttonByText(host, "Retry")).toBeDefined();
+      // The same access boundary applies: no privileged screens, and the
+      // Connect action is available while the session state is in error.
+      for (const label of ["Articles", "Drafts", "Published", "Sites"]) {
+        expect(buttonByText(host, label)).toBeUndefined();
+      }
+      expect(host.querySelector(".shell-connect-action")).not.toBeNull();
     } finally {
       unmount();
     }
@@ -721,7 +733,7 @@ describe("single current nav item around Settings (review/task-2.1)", () => {
   it("desktop sidebar: Settings takes the current state while open and the previous screen regains it", async () => {
     const { host, unmount } = await renderAt(
       1024,
-      makeClient({ state: DISCONNECTED_SESSION }),
+      makeClient({ state: CONNECTED_SESSION }),
     );
     try {
       const articles = buttonByText(host, "Articles")!;
@@ -750,7 +762,7 @@ describe("single current nav item around Settings (review/task-2.1)", () => {
   it("tablet rail: Settings takes the current state while open and the previous screen regains it", async () => {
     const { host, unmount } = await renderAt(
       768,
-      makeClient({ state: DISCONNECTED_SESSION }),
+      makeClient({ state: CONNECTED_SESSION }),
     );
     try {
       const articles = host.querySelector('.shell-rail button[aria-label="Articles"]')!;
@@ -777,7 +789,7 @@ describe("single current nav item around Settings (review/task-2.1)", () => {
   it("drawer: Settings takes the current state while open and the previous screen regains it", async () => {
     const { host, unmount } = await renderAt(
       320,
-      makeClient({ state: DISCONNECTED_SESSION }),
+      makeClient({ state: CONNECTED_SESSION }),
     );
     try {
       const openDrawer = () =>
@@ -816,6 +828,308 @@ describe("single current nav item around Settings (review/task-2.1)", () => {
       expect(currentPages(host, ".shell-drawer")).toEqual(["Articles"]);
     } finally {
       unmount();
+    }
+  });
+});
+
+/**
+ * Design task 2.3: the shell's access boundary. While the session is not
+ * confirmed connected (401/disconnected, loading, or error), no privileged
+ * screen or control is reachable; a prominent, keyboard-accessible Connect
+ * GitHub action is available at every layout; stale privileged selections
+ * clear on logout and session loss; Help and Settings stay reachable; no
+ * privileged repository/content request is issued for a signed-out session.
+ */
+describe("shell access boundary (design task 2.3)", () => {
+  const CONNECTED_USER = { login: "octo-tester", name: "Octo Tester" };
+  const TOKEN = "a".repeat(64);
+  const PRIVILEGED_LABELS = ["Articles", "Drafts", "Published", "Sites"] as const;
+
+  function assertNoPrivilegedNav(host: HTMLElement) {
+    for (const label of PRIVILEGED_LABELS) {
+      expect(buttonByText(host, label)).toBeUndefined();
+    }
+  }
+
+  function connectedClient(overrides: Record<string, unknown> = {}) {
+    return {
+      getSession: () =>
+        Promise.resolve({
+          state: { connected: true, user: CONNECTED_USER, csrfToken: TOKEN },
+        }),
+      listRepositories: () => Promise.resolve([]),
+      connectGithub: () => undefined,
+      disconnectGithub: () => Promise.resolve(undefined),
+      ...overrides,
+    } as unknown as ApiClient;
+  }
+
+  it("the navigation gate denies privileged screens in every non-connected state", () => {
+    const states: Record<string, ConnectionState> = {
+      loading: { status: "loading" },
+      disconnected: { status: "disconnected" },
+      error: {
+        status: "error",
+        detail: {
+          code: "GITHUB_UNAVAILABLE",
+          message: "Server error 500",
+          retryable: true,
+          status: 500,
+        },
+      },
+    };
+    for (const connection of Object.values(states)) {
+      for (const screen of PRIVILEGED_SCREENS) {
+        expect(canNavigateTo(screen, connection)).toBe(false);
+      }
+      expect(canNavigateTo("help", connection)).toBe(true);
+      expect(canNavigateTo("settings", connection)).toBe(true);
+    }
+    const connected: ConnectionState = {
+      status: "connected",
+      session: { connected: true, user: CONNECTED_USER },
+    };
+    for (const screen of PRIVILEGED_SCREENS) {
+      expect(canNavigateTo(screen, connected)).toBe(true);
+    }
+  });
+
+  it("a 401 session issues no privileged requests, keeps Help and Settings, and offers a keyboard-reachable Connect", async () => {
+    const privilegedCalls: string[] = [];
+    const client = connectedClient({
+      getSession: () => Promise.resolve({ state: DISCONNECTED_SESSION }),
+      listRepositories: () => {
+        privilegedCalls.push("listRepositories");
+        return Promise.resolve([]);
+      },
+      readContent: () => {
+        privilegedCalls.push("readContent");
+        return Promise.reject(new Error("privileged request in a 401 session"));
+      },
+    });
+    const { host, unmount } = await renderAt(1024, client);
+    try {
+      expect(host.textContent).toContain("Not connected to GitHub");
+      assertNoPrivilegedNav(host);
+      // Useful settings access stays available while signed out.
+      await act(async () => {
+        buttonByText(host, "Help")!.click();
+      });
+      expect(headingWith(host, "Help")).toBe(true);
+      await act(async () => {
+        buttonByText(host, "Settings")!.click();
+      });
+      expect(host.querySelector("#settings-hub")).not.toBeNull();
+      // The Connect action is a native, focusable button (keyboard reachable).
+      const connect = host.querySelector(".shell-connect-action")!;
+      expect(connect).not.toBeNull();
+      await act(async () => {
+        connect.focus();
+      });
+      expect(document.activeElement).toBe(connect);
+      // No privileged repository/content request was issued.
+      expect(privilegedCalls).toEqual([]);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("a loading session applies the same boundary", async () => {
+    const client = {
+      getSession: () => new Promise<SessionOutcome>(() => {}),
+      listRepositories: () => Promise.resolve([]),
+    } as unknown as ApiClient;
+    const { host, unmount } = await renderAt(1024, client);
+    try {
+      expect(host.textContent).toContain("Checking your GitHub connection…");
+      assertNoPrivilegedNav(host);
+      expect(host.querySelector(".shell-connect-action")).not.toBeNull();
+      // Help stays reachable while the session check is in flight.
+      await act(async () => {
+        buttonByText(host, "Help")!.click();
+      });
+      expect(headingWith(host, "Help")).toBe(true);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("a session-error state applies the same boundary", async () => {
+    const client = {
+      getSession: () =>
+        Promise.resolve({
+          state: DISCONNECTED_SESSION,
+          error: {
+            code: "GITHUB_UNAVAILABLE",
+            message: "Server error 500",
+            retryable: true,
+            status: 500,
+          },
+        }),
+      listRepositories: () => Promise.resolve([]),
+    } as unknown as ApiClient;
+    const { host, unmount } = await renderAt(1024, client);
+    try {
+      expect(host.textContent).toMatch(/Connection problem/);
+      assertNoPrivilegedNav(host);
+      expect(host.querySelector(".shell-connect-action")).not.toBeNull();
+      expect(buttonByText(host, "Retry")).toBeDefined();
+    } finally {
+      unmount();
+    }
+  });
+
+  it("a confirmed logout clears a stale privileged screen selection", async () => {
+    const client = connectedClient();
+    const { host, unmount } = await renderAt(1280, client);
+    try {
+      await act(async () => {
+        buttonByText(host, "Articles")!.click();
+      });
+      expect(headingWith(host, "Articles")).toBe(true);
+      await act(async () => {
+        buttonByText(host, "Disconnect")!.click();
+      });
+      // The stale Articles selection must not remain visible after logout.
+      expect(headingWith(host, "Articles")).toBe(false);
+      expect(host.textContent).toContain("Not connected to GitHub");
+      expect(host.querySelector(".shell-connect-action")).not.toBeNull();
+      assertNoPrivilegedNav(host);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("a definitive session loss (401 on logout) clears a stale privileged screen selection", async () => {
+    const client = connectedClient({
+      disconnectGithub: () =>
+        Promise.reject(
+          new ApiError({
+            code: "UNAUTHORIZED",
+            message: "Your session is no longer valid.",
+            retryable: false,
+            status: 401,
+          }),
+        ),
+    });
+    const { host, unmount } = await renderAt(1280, client);
+    try {
+      await act(async () => {
+        buttonByText(host, "Articles")!.click();
+      });
+      expect(headingWith(host, "Articles")).toBe(true);
+      await act(async () => {
+        buttonByText(host, "Disconnect")!.click();
+      });
+      // The definitive session loss reconciles: the stale screen is gone.
+      expect(headingWith(host, "Articles")).toBe(false);
+      expect(host.textContent).toContain("Not connected to GitHub");
+      expect(host.querySelector(".shell-connect-action")).not.toBeNull();
+      assertNoPrivilegedNav(host);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("a session lost on recheck (CSRF-invalid logout, then 401 probe) clears a stale privileged selection", async () => {
+    let probeCount = 0;
+    const client = {
+      getSession: () => {
+        probeCount += 1;
+        return probeCount === 1
+          ? Promise.resolve({
+              state: { connected: true, user: CONNECTED_USER, csrfToken: TOKEN },
+            })
+          : Promise.resolve({ state: DISCONNECTED_SESSION });
+      },
+      listRepositories: () => Promise.resolve([]),
+      connectGithub: () => undefined,
+      disconnectGithub: () =>
+        Promise.reject(
+          new ApiError({
+            code: "CSRF_INVALID",
+            message: "Your session token was missing or invalid. Please try again.",
+            retryable: false,
+            status: 403,
+          }),
+        ),
+    } as unknown as ApiClient;
+    const { host, unmount } = await renderAt(1280, client);
+    try {
+      await act(async () => {
+        buttonByText(host, "Articles")!.click();
+      });
+      expect(headingWith(host, "Articles")).toBe(true);
+      // The CSRF-invalid logout is not a session loss: the user is offered
+      // a session recheck instead of a disconnect.
+      await act(async () => {
+        buttonByText(host, "Disconnect")!.click();
+      });
+      expect(host.textContent).toContain("Signed in as octo-tester");
+      await act(async () => {
+        buttonByText(host, "Recheck session")!.click();
+      });
+      expect(probeCount).toBe(2);
+      // The recheck confirms the session is gone: the stale Articles
+      // selection must not remain visible.
+      expect(headingWith(host, "Articles")).toBe(false);
+      expect(host.textContent).toContain("Not connected to GitHub");
+      expect(host.querySelector(".shell-connect-action")).not.toBeNull();
+      assertNoPrivilegedNav(host);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("the signed-out Connect action is keyboard reachable at every layout", async () => {
+    // Desktop: directly in the sidebar.
+    let mounted = await renderAt(1024, makeClient({ state: DISCONNECTED_SESSION }));
+    try {
+      const connect =
+        mounted.host.querySelector(".shell-sidebar .shell-connect-action")!;
+      expect(connect).not.toBeNull();
+      await act(async () => {
+        connect.focus();
+      });
+      expect(document.activeElement).toBe(connect);
+    } finally {
+      mounted.unmount();
+    }
+
+    // Tablet: reachable through the drawer (the rail keeps only Settings/Help).
+    mounted = await renderAt(768, makeClient({ state: DISCONNECTED_SESSION }));
+    try {
+      expect(mounted.host.querySelector(".shell-rail .shell-connect-action")).toBeNull();
+      await act(async () => {
+        mounted.host.querySelector("button[aria-label='Open menu']")!.click();
+      });
+      const drawer = mounted.host.querySelector(".shell-drawer")!;
+      const connect = drawer.querySelector(".shell-connect-action")!;
+      expect(connect).not.toBeNull();
+      await act(async () => {
+        connect.focus();
+      });
+      expect(document.activeElement).toBe(connect);
+    } finally {
+      mounted.unmount();
+    }
+
+    // Mobile: reachable through the drawer (the top bar carries no nav).
+    mounted = await renderAt(320, makeClient({ state: DISCONNECTED_SESSION }));
+    try {
+      expect(mounted.host.querySelector(".shell-topbar .shell-connect-action")).toBeNull();
+      await act(async () => {
+        mounted.host.querySelector("button[aria-label='Open menu']")!.click();
+      });
+      const drawer = mounted.host.querySelector(".shell-drawer")!;
+      const connect = drawer.querySelector(".shell-connect-action")!;
+      expect(connect).not.toBeNull();
+      await act(async () => {
+        connect.focus();
+      });
+      expect(document.activeElement).toBe(connect);
+    } finally {
+      mounted.unmount();
     }
   });
 });

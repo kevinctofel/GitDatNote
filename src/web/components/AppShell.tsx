@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import type { ApiClient } from "../api";
+import { PRIVILEGED_SCREENS } from "../types";
 import type { ConnectionState, NavScreen } from "../types";
 import { useShellLayout } from "../shell-layout";
 import { useDisconnect } from "./use-disconnect";
@@ -10,6 +11,7 @@ import {
   ArticlesIcon,
   CloseIcon,
   DraftsIcon,
+  ExternalLinkIcon,
   GearIcon,
   HelpIcon,
   MenuIcon,
@@ -65,6 +67,26 @@ const SECONDARY_NAV: NavEntry[] = [
   { id: "settings", label: "Settings", Icon: GearIcon },
   { id: "help", label: "Help", Icon: HelpIcon },
 ];
+
+/**
+ * Prominent Connect GitHub action (design task 2.3, §5.1 "Not connected"):
+ * shown in the sidebar and drawer navigation while the session is not
+ * connected (loading, disconnected, or error). It runs the existing
+ * working OAuth start flow (`/api/auth/github/start`) — never a dead link
+ * or a premature onboarding promise.
+ */
+function ConnectAction({ client }: { client: ApiClient }): JSX.Element {
+  return (
+    <button
+      type="button"
+      className="shell-connect-action"
+      onClick={() => client.connectGithub()}
+    >
+      <ExternalLinkIcon size={16} />
+      <span>Connect GitHub</span>
+    </button>
+  );
+}
 
 const DRAWER_FOCUSABLE_SELECTOR =
   "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])";
@@ -209,6 +231,19 @@ export function AppShell({
     onRecheckSession,
   });
 
+  // Task 2.3 (§5.1 "Not connected"): while the session is not connected
+  // (loading, disconnected, or error), the navigation exposes only the
+  // non-privileged entries plus the prominent Connect GitHub action.
+  const signedIn = connection.status === "connected";
+  const primaryNav = signedIn ? PRIMARY_NAV : [];
+  const secondaryNav = signedIn
+    ? SECONDARY_NAV
+    : SECONDARY_NAV.filter(
+        (entry) =>
+          entry.id === "settings" || !PRIVILEGED_SCREENS.has(entry.id),
+      );
+  const connectAction = signedIn ? null : <ConnectAction client={client} />;
+
   const openDrawer = useCallback(() => setDrawerOpen(true), []);
 
   /** Closes the drawer and returns focus to the menu trigger. */
@@ -333,10 +368,11 @@ export function AppShell({
         </div>
         <RepositoryArea variant="drawer" />
         <nav className="shell-nav" aria-label="Primary navigation">
-          {PRIMARY_NAV.map((entry) => renderNavItem(entry, true))}
+          {connectAction}
+          {primaryNav.map((entry) => renderNavItem(entry, true))}
         </nav>
         <nav className="shell-nav" aria-label="Secondary navigation">
-          {SECONDARY_NAV.map((entry) => renderNavItem(entry, true))}
+          {secondaryNav.map((entry) => renderNavItem(entry, true))}
         </nav>
         <UserArea connection={connection} disconnect={disconnect} />
       </div>
@@ -350,10 +386,11 @@ export function AppShell({
           <Brand />
           <RepositoryArea />
           <nav className="shell-nav" aria-label="Primary navigation">
-            {PRIMARY_NAV.map((entry) => renderNavItem(entry, false))}
+            {connectAction}
+            {primaryNav.map((entry) => renderNavItem(entry, false))}
           </nav>
           <nav className="shell-nav" aria-label="Secondary navigation">
-            {SECONDARY_NAV.map((entry) => renderNavItem(entry, false))}
+            {secondaryNav.map((entry) => renderNavItem(entry, false))}
           </nav>
           <UserArea connection={connection} disconnect={disconnect} />
         </aside>
@@ -381,10 +418,10 @@ export function AppShell({
           </button>
           <div className="shell-rail-sep" aria-hidden="true" />
           <nav className="shell-rail-nav" aria-label="Primary navigation">
-            {PRIMARY_NAV.map(renderRailItem)}
+            {primaryNav.map(renderRailItem)}
           </nav>
           <nav className="shell-rail-nav" aria-label="Secondary navigation">
-            {SECONDARY_NAV.map(renderRailItem)}
+            {secondaryNav.map(renderRailItem)}
           </nav>
         </aside>
         <div className="shell-main">

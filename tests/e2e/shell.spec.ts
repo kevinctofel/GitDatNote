@@ -1,14 +1,32 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 /**
  * Application shell E2E (design-gitdatnote-ui task 2.1): the desktop
  * sidebar, the tablet icon rail with hover/keyboard labels, the mobile
  * top bar, drawer keyboard operation, the Settings hub, and appearance
- * changes — against a real server with no GitHub login.
+ * changes — against a real server with no GitHub login. The signed-out
+ * tests answer the session probe with the real server's exact signed-out
+ * contract (200 `{ connected: false }`), so they are deterministic whether
+ * or not the local API server is running.
  */
 
 /** No horizontal overflow at the tested widths (design task 2.1). */
 const VIEWPORTS = [320, 768, 1024, 1280];
+
+/**
+ * Route `GET /api/session` to the real server's signed-out answer (200
+ * `{ connected: false }`) so signed-out shell tests never depend on the
+ * local API server process.
+ */
+async function routeSignedOutSession(page: Page): Promise<void> {
+  await page.route(/\/api\/session/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ connected: false }),
+    }),
+  );
+}
 
 test.describe("application shell", () => {
   test("no horizontal overflow at 320/768/1024/1280 px", async ({ page }) => {
@@ -22,8 +40,9 @@ test.describe("application shell", () => {
     }
   });
 
-  test("desktop shows the branded 248px sidebar", async ({ page }) => {
+  test("desktop shows the branded 248px sidebar with the minimal signed-out navigation", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
+    await routeSignedOutSession(page);
     await page.goto("/");
     const sidebar = page.locator(".shell-sidebar");
     await expect(sidebar).toBeVisible();
@@ -33,8 +52,14 @@ test.describe("application shell", () => {
     await expect(page.locator(".shell-sidebar .repo-area-idle")).toHaveText(
       "Repositories appear after you connect.",
     );
-    for (const label of ["Articles", "Drafts", "Published", "Sites", "Settings", "Help"]) {
+    // Minimal signed-out navigation: Connect GitHub plus the useful
+    // secondary entries.
+    for (const label of ["Connect GitHub", "Settings", "Help"]) {
       await expect(page.locator(".shell-sidebar button", { hasText: label })).toBeVisible();
+    }
+    // No privileged screens or controls are reachable while signed out.
+    for (const label of ["Articles", "Drafts", "Published", "Sites"]) {
+      expect(await sidebar.locator("button", { hasText: label }).count()).toBe(0);
     }
   });
 
@@ -42,6 +67,7 @@ test.describe("application shell", () => {
     // Desktop: the sidebar carries the repository area; without a
     // connection it honestly offers to connect, not a fake selector.
     await page.setViewportSize({ width: 1280, height: 800 });
+    await routeSignedOutSession(page);
     await page.goto("/");
     await expect(page.locator(".shell-sidebar .repo-area-idle")).toHaveText(
       "Repositories appear after you connect.",
@@ -75,21 +101,76 @@ test.describe("application shell", () => {
     }
   });
 
-  test("desktop navigation shows honest placeholders with an accessible active state", async ({ page }) => {
+  test("the signed-out shell's Connect GitHub is keyboard reachable and starts one top-level OAuth navigation", async ({ page, context }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
+    // Intercept the top-level OAuth navigation so the test never performs a
+    // real GitHub sign-in (deterministic local fixture only).
+    await context.route("**/api/auth/github/start", (route) => {
+      void route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: "<html><head><title>GitHub sign-in</title></head><body>GitHub sign-in flow (intercepted; no real sign-in).</body></html>",
+      });
+    });
+    await routeSignedOutSession(page);
     await page.goto("/");
-    const articles = page.locator(".shell-sidebar button", { hasText: "Articles" });
-    await articles.click();
-    await expect(articles).toHaveAttribute("aria-current", "page");
-    await expect(page.locator("main h1")).toHaveText("Articles");
-    // No fabricated counts in the main content.
-    const mainText = await page.locator("main").innerText();
-    expect(mainText).not.toMatch(/\d+\s*(articles|drafts)/i);
-    // Help links to the README.
+    const connect = page.locator(".shell-sidebar .shell-connect-action");
+    await expect(connect).toBeVisible();
+    // Keyboard accessible: the native button takes focus.
+    await connect.focus();
+    await expect(connect).toBeFocused();
+    await connect.click();
+    await expect(page).toHaveURL("http://localhost:5173/api/auth/github/start");
+    await expect(page.locator("body")).toContainText("intercepted; no real sign-in");
+  });
+
+  test("signed-out desktop navigation is minimal and Help stays reachable", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await routeSignedOutSession(page);
+    await page.goto("/");
+    // No privileged screens are reachable while signed out.
+    for (const label of ["Articles", "Drafts", "Published", "Sites"]) {
+      expect(await page.locator(".shell-sidebar button", { hasText: label }).count()).toBe(0);
+    }
+    // The main content is the honest not-connected state.
+    await expect(page.locator("main h1")).toHaveText("Not connected to GitHub");
+    // Help stays reachable and links to the README.
     await page.locator(".shell-sidebar button", { hasText: "Help" }).click();
+    await expect(page.locator("main h1")).toHaveText("Help");
     await expect(
       page.locator("main a[href='https://github.com/kevinctofel/GitDatNote']"),
     ).toBeVisible();
+  });
+
+  test("a 401 session probe makes no repository or privileged content requests", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // The 401 signed-out signal: the client maps a 401 session probe to
+    // the disconnected state (the real server answers 200
+    // `{ connected: false }`; both are honest not-connected states).
+    await page.route(/\/api\/session/, (route) =>
+      route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({
+          code: "UNAUTHORIZED",
+          message: "Not signed in to GitHub.",
+          retryable: false,
+          status: 401,
+        }),
+      }),
+    );
+    const apiPaths: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().includes("/api/")) {
+        apiPaths.push(new URL(request.url()).pathname);
+      }
+    });
+    await page.goto("/");
+    await expect(page.locator("main h1")).toHaveText("Not connected to GitHub");
+    // The session probe is the only API traffic: no repository list or
+    // repository content request for a 401 session.
+    expect(apiPaths.some((p) => p === "/api/session")).toBe(true);
+    expect(apiPaths.filter((p) => p !== "/api/session")).toEqual([]);
   });
 
   test("settings hub is reachable from the shell and the appearance theme applies", async ({ page }) => {
@@ -139,28 +220,33 @@ test.describe("application shell", () => {
 
   test("tablet shows the icon rail with hover labels and a drawer", async ({ page }) => {
     await page.setViewportSize({ width: 768, height: 800 });
+    await routeSignedOutSession(page);
     await page.goto("/");
     const rail = page.locator(".shell-rail");
     await expect(rail).toBeVisible();
     await expect(page.locator(".shell-sidebar")).toHaveCount(0);
-    // Rail items carry accessible names.
-    for (const label of ["Articles", "Published", "Help"]) {
+    // Signed-out rail: only the useful secondary entries remain.
+    for (const label of ["Settings", "Help"]) {
       await expect(rail.locator(`button[aria-label="${label}"]`)).toBeVisible();
     }
-    // The label is revealed on hover.
-    const articlesItem = rail.locator('button[aria-label="Articles"]');
-    await articlesItem.hover();
-    await expect(articlesItem.locator(".shell-rail-tooltip")).toHaveCSS("opacity", "1");
+    for (const label of ["Articles", "Drafts", "Published", "Sites"]) {
+      expect(await rail.locator(`button[aria-label="${label}"]`).count()).toBe(0);
+    }
     // The menu trigger opens the full drawer.
     const menu = page.locator("button[aria-label='Open menu']");
     await menu.click();
     const drawer = page.locator(".shell-drawer");
     await expect(drawer).toBeVisible();
     await expect(drawer).toHaveAttribute("role", "dialog");
+    // Signed-out drawer: Connect GitHub plus the useful secondary entries.
+    for (const label of ["Connect GitHub", "Settings", "Help"]) {
+      await expect(drawer.locator("button", { hasText: label })).toBeVisible();
+    }
+    expect(await drawer.locator("button", { hasText: "Articles" }).count()).toBe(0);
     // Navigate from the drawer; it closes after selection.
-    await drawer.locator("button", { hasText: "Published" }).click();
+    await drawer.locator("button", { hasText: "Help" }).click();
     await expect(drawer).toHaveCount(0);
-    await expect(page.locator("main h1")).toHaveText("Published");
+    await expect(page.locator("main h1")).toHaveText("Help");
   });
 
   test("tablet drawer keyboard operation: focus in, Escape back to trigger", async ({ page }) => {
@@ -199,6 +285,7 @@ test.describe("application shell", () => {
 
   test("mobile shows the compact top bar and a full-height drawer", async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 700 });
+    await routeSignedOutSession(page);
     await page.goto("/");
     const topbar = page.locator(".shell-topbar");
     await expect(topbar).toBeVisible();
@@ -212,8 +299,12 @@ test.describe("application shell", () => {
     const box = await drawer.boundingBox();
     expect(box).not.toBeNull();
     expect(box!.height).toBeCloseTo(700, 0);
-    // Full labels are available (not icon rail items).
-    await expect(drawer.locator("button", { hasText: "Articles" })).toBeVisible();
+    // Full labels are available (not icon rail items); signed-out drawer
+    // shows Connect GitHub plus the useful secondary entries.
+    for (const label of ["Connect GitHub", "Settings", "Help"]) {
+      await expect(drawer.locator("button", { hasText: label })).toBeVisible();
+    }
+    expect(await drawer.locator("button", { hasText: "Articles" }).count()).toBe(0);
     // Close via the drawer close control; focus returns to the menu button.
     await drawer.locator(".shell-drawer-close").click();
     await expect(drawer).toHaveCount(0);

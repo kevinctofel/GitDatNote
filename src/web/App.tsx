@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiClient } from "./api";
+import { PRIVILEGED_SCREENS, canNavigateTo } from "./types";
 import type { ConnectionState, NavScreen } from "./types";
 import type { NavTarget } from "./components/AppShell";
 import { AppShell } from "./components/AppShell";
@@ -104,14 +105,32 @@ export function App({ client: clientProp }: AppProps = {}) {
 
   // Shell navigation (task 2.1): content screens replace the active view;
   // Settings toggles the hub, which renders in place of the active screen.
-  const handleNavigate = useCallback((target: NavTarget) => {
-    if (target === "settings") {
-      setSettingsOpen((open) => !open);
-      return;
-    }
-    setSettingsOpen(false);
-    setActiveScreen(target);
-  }, []);
+  // Task 2.3: privileged screens are reachable only with a live connected
+  // session — navigation attempts while loading, disconnected, or in error
+  // are no-ops, and Help/Settings stay reachable.
+  const handleNavigate = useCallback(
+    (target: NavTarget) => {
+      if (target === "settings") {
+        setSettingsOpen((open) => !open);
+        return;
+      }
+      if (!canNavigateTo(target, connection)) return;
+      setSettingsOpen(false);
+      setActiveScreen(target);
+    },
+    [connection],
+  );
+
+  // Task 2.3: a stale privileged selection must not survive a session
+  // transition. Whenever the session is not connected (loading,
+  // disconnected, or error), reconcile the active screen back to the
+  // non-privileged set so no stale content screen remains visible.
+  useEffect(() => {
+    if (connection.status === "connected") return;
+    setActiveScreen((current) =>
+      current !== null && PRIVILEGED_SCREENS.has(current) ? null : current,
+    );
+  }, [connection.status]);
 
   // Backend auth failures redirect the browser to
   // `/error?reason=<safe-code>`; render that path with fixed, safe copy
@@ -136,7 +155,10 @@ export function App({ client: clientProp }: AppProps = {}) {
     content = <SettingsHub onBack={() => setSettingsOpen(false)} />;
   } else if (activeScreen === "help") {
     content = <HelpScreen />;
-  } else if (activeScreen !== null) {
+  } else if (activeScreen !== null && connection.status === "connected") {
+    // Task 2.3: privileged content screens render only with a live
+    // connected session (the navigation gate above prevents reaching them
+    // while signed out; this is the render-level boundary).
     content = (
       <PlaceholderScreen
         screen={activeScreen}

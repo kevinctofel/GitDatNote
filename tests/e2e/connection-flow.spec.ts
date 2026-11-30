@@ -157,8 +157,11 @@ test.describe("GitHub connection flow (task 5.2, browser E2E)", () => {
     await expect(
       page.getByRole("heading", { name: "Not connected to GitHub" }),
     ).toBeVisible();
+    // Both the view's Connect button and the shell's signed-out Connect
+    // action are available (task 2.3); the view button starts the flow.
+    await expect(page.locator(".shell-connect-action")).toBeVisible();
     await expect(
-      page.getByRole("button", { name: "Connect GitHub" }),
+      page.locator("main").getByRole("button", { name: "Connect GitHub" }),
     ).toBeVisible();
     await expect(
       page.getByRole("button", { name: /preview the connected layout/i }),
@@ -177,7 +180,10 @@ test.describe("GitHub connection flow (task 5.2, browser E2E)", () => {
       });
     });
 
-    await page.getByRole("button", { name: "Connect GitHub" }).click();
+    await page
+      .locator("main")
+      .getByRole("button", { name: "Connect GitHub" })
+      .click();
 
     // Exactly one top-level navigation to the OAuth start.
     await expect(page).toHaveURL(/\/api\/auth\/github\/start$/);
@@ -399,9 +405,12 @@ test.describe("GitHub connection flow (task 5.2, browser E2E)", () => {
       page.getByRole("heading", { name: "Not connected to GitHub" }),
     ).toBeVisible();
     await expect(page.getByText("Signed in as octo-tester")).toHaveCount(0);
+    // Both the view's Connect button and the shell's signed-out Connect
+    // action are available (task 2.3).
     await expect(
-      page.getByRole("button", { name: "Connect GitHub" }),
+      page.locator("main").getByRole("button", { name: "Connect GitHub" }),
     ).toBeVisible();
+    await expect(page.locator(".shell-connect-action")).toBeVisible();
     await expect(page.getByText("UNAUTHORIZED")).toHaveCount(0);
   });
 
