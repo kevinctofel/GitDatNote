@@ -185,10 +185,6 @@ export function App({ client: clientProp }: AppProps = {}) {
         client={client}
         session={connection.session}
         onDisconnected={handleDisconnected}
-        // Recovery for a CSRF-rejected logout: re-probe the session so a
-        // still-valid session can supply its stored (possibly fresh) CSRF
-        // token; a gone session reconciles to the disconnected view.
-        onRecheckSession={loadConnection}
       />
     );
   }
@@ -199,6 +195,13 @@ export function App({ client: clientProp }: AppProps = {}) {
       activeScreen={activeScreen}
       settingsOpen={settingsOpen}
       onNavigate={handleNavigate}
+      client={client}
+      onDisconnected={handleDisconnected}
+      // Recovery for a CSRF-rejected logout from the shell's Disconnect:
+      // re-probe the session so a still-valid session can supply its
+      // stored (possibly fresh) CSRF token; a gone session reconciles to
+      // the disconnected view.
+      onRecheckSession={loadConnection}
     >
       {content}
     </AppShell>

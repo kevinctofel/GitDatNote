@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
+import type { ApiClient } from "../api";
 import type { ConnectionState, NavScreen } from "../types";
 import { useShellLayout } from "../shell-layout";
+import { useDisconnect } from "./use-disconnect";
 import type { ShellIconProps } from "./ShellIcons";
 import {
   ArticlesIcon,
@@ -36,6 +38,12 @@ interface AppShellProps {
   activeScreen: NavScreen | null;
   settingsOpen: boolean;
   onNavigate: (target: NavTarget) => void;
+  /** API client backing the shell's Disconnect action (task 3.6 flow). */
+  client: ApiClient;
+  /** Called when the session is definitively lost. */
+  onDisconnected: () => void;
+  /** Re-probe the session after a CSRF-rejected logout. */
+  onRecheckSession: () => void;
   children: ReactNode;
 }
 
@@ -106,23 +114,77 @@ function Brand({ compact = false }: { compact?: boolean }) {
   );
 }
 
-/** Bottom-anchored user area: identity when connected, honest otherwise. */
-function UserArea({ connection }: { connection: ConnectionState }) {
+/**
+ * Bottom-anchored user area: identity plus the shared Disconnect action
+ * when connected, honest copy otherwise. The shell (not any single screen)
+ * owns the Disconnect control, so it stays reachable on every screen and
+ * there is exactly one such action per app (design §5.1).
+ */
+function UserArea({
+  connection,
+  disconnect,
+}: {
+  connection: ConnectionState;
+  disconnect: ReturnType<typeof useDisconnect>;
+}) {
   if (connection.status === "connected" && connection.session.connected) {
     const { user } = connection.session;
     const avatar = safeAvatarUrl(user.avatarUrl);
+    const { state, canDisconnect, disconnect: runDisconnect, recheckSession } =
+      disconnect;
     return (
       <div className="shell-user-area">
-        {avatar ? (
-          <img
-            className="avatar"
-            src={avatar}
-            alt={`Avatar for ${user.login}`}
-            width={32}
-            height={32}
-          />
-        ) : null}
-        <p className="session-user">Signed in as {user.login}</p>
+        <div className="shell-user-row">
+          {avatar ? (
+            <img
+              className="avatar"
+              src={avatar}
+              alt={`Avatar for ${user.login}`}
+              width={32}
+              height={32}
+            />
+          ) : null}
+          <p className="session-user">Signed in as {user.login}</p>
+        </div>
+        <div className="shell-user-actions">
+          {state.status === "pending" ? (
+            <p className="logout-status" role="status">
+              Disconnecting…
+            </p>
+          ) : null}
+          {state.status === "failed" ? (
+            <p className="logout-error" role="alert">
+              {`Couldn't disconnect: ${state.detail?.message ?? "Unknown error."}`}
+            </p>
+          ) : null}
+          {state.status === "failed" && state.detail?.code === "CSRF_INVALID" ? (
+            <>
+              <p className="logout-recovery-note">
+                Your GitHub connection is still active.
+              </p>
+              <button
+                type="button"
+                className="btn-secondary shell-user-actions-recheck"
+                onClick={recheckSession}
+              >
+                Recheck session
+              </button>
+            </>
+          ) : canDisconnect ? (
+            <button
+              type="button"
+              className="btn-secondary shell-user-actions-disconnect"
+              disabled={state.status === "pending"}
+              onClick={runDisconnect}
+            >
+              Disconnect
+            </button>
+          ) : (
+            <p className="logout-recovery-note">
+              Sign-out is unavailable for this session.
+            </p>
+          )}
+        </div>
       </div>
     );
   }
@@ -142,6 +204,9 @@ export function AppShell({
   activeScreen,
   settingsOpen,
   onNavigate,
+  client,
+  onDisconnected,
+  onRecheckSession,
   children,
 }: AppShellProps) {
   const layout = useShellLayout();
@@ -149,6 +214,16 @@ export function AppShell({
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
+
+  // The shell's user area owns the CSRF-protected Disconnect action
+  // (design §5.1): it stays reachable on every screen, and there is
+  // exactly one such action per app.
+  const disconnect = useDisconnect({
+    client,
+    session: connection.status === "connected" ? connection.session : null,
+    onDisconnected,
+    onRecheckSession,
+  });
 
   const openDrawer = useCallback(() => setDrawerOpen(true), []);
 
@@ -199,7 +274,12 @@ export function AppShell({
 
   const renderNavItem = (entry: NavEntry, inDrawer: boolean) => {
     const isSettings = entry.id === "settings";
-    const current = isSettings ? settingsOpen : activeScreen === entry.id;
+    // The open hub temporarily takes the active slot: while Settings is
+    // open only it carries aria-current, and the previous screen regains
+    // it when the hub closes.
+    const current = isSettings
+      ? settingsOpen
+      : !settingsOpen && activeScreen === entry.id;
     const activate = () => {
       onNavigate(entry.id);
       if (inDrawer) closeDrawer();
@@ -222,7 +302,10 @@ export function AppShell({
   };
 
   const renderRailItem = (entry: NavEntry) => {
-    const current = entry.id === "settings" ? settingsOpen : activeScreen === entry.id;
+    const current =
+      entry.id === "settings"
+        ? settingsOpen
+        : !settingsOpen && activeScreen === entry.id;
     const { Icon, label } = entry;
     return (
       <button
@@ -271,7 +354,7 @@ export function AppShell({
         <nav className="shell-nav" aria-label="Secondary navigation">
           {SECONDARY_NAV.map((entry) => renderNavItem(entry, true))}
         </nav>
-        <UserArea connection={connection} />
+        <UserArea connection={connection} disconnect={disconnect} />
       </div>
     </div>
   ) : null;
@@ -288,7 +371,7 @@ export function AppShell({
           <nav className="shell-nav" aria-label="Secondary navigation">
             {SECONDARY_NAV.map((entry) => renderNavItem(entry, false))}
           </nav>
-          <UserArea connection={connection} />
+          <UserArea connection={connection} disconnect={disconnect} />
         </aside>
         <div className="shell-main">
           <main>{children}</main>

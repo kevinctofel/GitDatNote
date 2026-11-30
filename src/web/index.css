@@ -150,22 +150,6 @@ select {
     color: #b5b5b5;
   }
 }
-.identity-actions {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-.identity-note {
-  color: #555;
-  margin-left: auto;
-  margin: 0;
-}
-@media (prefers-color-scheme: dark) {
-  .identity-note {
-    color: #b5b5b5;
-  }
-}
 .btn-secondary {
   background: transparent;
   color: #0b5fff;

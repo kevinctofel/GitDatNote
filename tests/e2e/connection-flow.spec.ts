@@ -534,6 +534,119 @@ test.describe("GitHub connection flow (task 5.2, browser E2E)", () => {
 });
 
 /**
+ * Review/task-2.1 correction — browser regression coverage for the
+ * shell's Disconnect action. A connected user who navigates away from the
+ * connected view (Drafts, …) keeps exactly one protected Disconnect in the
+ * shell's connected user area, with the same failure/recovery behavior as
+ * the ConnectedView control had.
+ */
+test.describe("Shell Disconnect after navigation (review/task-2.1)", () => {
+  test("the shell's Disconnect stays reachable after navigating to another screen, and the logout lands", async ({
+    page,
+  }) => {
+    const logoutCalls = { count: 0 };
+    await routeSession(
+      page,
+      { count: 0 },
+      () => ({ status: 200, body: sessionBody(CSRF_TOKEN) }),
+    );
+    await routeJson(page, /\/api\/repositories/, 200, REPOSITORIES);
+    await page.route(/\/api\/auth\/logout/, (route) => {
+      logoutCalls.count += 1;
+      route.fulfill({ status: 204 });
+    });
+
+    await page.goto("/");
+    // Navigate away from the connected view.
+    await page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("button", { name: "Drafts" })
+      .click();
+    await expect(page.getByRole("heading", { name: "Drafts" })).toBeVisible();
+
+    // The single Disconnect lives in the shell's connected user area.
+    const userArea = page.locator(".shell-user-area");
+    const disconnect = userArea.getByRole("button", { name: /^disconnect$/i });
+    await expect(disconnect).toHaveCount(1);
+    await expect(disconnect).toBeVisible();
+
+    await disconnect.click();
+    expect(logoutCalls.count).toBe(1);
+    // The confirmed logout reconciles to the disconnected state.
+    await expect(
+      page.getByRole("heading", { name: "Not connected to GitHub" }),
+    ).toBeVisible();
+    await expect(page.getByText("Signed in as octo-tester")).toHaveCount(0);
+    await expect(userArea).toContainText("Not signed in");
+  });
+
+  test("a CSRF-rejected logout after navigation keeps the connection and offers a session recheck", async ({
+    page,
+  }) => {
+    const sessionCalls = { count: 0 };
+    await routeSession(page, sessionCalls, (call) =>
+      call === 1
+        ? { status: 200, body: sessionBody(CSRF_TOKEN) }
+        : { status: 200, body: sessionBody(CSRF_TOKEN_FRESH) },
+    );
+    await routeJson(page, /\/api\/repositories/, 200, REPOSITORIES);
+    const logoutCalls = { count: 0 };
+    await page.route(/\/api\/auth\/logout/, (route) => {
+      logoutCalls.count += 1;
+      route.fulfill({
+        status: 403,
+        contentType: "application/json",
+        body: JSON.stringify(
+          errorBody(
+            "CSRF_INVALID",
+            "Your session token was missing or invalid. Please try again.",
+            false,
+            403,
+          ),
+        ),
+      });
+    });
+
+    await page.goto("/");
+    await page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("button", { name: "Drafts" })
+      .click();
+    await expect(page.getByRole("heading", { name: "Drafts" })).toBeVisible();
+
+    const userArea = page.locator(".shell-user-area");
+    const disconnect = userArea.getByRole("button", { name: /^disconnect$/i });
+    await expect(disconnect).toBeVisible();
+
+    await disconnect.click();
+    expect(logoutCalls.count).toBe(1);
+    // The failed logout is not claimed as a disconnect.
+    await expect(page.getByRole("alert")).toContainText("Couldn't disconnect:");
+    await expect(
+      page.getByText("Your GitHub connection is still active."),
+    ).toBeVisible();
+    await expect(page.getByText("Signed in as octo-tester")).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Not connected to GitHub" }),
+    ).toHaveCount(0);
+
+    // The recheck re-probes the session and restores the protected
+    // Disconnect without resending the rejected logout. The count is
+    // asserted relative to the recheck (the dev StrictMode build can probe
+    // more than once on mount).
+    const probesBeforeRecheck = sessionCalls.count;
+    await userArea.getByRole("button", { name: "Recheck session" }).click();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(
+      userArea.getByRole("button", { name: /^disconnect$/i }),
+    ).toBeVisible();
+    await expect(page.getByText("Signed in as octo-tester")).toBeVisible();
+    expect(logoutCalls.count).toBe(1);
+    expect(sessionCalls.count).toBe(probesBeforeRecheck + 1);
+  });
+});
+
+/**
  * Task 1.4 contrast correction — browser regression coverage for the
  * Settings entry button. The entry's label must use the approved Task 1.2
  * pairing (`--text-on-accent-strong` #FFFFFF on an `--accent-strong` fill

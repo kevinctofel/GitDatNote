@@ -4,9 +4,21 @@
  * viewport, navigation states, existing-screen transitions, connected
  * identity and Disconnect, disconnected access, drawer open/close and
  * focus return.
+ *
+ * Review/task-2.1 corrections covered here:
+ * - the shell's connected user area owns the (single) Disconnect action,
+ *   keeping it available after navigating away from the connected view —
+ *   with CSRF-token handling, duplicate-request guard, pending/failure
+ *   feedback, session recheck after CSRF_INVALID, and reconciliation after
+ *   a confirmed logout; no unprotected logout when the token is absent;
+ *   preview mode stays clearly disconnected.
+ * - exactly one nav item carries aria-current="page" at a time: only
+ *   Settings while the hub is open, and the previous screen regains it
+ *   when the user leaves — in the sidebar, rail, and drawer.
  */
 import { act } from "react";
 import { afterEach, describe, expect, it } from "vitest";
+import { ApiError } from "../../src/web/api";
 import type { ApiClient, ErrorDetail, SessionOutcome, SessionState } from "../../src/web/api";
 import { App } from "../../src/web/App";
 import { ThemeProvider } from "../../src/web/theme/theme-provider";
@@ -208,7 +220,7 @@ describe("app shell — desktop layout (>= 1024px)", () => {
     }
   });
 
-  it("keeps exactly one Disconnect action (ConnectedView identity is preserved)", async () => {
+  it("keeps exactly one Disconnect action in the shell's user area (ConnectedView identity is preserved)", async () => {
     const session: SessionState = {
       connected: true,
       user: { login: "octo-tester", name: "Octo Tester" },
@@ -225,6 +237,13 @@ describe("app shell — desktop layout (>= 1024px)", () => {
         (b) => b.textContent === "Disconnect",
       );
       expect(disconnects.length).toBe(1);
+      // The single action lives in the shell's connected user area — it is
+      // not owned by the ConnectedView any more.
+      expect(disconnects[0].closest(".shell-user-area")).not.toBeNull();
+      // The ConnectedView still renders the connected user's identity.
+      expect(host.querySelector(".session-identity")?.textContent ?? "").toMatch(
+        /octo-tester/,
+      );
     } finally {
       unmount();
     }
@@ -465,6 +484,336 @@ describe("app shell — disconnected and error states", () => {
       expect(host.textContent).toMatch(/Connection problem/);
       // The generic error recovery offers a retry action.
       expect(buttonByText(host, "Retry")).toBeDefined();
+    } finally {
+      unmount();
+    }
+  });
+});
+
+/**
+ * Review/task-2.1 correction: the shell's connected user area owns the
+ * Disconnect action, so a connected user who navigates away from the
+ * connected view (Articles, Drafts, …) keeps a single protected Disconnect
+ * with the full failure/recovery behavior.
+ */
+describe("shell Disconnect after navigating away (review/task-2.1)", () => {
+  const SESSION_USER = { login: "octo-tester", name: "Octo Tester" };
+  const TOKEN = "a".repeat(64);
+  const FRESH_TOKEN = "b".repeat(64);
+
+  /** Mount a connected app at desktop width and navigate to `screen`. */
+  async function connectedAppAt(screen: string, client: ApiClient) {
+    const { host, unmount } = await renderAt(1280, client);
+    await act(async () => {
+      buttonByText(host, screen)!.click();
+    });
+    return { host, unmount };
+  }
+
+  function disconnectButton(host: HTMLElement): HTMLButtonElement {
+    const button = buttonByText(host, "Disconnect")!;
+    expect(button).toBeDefined();
+    return button;
+  }
+
+  it("stays available after navigation and disconnects with the session token", async () => {
+    const logoutTokens: unknown[] = [];
+    const client = {
+      getSession: () =>
+        Promise.resolve({
+          state: { connected: true, user: SESSION_USER, csrfToken: TOKEN },
+        }),
+      listRepositories: () => Promise.resolve([]),
+      disconnectGithub: (token?: unknown) => {
+        logoutTokens.push(token);
+        return Promise.resolve(undefined);
+      },
+    } as unknown as ApiClient;
+    const { host, unmount } = await connectedAppAt("Drafts", client);
+    try {
+      expect(headingWith(host, "Drafts")).toBe(true);
+      // The single action still lives in the shell's connected user area.
+      const disconnect = disconnectButton(host);
+      expect(disconnect.closest(".shell-user-area")).not.toBeNull();
+      await act(async () => {
+        disconnect.click();
+      });
+      expect(logoutTokens).toEqual([TOKEN]);
+      // Confirmed logout reconciles: identity gone, user area signed out.
+      expect(host.querySelector(".session-identity")).toBeNull();
+      expect(host.textContent).toContain("Not signed in");
+      expect(buttonByText(host, "Disconnect")).toBeUndefined();
+    } finally {
+      unmount();
+    }
+  });
+
+  it("reports a failed Disconnect from another screen, keeps the connection, and recovers when the action is used again", async () => {
+    let attempts = 0;
+    const client = {
+      getSession: () =>
+        Promise.resolve({
+          state: { connected: true, user: SESSION_USER, csrfToken: TOKEN },
+        }),
+      listRepositories: () => Promise.resolve([]),
+      disconnectGithub: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return Promise.reject(
+            new ApiError({
+              code: "GITHUB_UNAVAILABLE",
+              message: "GitHub is temporarily unavailable.",
+              retryable: true,
+              status: 502,
+            }),
+          );
+        }
+        return Promise.resolve(undefined);
+      },
+    } as unknown as ApiClient;
+    const { host, unmount } = await connectedAppAt("Drafts", client);
+    try {
+      const userArea = host.querySelector(".shell-user-area")!;
+      await act(async () => {
+        disconnectButton(host).click();
+      });
+      // Failure feedback in the user area; the connection is preserved.
+      expect(userArea.textContent).toMatch(/Couldn't disconnect/i);
+      expect(host.textContent).toContain("Signed in as octo-tester");
+      expect(headingWith(host, "Not connected to GitHub")).toBe(false);
+      // The action stays available (same behavior as the ConnectedView
+      // control): using it again retries the logout.
+      const retry = buttonByText(host, "Disconnect")!;
+      expect(retry.closest(".shell-user-area")).not.toBeNull();
+      await act(async () => {
+        retry.click();
+      });
+      expect(attempts).toBe(2);
+      expect(host.querySelector(".session-identity")).toBeNull();
+      expect(host.textContent).toContain("Not signed in");
+    } finally {
+      unmount();
+    }
+  });
+
+  it("offers a session recheck after a CSRF-rejected Disconnect from another screen, then disconnects with the fresh token", async () => {
+    let probeCount = 0;
+    const logoutTokens: unknown[] = [];
+    const client = {
+      getSession: () => {
+        probeCount += 1;
+        return Promise.resolve({
+          state: {
+            connected: true,
+            user: SESSION_USER,
+            csrfToken: probeCount === 1 ? TOKEN : FRESH_TOKEN,
+          },
+        });
+      },
+      listRepositories: () => Promise.resolve([]),
+      disconnectGithub: (token?: unknown) => {
+        logoutTokens.push(token);
+        if (logoutTokens.length === 1) {
+          return Promise.reject(
+            new ApiError({
+              code: "CSRF_INVALID",
+              message: "Your session token was missing or invalid. Please try again.",
+              retryable: false,
+              status: 403,
+            }),
+          );
+        }
+        return Promise.resolve(undefined);
+      },
+    } as unknown as ApiClient;
+    const { host, unmount } = await connectedAppAt("Drafts", client);
+    try {
+      const userArea = host.querySelector(".shell-user-area")!;
+      await act(async () => {
+        disconnectButton(host).click();
+      });
+      // The rejected logout is not claimed as a disconnect.
+      expect(userArea.textContent).toMatch(/Couldn't disconnect/i);
+      expect(userArea.textContent).toMatch(/still active/i);
+      expect(host.textContent).toContain("Signed in as octo-tester");
+      // The recheck re-probes the session (no logout resend).
+      const recheck = buttonByText(host, "Recheck session")!;
+      expect(recheck.closest(".shell-user-area")).not.toBeNull();
+      await act(async () => {
+        recheck.click();
+      });
+      expect(probeCount).toBe(2);
+      expect(logoutTokens).toEqual([TOKEN]);
+      // The fresh session restores the protected Disconnect in the user area.
+      const disconnect = disconnectButton(host);
+      expect(disconnect.closest(".shell-user-area")).not.toBeNull();
+      expect(userArea.textContent).not.toMatch(/Couldn't disconnect/i);
+      await act(async () => {
+        disconnect.click();
+      });
+      expect(logoutTokens).toEqual([TOKEN, FRESH_TOKEN]);
+      expect(probeCount).toBe(2); // no extra probe after a confirmed logout
+      expect(host.querySelector(".session-identity")).toBeNull();
+      expect(host.textContent).toContain("Not signed in");
+    } finally {
+      unmount();
+    }
+  });
+
+  it("offers no unprotected logout after navigation when the session has no CSRF token", async () => {
+    const client = {
+      getSession: () =>
+        Promise.resolve({
+          state: { connected: true, user: SESSION_USER },
+        }),
+      listRepositories: () => Promise.resolve([]),
+      disconnectGithub: () => Promise.reject(new Error("must never be called")),
+    } as unknown as ApiClient;
+    const { host, unmount } = await connectedAppAt("Drafts", client);
+    try {
+      expect(headingWith(host, "Drafts")).toBe(true);
+      expect(buttonByText(host, "Disconnect")).toBeUndefined();
+      const userArea = host.querySelector(".shell-user-area")!;
+      expect(userArea.textContent).toMatch(/Sign-out is unavailable/i);
+      expect(userArea.querySelectorAll("button").length).toBe(0);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("keeps preview mode clearly disconnected in the shell's user area", async () => {
+    const client = makeClient({ state: DISCONNECTED_SESSION });
+    const { host, unmount } = await renderAt(1280, client);
+    try {
+      await act(async () => {
+        buttonByText(host, "Preview the connected layout (sample data)")!.click();
+      });
+      // The labeled preview banner is present in the main content…
+      expect(host.textContent).toMatch(/Preview — sample data only/i);
+      expect(host.textContent).toMatch(/not a live GitHub connection/i);
+      // …and the shell's user area is clearly disconnected: signed out, no
+      // Disconnect action anywhere in the document.
+      const userArea = host.querySelector(".shell-user-area")!;
+      expect(userArea.textContent).toContain("Not signed in");
+      expect(userArea.textContent).not.toContain("Signed in as");
+      expect(buttonByText(host, "Disconnect")).toBeUndefined();
+      expect(host.querySelectorAll(".shell-user-area button").length).toBe(0);
+    } finally {
+      unmount();
+    }
+  });
+});
+
+/**
+ * Review/task-2.1 correction: exactly one nav item carries
+ * aria-current="page" at a time. While the Settings hub is open only
+ * Settings is current; the previously selected screen regains the state
+ * when the user leaves the hub — in every rendered nav layout.
+ */
+describe("single current nav item around Settings (review/task-2.1)", () => {
+  function currentPages(host: HTMLElement, scope?: string): string[] {
+    const scopeEl = scope ? host.querySelector(scope)! : host;
+    return Array.from(scopeEl.querySelectorAll('[aria-current="page"]')).map(
+      (el) => el.getAttribute("aria-label") ?? el.textContent?.trim() ?? "",
+    );
+  }
+
+  it("desktop sidebar: Settings takes the current state while open and the previous screen regains it", async () => {
+    const { host, unmount } = await renderAt(
+      1024,
+      makeClient({ state: DISCONNECTED_SESSION }),
+    );
+    try {
+      const articles = buttonByText(host, "Articles")!;
+      const settings = buttonByText(host, "Settings")!;
+      await act(async () => {
+        articles.click();
+      });
+      expect(currentPages(host, ".shell-sidebar")).toEqual(["Articles"]);
+
+      await act(async () => {
+        settings.click();
+      });
+      // Only Settings is current while the hub is open.
+      expect(currentPages(host, ".shell-sidebar")).toEqual(["Settings"]);
+
+      await act(async () => {
+        host.querySelector(".settings-back")!.click();
+      });
+      // Leaving the hub restores the previous screen's current state.
+      expect(currentPages(host, ".shell-sidebar")).toEqual(["Articles"]);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("tablet rail: Settings takes the current state while open and the previous screen regains it", async () => {
+    const { host, unmount } = await renderAt(
+      768,
+      makeClient({ state: DISCONNECTED_SESSION }),
+    );
+    try {
+      const articles = host.querySelector('.shell-rail button[aria-label="Articles"]')!;
+      const settings = host.querySelector('.shell-rail button[aria-label="Settings"]')!;
+      await act(async () => {
+        articles.click();
+      });
+      expect(currentPages(host, ".shell-rail")).toEqual(["Articles"]);
+
+      await act(async () => {
+        settings.click();
+      });
+      expect(currentPages(host, ".shell-rail")).toEqual(["Settings"]);
+
+      await act(async () => {
+        host.querySelector(".settings-back")!.click();
+      });
+      expect(currentPages(host, ".shell-rail")).toEqual(["Articles"]);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("drawer: Settings takes the current state while open and the previous screen regains it", async () => {
+    const { host, unmount } = await renderAt(
+      320,
+      makeClient({ state: DISCONNECTED_SESSION }),
+    );
+    try {
+      const openDrawer = () =>
+        act(async () => {
+          host.querySelector("button[aria-label='Open menu']")!.click();
+        });
+      const drawerButton = (label: string): HTMLButtonElement => {
+        const drawer = host.querySelector(".shell-drawer")!;
+        return Array.from(drawer.querySelectorAll("button")).find(
+          (b) => b.textContent?.trim() === label,
+        )!;
+      };
+
+      // Select Articles from the drawer (the drawer closes after selection).
+      await openDrawer();
+      await act(async () => {
+        drawerButton("Articles").click();
+      });
+      expect(host.querySelector(".shell-drawer")).toBeNull();
+
+      // Open Settings from the drawer; reopening shows only Settings as current.
+      await openDrawer();
+      await act(async () => {
+        drawerButton("Settings").click();
+      });
+      expect(host.querySelector(".shell-drawer")).toBeNull();
+      await openDrawer();
+      expect(currentPages(host, ".shell-drawer")).toEqual(["Settings"]);
+
+      // Leaving the hub via the drawer's Settings entry restores Articles.
+      await act(async () => {
+        drawerButton("Settings").click();
+      });
+      expect(host.querySelector(".shell-drawer")).toBeNull();
+      await openDrawer();
+      expect(currentPages(host, ".shell-drawer")).toEqual(["Articles"]);
     } finally {
       unmount();
     }
