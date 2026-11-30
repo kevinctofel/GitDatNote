@@ -351,6 +351,9 @@ describe("app shell — tablet layout (640-1023px)", () => {
       });
       expect(host.querySelector(".shell-drawer")).toBeNull();
       expect(headingWith(host, "Published")).toBe(true);
+      // Focus lands on the main content landmark (a sensible visible
+      // location) after the drawer closes via selection.
+      expect(host.querySelector("main")).toBe(document.activeElement);
       // The rail item reflects the active screen.
       expect(
         host.querySelector('.shell-rail button[aria-label="Published"]')?.getAttribute("aria-current"),

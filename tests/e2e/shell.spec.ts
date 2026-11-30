@@ -293,10 +293,78 @@ test.describe("application shell", () => {
       await expect(drawer.locator("button", { hasText: label })).toBeVisible();
     }
     expect(await drawer.locator("button", { hasText: "Articles" }).count()).toBe(0);
-    // Navigate from the drawer; it closes after selection.
+    // Navigate from the drawer; it closes after selection and focus lands
+    // on the main content landmark (a sensible visible location).
     await drawer.locator("button", { hasText: "Help" }).click();
     await expect(drawer).toHaveCount(0);
+    await expect(page.locator("main")).toBeFocused();
     await expect(page.locator("main h1")).toHaveText("Help");
+  });
+
+  test("the active-state accent cue keeps 3:1 non-text contrast in light, dark, and lavender-dark (task 2.4)", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await routeSignedOutSession(page);
+    await page.goto("/");
+    // Put the Help entry into its active (aria-current) state.
+    await page.locator(".shell-sidebar button", { hasText: "Help" }).click();
+    await expect(
+      page.locator(".shell-sidebar .shell-nav-item[aria-current='page']"),
+    ).toBeVisible();
+
+    const hexToRgb = (hex: string) => {
+      const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+      if (m === null) throw new Error(`not a #RRGGBB hex: ${hex}`);
+      return (
+        `rgb(${parseInt(m[1].slice(0, 2), 16)}, ` +
+        `${parseInt(m[1].slice(2, 4), 16)}, ` +
+        `${parseInt(m[1].slice(4, 6), 16)})`
+      );
+    };
+    const read = () =>
+      page.evaluate(() => {
+        const root = getComputedStyle(document.documentElement);
+        const shell = getComputedStyle(document.querySelector(".app-shell")!);
+        const item = getComputedStyle(
+          document.querySelector(".shell-nav-item[aria-current='page']")!,
+        );
+        return {
+          cue: shell.getPropertyValue("--shell-active-cue").trim(),
+          accentStrong: root.getPropertyValue("--accent-strong").trim(),
+          accent: root.getPropertyValue("--accent").trim(),
+          textPrimary: root.getPropertyValue("--text-primary").trim(),
+          bar: item.boxShadow,
+        };
+      });
+    const expectBarToUse = async (value: string) => {
+      const r = await read();
+      expect(r.cue, "resolved --shell-active-cue").toBe(value);
+      expect(
+        r.bar,
+        "inset bar color comes from --shell-active-cue",
+      ).toContain(hexToRgb(value));
+    };
+
+    // Light: the cue is --accent-strong (4.09–4.52:1 on the light tints).
+    await expectBarToUse((await read()).accentStrong);
+    // Dark (non-lavender palette): the cue switches to the raw --accent
+    // (3.06–3.76:1 on the dark tints; --accent-strong would only reach
+    // 2.37–2.61:1 there).
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = "dark";
+      document.documentElement.dataset.palette = "ocean";
+    });
+    await expectBarToUse((await read()).accent);
+    // Lavender dark: scoped exception to --text-primary (12.1:1; the
+    // accent itself only reaches 2.89:1 on that tint).
+    await page.evaluate(() => {
+      document.documentElement.dataset.palette = "lavender";
+    });
+    await expectBarToUse((await read()).textPrimary);
+    // Reset for other tests.
+    await page.evaluate(() => {
+      delete document.documentElement.dataset.theme;
+      delete document.documentElement.dataset.palette;
+    });
   });
 
   test("tablet drawer keyboard operation: focus in, Escape back to trigger", async ({ page }) => {

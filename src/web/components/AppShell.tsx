@@ -220,6 +220,11 @@ export function AppShell({
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
+  // After a drawer item is selected, focus lands on the main content
+  // landmark (a sensible visible place, per the shell spec) instead of
+  // staying on the menu trigger behind the closed drawer.
+  const mainRef = useRef<HTMLElement | null>(null);
+  const focusMainAfterCloseRef = useRef(false);
 
   // The shell's user area owns the CSRF-protected Disconnect action
   // (design §5.1): it stays reachable on every screen, and there is
@@ -263,6 +268,15 @@ export function AppShell({
     };
   }, [drawerOpen]);
 
+  // When the drawer closes because a nav item was selected (rather than
+  // Escape or the close control), move focus to the main content landmark
+  // so the user lands on a sensible visible location.
+  useEffect(() => {
+    if (drawerOpen || !focusMainAfterCloseRef.current) return;
+    focusMainAfterCloseRef.current = false;
+    mainRef.current?.focus({ preventScroll: true });
+  }, [drawerOpen]);
+
   // Escape closes the drawer (focus returns to the trigger); Tab cycles
   // within the drawer so focus never escapes into the closed page behind.
   const handleDrawerKeyDown = useCallback(
@@ -301,7 +315,10 @@ export function AppShell({
       : !settingsOpen && activeScreen === entry.id;
     const activate = () => {
       onNavigate(entry.id);
-      if (inDrawer) closeDrawer();
+      if (inDrawer) {
+        focusMainAfterCloseRef.current = true;
+        closeDrawer();
+      }
     };
     const { Icon, label } = entry;
     return (
@@ -382,7 +399,7 @@ export function AppShell({
   if (layout === "desktop") {
     return (
       <div className="app-shell">
-        <aside className="shell-sidebar">
+        <aside className="shell-sidebar" aria-label="GitDatNote sidebar">
           <Brand />
           <RepositoryArea />
           <nav className="shell-nav" aria-label="Primary navigation">
@@ -395,7 +412,7 @@ export function AppShell({
           <UserArea connection={connection} disconnect={disconnect} />
         </aside>
         <div className="shell-main">
-          <main>{children}</main>
+          <main ref={mainRef} tabIndex={-1}>{children}</main>
         </div>
       </div>
     );
@@ -404,7 +421,7 @@ export function AppShell({
   if (layout === "tablet") {
     return (
       <div className="app-shell">
-        <aside className="shell-rail">
+        <aside className="shell-rail" aria-label="GitDatNote navigation rail">
           <button
             ref={menuTriggerRef}
             type="button"
@@ -425,7 +442,7 @@ export function AppShell({
           </nav>
         </aside>
         <div className="shell-main">
-          <main>{children}</main>
+          <main ref={mainRef} tabIndex={-1}>{children}</main>
         </div>
         {drawer}
       </div>
@@ -451,7 +468,7 @@ export function AppShell({
         </button>
       </header>
       <div className="shell-main">
-        <main>{children}</main>
+        <main ref={mainRef} tabIndex={-1}>{children}</main>
       </div>
       {drawer}
     </div>

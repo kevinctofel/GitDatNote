@@ -12,6 +12,16 @@
 .app-shell {
   /* Dark-mode-only desaturated accent tint (design.md §3.1). */
   --shell-tint: var(--accent-soft);
+  /*
+   * Active-state accent cue (sidebar inset bar + rail active icon) rendered
+   * on top of --shell-tint. Light mode uses --accent-strong
+   * (4.09–4.52:1 on the light tints); dark mode uses the raw --accent
+   * (3.06–3.76:1 on the dark tints, vs 2.37–2.61:1 for --accent-strong
+   * there), keeping both cues at or above the 3:1 non-text contrast
+   * threshold (WCAG 1.4.11). The scoped lavender-dark exception below
+   * mirrors the clay-light focus-ring exception in tokens.css.
+   */
+  --shell-active-cue: var(--accent-strong);
   display: flex;
   flex-direction: column; /* mobile: top bar stacks above the main column */
   align-items: stretch;
@@ -31,11 +41,31 @@
 
 :root[data-theme="dark"] .app-shell {
   --shell-tint: var(--accent-soft-dark);
+  --shell-active-cue: var(--accent);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .app-shell {
     --shell-tint: var(--accent-soft-dark);
+    --shell-active-cue: var(--accent);
+  }
+}
+
+/*
+ * Scoped exception (mirrors the clay-light focus-ring exception in
+ * tokens.css): lavender's dark accent measures 2.89:1 on its dark tint,
+ * below the 3:1 non-text threshold. The approved body-text token
+ * --text-primary measures 12.1:1 there; the tint fill, bold label, and
+ * aria-current keep the active state identifiable without relying on the
+ * cue's hue.
+ */
+:root[data-theme="dark"][data-palette="lavender"] .app-shell {
+  --shell-active-cue: var(--text-primary);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"])[data-palette="lavender"] .app-shell {
+    --shell-active-cue: var(--text-primary);
   }
 }
 
@@ -104,7 +134,7 @@
   margin: 0;
   padding: var(--space-2) var(--space-3);
   font-size: var(--text-xs);
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   background: var(--surface-sunken);
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-sm);
@@ -137,6 +167,20 @@
   cursor: pointer;
 }
 
+/*
+ * Approved focus treatment for the remaining shell controls (design §6/§9.2):
+ * repository selector, retry action, the Disconnect secondary button (task
+ * 2.3 user area), and the Help screen links. The 2px ring with 2px offset is
+ * always distinct from the active-nav tint state.
+ */
+.repo-area select:focus-visible,
+.repo-area-error button:focus-visible,
+.shell-user-actions .btn-secondary:focus-visible,
+.help-links a:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 /* Selected-repository header label (task 2.2): shown in the mobile topbar,
    every screen header, and the Settings header. */
 
@@ -154,12 +198,20 @@
   text-overflow: ellipsis;
 }
 
+/*
+ * Read-only badge (12px text → 4.5:1 required). Raw --warning on
+ * --warning-soft measures 4.12:1 in light mode, below the threshold in
+ * every palette (task 2.4 audit). The approved palette values are
+ * unchanged; the label moves to the approved body-text token --text-primary,
+ * the same text-on-state-surface pairing used by the nav hover/active
+ * tints. See tests/web/shell-contrast.test.ts.
+ */
 .selected-repo-readonly {
   flex: 0 0 auto;
   padding: 0 var(--space-1);
   font-size: var(--text-xs);
   font-weight: 600;
-  color: var(--warning);
+  color: var(--text-primary);
   background: var(--warning-soft);
   border-radius: var(--radius-sm);
 }
@@ -171,6 +223,13 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* Programmatic focus after drawer selection (main has tabindex="-1"): no
+   visible outline on the content column — the active screen's own
+   controls carry the focus-ring treatment. */
+.shell-main main:focus {
+  outline: none;
 }
 
 .shell-main main {
@@ -249,9 +308,9 @@
  */
 .shell-nav-item:not(.settings-entry)[aria-current="page"] {
   background: var(--shell-tint);
-  color: var(--accent-on-app);
+  color: var(--text-primary);
   font-weight: 600;
-  box-shadow: inset 2px 0 0 var(--accent-strong);
+  box-shadow: inset 2px 0 0 var(--shell-active-cue);
 }
 
 /*
@@ -383,7 +442,7 @@
 
 .shell-rail-item[aria-current="page"] {
   background: var(--shell-tint);
-  color: var(--accent-on-app);
+  color: var(--shell-active-cue);
 }
 
 /*
@@ -468,7 +527,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--text-xs);
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
 }
 
 /* Overlay drawer (tablet + mobile). */
@@ -607,5 +666,10 @@
 }
 
 .help-links a {
-  color: var(--accent-strong);
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.help-links a:hover {
+  color: var(--text-primary);
 }
