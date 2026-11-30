@@ -284,8 +284,13 @@
   color: currentColor;
 }
 
+/* Hover affordance: lift the button with the existing --shadow-md token.
+   Deliberately NOT a color or filter change — the fill (--accent-strong)
+   and label (--text-on-accent-strong) are unchanged, so the approved
+   Task 1.2 pairing holds in every palette and mode. See
+   tests/web/contrast.test.ts (task 2.3 hover regression). */
 .shell-connect-action:hover {
-  background: var(--accent);
+  box-shadow: var(--shadow-md);
 }
 
 .shell-connect-action:focus-visible {

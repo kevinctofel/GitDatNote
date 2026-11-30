@@ -124,6 +124,56 @@ test.describe("application shell", () => {
     await expect(page.locator("body")).toContainText("intercepted; no real sign-in");
   });
 
+  test("Connect GitHub hover keeps the approved pairing with a non-color shadow lift", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await routeSignedOutSession(page);
+    await page.goto("/");
+    const connect = page.locator(".shell-sidebar .shell-connect-action");
+    await expect(connect).toBeVisible();
+
+    // Resolve the live token values in the page and read the button's
+    // actual computed fill, label, and shadow (palette-independent).
+    const read = () =>
+      connect.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const root = getComputedStyle(document.documentElement);
+        return {
+          box: cs.boxShadow,
+          bg: cs.backgroundColor,
+          color: cs.color,
+          strong: root.getPropertyValue("--accent-strong").trim(),
+          onStrong: root.getPropertyValue("--text-on-accent-strong").trim(),
+        };
+      });
+    const hexToRgb = (hex: string) => {
+      const m = /^#([0-9a-f]{6})$/i.exec(hex);
+      if (m === null) throw new Error(`not a #RRGGBB hex: ${hex}`);
+      return (
+        `rgb(${parseInt(m[1].slice(0, 2), 16)}, ` +
+        `${parseInt(m[1].slice(2, 4), 16)}, ${parseInt(m[1].slice(4, 6), 16)})`
+      );
+    };
+
+    // Baseline (no hover): the approved pairing, no shadow.
+    const before = await read();
+    expect(before.box, "no shadow before hover").toBe("none");
+    expect(before.bg, "base fill is --accent-strong").toBe(hexToRgb(before.strong));
+    expect(before.color, "base label is --text-on-accent-strong").toBe(
+      hexToRgb(before.onStrong),
+    );
+
+    // Real hover: the :hover rule applies (the shadow lift appears) and the
+    // fill/label stay exactly the approved pairing — no color change.
+    await connect.hover();
+    await expect.poll(async () => (await read()).box).not.toBe("none");
+    const after = await read();
+    expect(after.box, "hover must add the --shadow-md lift").not.toBe("none");
+    expect(after.bg, "hover must keep the --accent-strong fill").toBe(hexToRgb(after.strong));
+    expect(after.color, "hover must keep the --text-on-accent-strong label").toBe(
+      hexToRgb(after.onStrong),
+    );
+  });
+
   test("signed-out desktop navigation is minimal and Help stays reachable", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await routeSignedOutSession(page);

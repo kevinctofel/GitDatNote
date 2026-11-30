@@ -576,3 +576,72 @@ describe("Settings entry contrast pairing (task 1.4 regression)", () => {
     },
   );
 });
+
+/**
+ * Task 2.3 regression guard — Connect GitHub hover pairing.
+ *
+ * Parses the ACTUAL `.shell-connect-action` base rule and its `:hover`
+ * variant from the shell component CSS (not token values in isolation) and
+ * verifies the hover state keeps the approved Task 1.2 pairing
+ * (`--text-on-accent-strong` on `--accent-strong`) in every palette × mode:
+ * the hover adds only a non-color `--shadow-md` lift and must not override
+ * the fill, override the label, or apply a filter (a brightness()-style
+ * filter dims the white label and broke the Ocean pairing in task 1.4).
+ */
+const SHELL_CSS = readFileSync(
+  new URL("../../src/web/components/shell.css", import.meta.url),
+  "utf8",
+);
+
+/** Declarations (property → value) of one shell.css rule by selector. */
+function shellRule(selector: string): Record<string, string> {
+  // Anchored at line start with `\s*{` so only the bare rule matches —
+  // the `svg`, `:hover`, and `:focus-visible` variants carry more text
+  // between the selector and the brace.
+  const match = new RegExp(`^${selector}\\s*\\{([^}]*)\\}`, "m").exec(SHELL_CSS);
+  if (match === null) {
+    throw new Error(`rule ${selector} not found in shell.css`);
+  }
+  const declarations: Record<string, string> = {};
+  for (const chunk of match[1].split(";")) {
+    const idx = chunk.indexOf(":");
+    if (idx === -1) continue;
+    declarations[chunk.slice(0, idx).trim()] = chunk.slice(idx + 1).trim();
+  }
+  return declarations;
+}
+
+describe("Connect GitHub hover pairing (task 2.3 regression)", () => {
+  const CONNECT_RULE = shellRule("\\.shell-connect-action");
+  const HOVER_RULE = shellRule("\\.shell-connect-action:hover");
+
+  it("hover keeps the approved pairing: only a --shadow-md lift, no fill, label, or filter override", () => {
+    expect(
+      HOVER_RULE["box-shadow"],
+      "hover must lift with the --shadow-md token",
+    ).toBe("var(--shadow-md)");
+    expect("background" in HOVER_RULE, "hover must not override the fill").toBe(false);
+    expect("color" in HOVER_RULE, "hover must not override the label").toBe(false);
+    expect("filter" in HOVER_RULE, "hover must not apply a filter").toBe(false);
+    // The approved Task 1.2 pairing on the base rule is intact, and the
+    // shared 2px focus-ring behavior is preserved.
+    expect(requireDecl(CONNECT_RULE, "color")).toBe("var(--text-on-accent-strong)");
+    expect(requireDecl(CONNECT_RULE, "background")).toBe("var(--accent-strong)");
+    expect(SHELL_CSS).toMatch(/\.shell-connect-action:focus-visible/);
+  });
+
+  it.each(PALETTES.flatMap((palette) => MODES.map((mode) => ({ palette, mode }))))(
+    "hover label contrast for $palette/$mode is >= 4.5:1",
+    ({ palette, mode }) => {
+      const tokens = tokenMapFor(palette, mode);
+      // The hover rule changes no colors, so the effective hover pairing
+      // is exactly the base rule's declared pairing.
+      const fg = resolveColor(tokenOf(requireDecl(CONNECT_RULE, "color")), tokens);
+      const bg = resolveColor(tokenOf(requireDecl(CONNECT_RULE, "background")), tokens);
+      expect(
+        contrastRatio(fg, bg),
+        `${palette}/${mode}: hover label ${fg} on hover fill ${bg}`,
+      ).toBeGreaterThanOrEqual(4.5);
+    },
+  );
+});
