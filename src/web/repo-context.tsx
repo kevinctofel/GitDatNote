@@ -24,18 +24,28 @@ export interface RepositoryContextValue {
   /**
    * Write permission for the selected repository, derived solely from the
    * server-provided `canWrite` on the selected repository. Every other
-   * state — unselected, loading, error, idle, or a read-only selection —
-   * yields `false`; there is no other path to write permission.
+   * state — inactive, preview, unselected, loading, error, idle, or a
+   * read-only selection — yields `false`; there is no other path to write
+   * permission.
+   * Preview always denies: its fixtures are sample data, never a live
+   * connection, even when a selected fixture reports canWrite: true.
    */
   canWrite: boolean;
   /**
    * Human-readable reason writing is denied while canWrite is false
-   * (not connected, loading, unavailable, no selection, read-only
-   * selection). Null only when canWrite is true. Future write affordances
-   * must be disabled with this reason shown.
+   * (inactive, preview, not connected, loading, unavailable, no selection,
+   * read-only selection). Null only when canWrite is true. Future write
+   * affordances must be disabled with this reason shown.
    */
   writeDeniedReason: string | null;
-  /** Select a repository by identity (owner + name). */
+  /**
+   * Select a repository by identity (owner + name). Only repositories
+   * present in the current loaded list can be selected, and the stored
+   * selection is always the object from that list — never a
+   * caller-supplied copy — so permission derives from server-provided
+   * data. A no-op unless the provider is active and the list is ready:
+   * retained list entries during loading or error are never selectable.
+   */
   selectRepository: (repository: Repository) => void;
   /** Re-fetch the repository list (error recovery). */
   retry: () => void;
@@ -166,9 +176,24 @@ export function RepositoryProvider({
     }
   }, [active, load, reset]);
 
-  const selectRepository = useCallback((repository: Repository) => {
-    setSelected(repository);
-  }, []);
+  const selectRepository = useCallback(
+    (repository: Repository) => {
+      // Only a repository present in the current loaded list can be
+      // selected, and only while the provider is active and the list is
+      // ready — retained list entries during loading or error are never
+      // selectable. The selection always stores the object from that
+      // list, never the caller-supplied copy, so the write permission
+      // derives from server-provided data, not from a caller.
+      if (!active || status !== "ready") return;
+      const match = repositories.find((repo) =>
+        sameRepository(repo, repository),
+      );
+      if (match !== undefined) {
+        setSelected(match);
+      }
+    },
+    [active, status, repositories],
+  );
 
   const retry = useCallback(() => {
     if (active) {
@@ -177,11 +202,21 @@ export function RepositoryProvider({
   }, [active, load]);
 
   // Write permission derives from the selected repository's
-  // server-provided canWrite value, and only while the list is ready.
-  // Loading, error, idle, unselected, and read-only states all deny
-  // writes, each with a textual reason.
+  // server-provided canWrite value, and only while the provider is active
+  // and the list is ready. Inactive, preview, loading, error, idle,
+  // unselected, and read-only states all deny writes, each with a textual
+  // reason.
   let writeDeniedReason: string | null = null;
-  if (status !== "ready") {
+  if (!active) {
+    // Inactive: no connection. Deny immediately with a reason — the reset
+    // effect that clears retained state runs after this render.
+    writeDeniedReason = "You are not connected to GitHub.";
+  } else if (preview) {
+    // Preview shows sample data only: writes are never available, even
+    // for a selected fixture that reports canWrite: true.
+    writeDeniedReason =
+      "Preview mode shows sample data; writing is not available.";
+  } else if (status !== "ready") {
     writeDeniedReason =
       status === "error"
         ? "Repositories are unavailable right now."
@@ -200,16 +235,23 @@ export function RepositoryProvider({
       repositories,
       detail,
       selected,
-      canWrite: status === "ready" && selected !== null && selected.canWrite,
+      canWrite:
+        active &&
+        !preview &&
+        status === "ready" &&
+        selected !== null &&
+        selected.canWrite,
       writeDeniedReason,
       selectRepository,
       retry,
     }),
     [
+      active,
       status,
       repositories,
       detail,
       selected,
+      preview,
       writeDeniedReason,
       selectRepository,
       retry,

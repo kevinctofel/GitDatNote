@@ -53,12 +53,14 @@ export function RepositoryArea({
   }
 
   return (
-    <RepositorySelector
-      id={selectorId}
-      repositories={repositories}
-      selected={selected}
-      onSelect={selectRepository}
-    />
+    <div className="repo-area">
+      <RepositorySelector
+        id={selectorId}
+        repositories={repositories}
+        selected={selected}
+        onSelect={selectRepository}
+      />
+    </div>
   );
 }
 
