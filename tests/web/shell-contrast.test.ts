@@ -29,7 +29,7 @@
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { test } from "vitest";
+import { expect, test } from "vitest";
 import {
   ACCENT_ON_APP_TOKENS,
   ACCENT_TOKENS,
@@ -309,4 +309,20 @@ test("active nav label and inset cue hold WCAG thresholds (derived from shell.cs
   if (failures.length > 0) {
     throw new Error(`Active nav/cue contrast failures:\n  ${failures.join("\n  ")}`);
   }
+});
+
+test("nav and rail hover/active backgrounds match the audited tint backgrounds (derived from shell.css)", () => {
+  // The contrast calculation above models the hover background as the 55%
+  // --shell-tint mix over the panel surface and the active background as
+  // --shell-tint itself. These assertions pin that modeling to the CSS
+  // actually shipped: if the hover mix ratio or the active background in
+  // shell.css changed, this fails — the audit's background assumptions can
+  // never silently drift from the real declarations.
+  const HOVER_BG = "color-mix(in srgb, var(--shell-tint) 55%, transparent)";
+  const ACTIVE_BG = "var(--shell-tint)";
+
+  expect(declFor(".shell-nav-item:not(.settings-entry):hover", "background")).toBe(HOVER_BG);
+  expect(declFor(".shell-rail-item:hover", "background")).toBe(HOVER_BG);
+  expect(declFor('.shell-nav-item:not(.settings-entry)[aria-current="page"]', "background")).toBe(ACTIVE_BG);
+  expect(declFor('.shell-rail-item[aria-current="page"]', "background")).toBe(ACTIVE_BG);
 });
