@@ -204,9 +204,9 @@ test.describe("GitHub connection flow (task 5.2, browser E2E)", () => {
     await expect(banner).toContainText("This is not a live GitHub connection.");
 
     // The fixture repositories (sample data only) populate the selector.
-    const select = page.locator("select#repository-select");
+    const select = page.locator("select#repository-select-sidebar");
     await select.waitFor({ state: "visible" });
-    await expectOptions(page, "select#repository-select", [
+    await expectOptions(page, "select#repository-select-sidebar", [
       "Choose a repository",
       "sample-org/sample-journal · read-only",
       "sample-org/sample-blog · read+write",
@@ -266,9 +266,9 @@ test.describe("GitHub connection flow (task 5.2, browser E2E)", () => {
 
     await page.goto("/");
 
-    const select = page.locator("select#repository-select");
+    const select = page.locator("select#repository-select-sidebar");
     await select.waitFor({ state: "visible" });
-    await expectOptions(page, "select#repository-select", [
+    await expectOptions(page, "select#repository-select-sidebar", [
       "Choose a repository",
       "octo-tester/public-notes · read+write",
       "octo-tester/private-journal · read+write",
@@ -302,7 +302,7 @@ test.describe("GitHub connection flow (task 5.2, browser E2E)", () => {
 
     await page.goto("/");
 
-    const select = page.locator("select#repository-select");
+    const select = page.locator("select#repository-select-sidebar");
     await select.waitFor({ state: "visible" });
 
     await select.selectOption({ label: "octo-tester/private-journal · read+write" });
@@ -360,7 +360,7 @@ test.describe("GitHub connection flow (task 5.2, browser E2E)", () => {
     await page.getByRole("button", { name: "Retry" }).click();
 
     // The retry recovered: the repository list is live and selectable.
-    await expectOptions(page, "select#repository-select", [
+    await expectOptions(page, "select#repository-select-sidebar", [
       "Choose a repository",
       "octo-tester/public-notes · read+write",
       "octo-tester/private-journal · read+write",

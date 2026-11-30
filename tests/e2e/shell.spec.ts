@@ -30,9 +30,48 @@ test.describe("application shell", () => {
     const width = await sidebar.evaluate((el) => el.getBoundingClientRect().width);
     expect(width).toBeCloseTo(248, 0);
     await expect(page.locator(".shell-brand .app-title")).toHaveText("GitDatNote");
-    await expect(page.locator(".shell-repo-slot")).toBeVisible();
+    await expect(page.locator(".shell-sidebar .repo-area-idle")).toHaveText(
+      "Repositories appear after you connect.",
+    );
     for (const label of ["Articles", "Drafts", "Published", "Sites", "Settings", "Help"]) {
       await expect(page.locator(".shell-sidebar button", { hasText: label })).toBeVisible();
+    }
+  });
+
+  test("repository area and selected-repository label are honest at desktop, tablet, and mobile widths", async ({ page }) => {
+    // Desktop: the sidebar carries the repository area; without a
+    // connection it honestly offers to connect, not a fake selector.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
+    await expect(page.locator(".shell-sidebar .repo-area-idle")).toHaveText(
+      "Repositories appear after you connect.",
+    );
+
+    // Tablet: the icon rail carries no repository label until the drawer
+    // opens; the menu trigger reaches the full navigation and repo area.
+    await page.setViewportSize({ width: 768, height: 800 });
+    await expect(page.locator(".shell-rail")).toBeVisible();
+    await expect(page.locator(".shell-topbar")).toHaveCount(0);
+    await page.locator(".shell-menu-trigger").click();
+    const drawer = page.locator(".shell-drawer");
+    await expect(drawer).toBeVisible();
+    await expect(drawer.locator(".repo-area-idle")).toHaveText(
+      "Repositories appear after you connect.",
+    );
+    await drawer.locator(".shell-drawer-close").click();
+
+    // Mobile: the top bar shows the honest not-connected repository label.
+    await page.setViewportSize({ width: 390, height: 800 });
+    await expect(page.locator(".shell-topbar-repo .selected-repo")).toHaveText(
+      "Not connected",
+    );
+
+    // No horizontal overflow at any of these widths.
+    for (const width of [1280, 768, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expect
+        .poll(async () => page.evaluate(() => document.body.scrollWidth))
+        .toBeLessThanOrEqual(width);
     }
   });
 

@@ -67,7 +67,7 @@ afterEach(() => {
 });
 
 describe("app shell — desktop layout (>= 1024px)", () => {
-  it("renders the branded sidebar with brand, repo slot, nav, and user area", async () => {
+  it("renders the branded sidebar with brand, repository area, nav, and user area", async () => {
     const { host, unmount } = await renderAt(1024, makeClient({ state: CONNECTED_SESSION }));
     try {
       expect(host.querySelector(".app-shell")).not.toBeNull();
@@ -75,7 +75,7 @@ describe("app shell — desktop layout (>= 1024px)", () => {
       expect(host.querySelector(".shell-rail")).toBeNull();
       expect(host.querySelector(".shell-topbar")).toBeNull();
       expect(host.querySelector(".shell-brand .app-title")?.textContent).toBe("GitDatNote");
-      expect(host.querySelector(".shell-repo-slot")).not.toBeNull();
+      expect(host.querySelector(".repo-area-empty")).not.toBeNull();
       expect(host.querySelector(".shell-user-area")).not.toBeNull();
 
       const primary = host.querySelector('nav[aria-label="Primary navigation"]');
@@ -162,10 +162,10 @@ describe("app shell — desktop layout (>= 1024px)", () => {
       const mainText = host.textContent ?? "";
       expect(mainText).toMatch(/arrives in a later phase/);
       expect(mainText).not.toMatch(/\d+ articles/i);
-      // The repository slot stays a labeled structural placeholder.
-      const mainSlots = host.querySelectorAll(".screen .shell-repo-slot");
-      expect(mainSlots.length).toBe(1);
-      expect(mainSlots[0].textContent).toMatch(/Repository selector/);
+      // Honest pre-selection state for an empty repository list.
+      const mainLabels = host.querySelectorAll(".screen .selected-repo");
+      expect(mainLabels.length).toBe(1);
+      expect(mainLabels[0].textContent).toMatch(/No repositories available/);
     } finally {
       unmount();
     }

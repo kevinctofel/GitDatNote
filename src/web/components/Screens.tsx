@@ -1,5 +1,5 @@
 import type { NavScreen } from "../types";
-import { RepositorySlot } from "./AppShell";
+import { SelectedRepositoryLabel } from "./RepositoryArea";
 
 export type PlaceholderScreenId = Exclude<NavScreen, "help">;
 
@@ -41,7 +41,7 @@ export function PlaceholderScreen({
     <section className="screen" aria-labelledby={`screen-${screen}-heading`}>
       <div className="screen-header">
         <h1 id={`screen-${screen}-heading`}>{copy.title}</h1>
-        <RepositorySlot />
+        <SelectedRepositoryLabel />
       </div>
       <p className="screen-body">{copy.body}</p>
       {connected ? null : (
@@ -60,7 +60,7 @@ export function HelpScreen() {
     <section className="screen" aria-labelledby="screen-help-heading">
       <div className="screen-header">
         <h1 id="screen-help-heading">Help</h1>
-        <RepositorySlot />
+        <SelectedRepositoryLabel />
       </div>
       <p className="screen-body">Setup and usage documentation for GitDatNote.</p>
       <ul className="help-links">

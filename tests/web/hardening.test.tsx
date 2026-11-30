@@ -3,6 +3,8 @@ import { act } from "react";
 import { describe, it, expect } from "vitest";
 import { App } from "../../src/web/App";
 import { ConnectedView } from "../../src/web/components/ConnectedView";
+import { RepositoryProvider } from "../../src/web/repo-context";
+import { ContextRepositorySelector } from "./test-repo-select";
 import { ApiError } from "../../src/web/api";
 import type { ApiClient, SessionOutcome } from "../../src/web/api";
 import type { Repository } from "../../src/shared/types";
@@ -39,9 +41,20 @@ describe("async request safety (hardening)", () => {
       listRepositories: () => Promise.resolve(REPOS),
     } as unknown as ApiClient;
 
-    const m = await mount(<ConnectedView client={slowClient} />);
+    const m = await mount(
+      <RepositoryProvider client={slowClient} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     // A newer load (fast client) is issued and completes first.
-    await rerender(m, <ConnectedView client={fastClient} />);
+    await rerender(
+      m,
+      <RepositoryProvider client={fastClient} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     await flush();
     // The stale, slower load resolves last — it must be dropped.
     resolveSlow([]);
@@ -61,7 +74,12 @@ describe("async request safety (hardening)", () => {
         }),
     } as unknown as ApiClient;
 
-    const m = await mount(<ConnectedView client={slowClient} />);
+    const m = await mount(
+      <RepositoryProvider client={slowClient} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     m.unmount(); // invalidate the in-flight load
     resolveSlow(REPOS); // late response: must not cause a state update
     await flush();
@@ -83,7 +101,11 @@ describe("async request safety (hardening)", () => {
         ),
     } as unknown as ApiClient;
 
-    const m = await mount(<ConnectedView client={client} />);
+    const m = await mount(
+      <RepositoryProvider client={client} active>
+        <ConnectedView />
+      </RepositoryProvider>,
+    );
     await flush();
 
     // Task 4.8: fixed, plain-language copy — the upstream message is not
@@ -195,7 +217,12 @@ describe("async request safety (hardening)", () => {
       listRepositories: () => Promise.resolve([repoB]),
     } as unknown as ApiClient;
 
-    const m = await mount(<ConnectedView client={firstClient} />);
+    const m = await mount(
+      <RepositoryProvider client={firstClient} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     await settle();
 
     // Select the repository through the accessible <select>.
@@ -208,7 +235,13 @@ describe("async request safety (hardening)", () => {
     expect(m.host.textContent).toMatch(/acme\/notes/);
 
     // Refresh with a list that no longer contains the selected repository.
-    await rerender(m, <ConnectedView client={secondClient} />);
+    await rerender(
+      m,
+      <RepositoryProvider client={secondClient} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     await settle();
 
     // The selected repository is gone; the selection is cleared.
@@ -241,7 +274,12 @@ describe("async request safety (hardening)", () => {
       listRepositories: () => Promise.resolve([repoAReadOnly]),
     } as unknown as ApiClient;
 
-    const m = await mount(<ConnectedView client={firstClient} />);
+    const m = await mount(
+      <RepositoryProvider client={firstClient} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     await settle();
 
     // Select the repository through the accessible <select>.
@@ -255,7 +293,13 @@ describe("async request safety (hardening)", () => {
     expect(m.host.textContent).toMatch(/read \+ write/);
 
     // Refresh with a list where the same repo's permissions changed.
-    await rerender(m, <ConnectedView client={secondClient} />);
+    await rerender(
+      m,
+      <RepositoryProvider client={secondClient} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     await settle();
 
     // The selection is refreshed to the new metadata (read-only now).

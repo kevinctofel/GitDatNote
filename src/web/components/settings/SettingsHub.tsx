@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { AppearanceTab } from "./AppearanceTab";
+import { SelectedRepositoryLabel } from "../RepositoryArea";
 
 const SETTINGS_TABS = [
   { id: "general", label: "General" },
@@ -65,6 +66,7 @@ export function SettingsHub({ onBack }: SettingsHubProps) {
     <section className="settings" id="settings-hub" aria-label="Settings">
       <header className="settings-header">
         <h1 className="settings-title">Settings</h1>
+        <SelectedRepositoryLabel />
         <button type="button" className="settings-back" onClick={onBack}>
           Back
         </button>

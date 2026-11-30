@@ -4,6 +4,7 @@ import type { ApiClient } from "../api";
 import type { ConnectionState, NavScreen } from "../types";
 import { useShellLayout } from "../shell-layout";
 import { useDisconnect } from "./use-disconnect";
+import { RepositoryArea, SelectedRepositoryLabel } from "./RepositoryArea";
 import type { ShellIconProps } from "./ShellIcons";
 import {
   ArticlesIcon,
@@ -67,23 +68,6 @@ const SECONDARY_NAV: NavEntry[] = [
 
 const DRAWER_FOCUSABLE_SELECTOR =
   "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])";
-
-/**
- * Structural placeholder for the site/repository selector. Repository
- * fetching, switching, read-only states, and error handling arrive in task
- * 2.2; this label marks the reserved position without implying behavior.
- */
-export function RepositorySlot() {
-  return (
-    <p
-      className="shell-repo-slot"
-      aria-label="Repository selector — structural placeholder; repository support arrives in a later task"
-    >
-      Repository selector
-      <span className="shell-repo-slot-note"> · added in a later task</span>
-    </p>
-  );
-}
 
 /**
  * The only avatar source the UI renders: an https URL on GitHub's own
@@ -347,7 +331,7 @@ export function AppShell({
             <CloseIcon size={20} />
           </button>
         </div>
-        <RepositorySlot />
+        <RepositoryArea variant="drawer" />
         <nav className="shell-nav" aria-label="Primary navigation">
           {PRIMARY_NAV.map((entry) => renderNavItem(entry, true))}
         </nav>
@@ -364,7 +348,7 @@ export function AppShell({
       <div className="app-shell">
         <aside className="shell-sidebar">
           <Brand />
-          <RepositorySlot />
+          <RepositoryArea />
           <nav className="shell-nav" aria-label="Primary navigation">
             {PRIMARY_NAV.map((entry) => renderNavItem(entry, false))}
           </nav>
@@ -415,11 +399,8 @@ export function AppShell({
     <div className="app-shell">
       <header className="shell-topbar">
         <Brand compact />
-        <span
-          className="shell-topbar-repo"
-          aria-label="Repository selector — structural placeholder; repository support arrives in a later task"
-        >
-          Repository selector
+        <span className="shell-topbar-repo">
+          <SelectedRepositoryLabel />
         </span>
         <button
           ref={menuTriggerRef}

@@ -4,6 +4,8 @@ import { describe, it, expect, vi } from "vitest";
 import { mount, flush } from "./test-utils";
 import { App } from "../../src/web/App";
 import { ConnectedView } from "../../src/web/components/ConnectedView";
+import { RepositoryProvider } from "../../src/web/repo-context";
+import { ContextRepositorySelector } from "./test-repo-select";
 import { DisconnectedView } from "../../src/web/components/DisconnectedView";
 import { ErrorView } from "../../src/web/components/ErrorView";
 import { ApiError } from "../../src/web/api";
@@ -26,7 +28,12 @@ describe("ConnectedView", () => {
     const client = {
       listRepositories: () => Promise.resolve([]),
     } as unknown as ApiClient;
-    const { host, unmount } = await mount(<ConnectedView client={client} />);
+    const { host, unmount } = await mount(
+      <RepositoryProvider client={client} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     await flush();
     expect(host.textContent ?? "").toMatch(/No repositories are available/);
     unmount();
@@ -44,7 +51,12 @@ describe("ConnectedView", () => {
           }),
         ),
     } as unknown as ApiClient;
-    const { host, unmount } = await mount(<ConnectedView client={client} />);
+    const { host, unmount } = await mount(
+      <RepositoryProvider client={client} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     await flush();
     expect(host.textContent ?? "").toMatch(
       /GitHub is unreachable — check your connection and retry/i,
@@ -60,7 +72,12 @@ describe("ConnectedView", () => {
     const client = {
       listRepositories: () => Promise.resolve(REPOS),
     } as unknown as ApiClient;
-    const { host, unmount } = await mount(<ConnectedView client={client} />);
+    const { host, unmount } = await mount(
+      <RepositoryProvider client={client} active>
+        <ConnectedView />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     await flush();
     const select = host.querySelector("select") as HTMLSelectElement | null;
     expect(select).not.toBeNull();
@@ -79,7 +96,12 @@ describe("ConnectedView", () => {
     const client = {
       listRepositories: () => Promise.resolve([]),
     } as unknown as ApiClient;
-    const { host, unmount } = await mount(<ConnectedView client={client} preview />);
+    const { host, unmount } = await mount(
+      <RepositoryProvider client={client} active preview>
+        <ConnectedView preview />
+        <ContextRepositorySelector />
+      </RepositoryProvider>,
+    );
     await flush();
     expect(host.textContent ?? "").toMatch(/sample data only/i);
     expect(host.querySelectorAll("option").length).toBeGreaterThan(1);
@@ -607,7 +629,9 @@ describe("ConnectedView avatar safety (task 3.6)", () => {
       csrfToken: CSRF_TOKEN,
     };
     const { host, unmount } = await mount(
-      <ConnectedView client={client} session={session} />,
+      <RepositoryProvider client={client} active>
+        <ConnectedView session={session} />
+      </RepositoryProvider>,
     );
     await flush();
     expect(host.querySelector("img.avatar")).toBeNull();
@@ -627,7 +651,9 @@ describe("ConnectedView avatar safety (task 3.6)", () => {
       csrfToken: CSRF_TOKEN,
     };
     const { host, unmount } = await mount(
-      <ConnectedView client={client} session={session} />,
+      <RepositoryProvider client={client} active>
+        <ConnectedView session={session} />
+      </RepositoryProvider>,
     );
     await flush();
     expect(host.querySelector("img.avatar")).toBeNull();

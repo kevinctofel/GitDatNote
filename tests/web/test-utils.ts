@@ -49,9 +49,10 @@ export async function rerender(
 }
 
 /**
- * Flush pending microtasks (e.g. an awaited `flush()` in a test's mock client)
- * so async state updates settle before assertions.
+ * Flush pending React work: drains microtasks and lets the scheduler process
+ * updates that were scheduled outside a discrete event handler (e.g. a mock
+ * client's promise resolving after a click), so assertions see settled state.
  */
 export function flush(): Promise<void> {
-  return Promise.resolve();
+  return act(async () => {});
 }

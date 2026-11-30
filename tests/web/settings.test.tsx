@@ -6,6 +6,7 @@ import { App } from "../../src/web/App";
 import { ThemeProvider } from "../../src/web/theme/theme-provider";
 import { APPEARANCE_STORAGE_KEY } from "../../src/web/theme/appearance";
 import { SettingsHub } from "../../src/web/components/settings/SettingsHub";
+import { RepositoryProvider } from "../../src/web/repo-context";
 import type { ApiClient } from "../../src/web/api";
 
 /** In-memory localStorage for happy-dom (window.localStorage is undefined). */
@@ -50,10 +51,16 @@ function rootAttribute(name: string): string | null {
   return document.documentElement.getAttribute(name);
 }
 
+const SETTINGS_CLIENT = {
+  listRepositories: () => Promise.resolve([]),
+} as unknown as ApiClient;
+
 async function mountSettings() {
   return mount(
     <ThemeProvider>
-      <SettingsHub onBack={() => {}} />
+      <RepositoryProvider client={SETTINGS_CLIENT} active>
+        <SettingsHub onBack={() => {}} />
+      </RepositoryProvider>
     </ThemeProvider>,
   );
 }
@@ -202,7 +209,13 @@ describe("Settings hub navigation (task 1.4)", () => {
 
   it("offers a Back button that leaves the hub", async () => {
     const onBack = vi.fn();
-    const mounted = await mount(<ThemeProvider><SettingsHub onBack={onBack} /></ThemeProvider>);
+    const mounted = await mount(
+      <ThemeProvider>
+        <RepositoryProvider client={SETTINGS_CLIENT} active>
+          <SettingsHub onBack={onBack} />
+        </RepositoryProvider>
+      </ThemeProvider>,
+    );
     const back = mounted.host.querySelector<HTMLButtonElement>(
       ".settings-back",
     );

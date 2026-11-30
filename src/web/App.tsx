@@ -9,6 +9,7 @@ import { DisconnectedView } from "./components/DisconnectedView";
 import { ErrorView } from "./components/ErrorView";
 import { HelpScreen, PlaceholderScreen } from "./components/Screens";
 import { SettingsHub } from "./components/settings/SettingsHub";
+import { RepositoryProvider } from "./repo-context";
 
 interface AppProps {
   /** Injectable API client (defaults to a real client in production). */
@@ -176,34 +177,35 @@ export function App({ client: clientProp }: AppProps = {}) {
             </button>
           </p>
         </section>
-        {preview && <ConnectedView client={client} preview />}
+        {preview && <ConnectedView preview />}
       </>
     );
   } else {
-    content = (
-      <ConnectedView
-        client={client}
-        session={connection.session}
-        onDisconnected={handleDisconnected}
-      />
-    );
+    content = <ConnectedView session={connection.session} />;
   }
 
   return (
-    <AppShell
-      connection={connection}
-      activeScreen={activeScreen}
-      settingsOpen={settingsOpen}
-      onNavigate={handleNavigate}
+    <RepositoryProvider
       client={client}
+      active={connection.status === "connected" || preview}
+      preview={preview}
       onDisconnected={handleDisconnected}
-      // Recovery for a CSRF-rejected logout from the shell's Disconnect:
-      // re-probe the session so a still-valid session can supply its
-      // stored (possibly fresh) CSRF token; a gone session reconciles to
-      // the disconnected view.
-      onRecheckSession={loadConnection}
     >
-      {content}
-    </AppShell>
+      <AppShell
+        connection={connection}
+        activeScreen={activeScreen}
+        settingsOpen={settingsOpen}
+        onNavigate={handleNavigate}
+        client={client}
+        onDisconnected={handleDisconnected}
+        // Recovery for a CSRF-rejected logout from the shell's Disconnect:
+        // re-probe the session so a still-valid session can supply its
+        // stored (possibly fresh) CSRF token; a gone session reconciles to
+        // the disconnected view.
+        onRecheckSession={loadConnection}
+      >
+        {content}
+      </AppShell>
+    </RepositoryProvider>
   );
 }
