@@ -28,13 +28,14 @@ Task ordering respects the foundation change's phases. Phases 1–2 are backend-
 
 The UI read/write flows depend on front-matter capabilities the shared module does not yet have. `src/shared/frontMatter.ts` currently implements `buildFrontMatter` only (it serializes a fixed `title`/`description`/`date`/`tags` set); it does **not** parse front matter, emit a `draft` field, or preserve other fields. This prerequisite must complete before Phase 3 (dashboard parse) and Phase 4 (editor save/publish) can rely on it. It is **separately scoped** and is **not** marked implemented by this design change.
 
-- [ ] 2P.1 Extend the shared front-matter module (or add a sibling shared module) to support the UI's read and write flows:
+- [x] 2P.1 Extend the shared front-matter module (or add a sibling shared module) to support the UI's read and write flows:
   - Safe parsing of existing Markdown front matter (parse the leading `---` YAML block into metadata + body without executing/evaluating; reject unsafe control characters; preserve the body exactly).
   - Draft/published status serialization: represent `draft: true/false` (draft = `true`; absent or `false` = published) in the serialized front matter.
   - Preservation of unrelated metadata on edits: parse all front-matter fields and re-emit any fields outside the known set unchanged, so editing title/description/date/tags/status does not drop other Eleventy fields.
   - Compatibility with existing SecondBrain/Eleventy content (faithful round-trip of existing posts' front matter, including their date formats and any extra fields).
   - Round-trip regression tests (parse → build → parse yields equivalent metadata; control-character and traversal edge cases).
   Verify: unit tests pass; a fixture of a real SecondBrain/Eleventy post round-trips without losing fields. **Do not assume the current `buildFrontMatter` supports parsing, draft, or preservation — it does not.**
+  Evidence (2026-11-30): `src/shared/frontMatter.ts` extended in place with `parseFrontMatter`, `applyFrontMatterEdits`, `getPostStatus` (hand-rolled strict YAML-subset parser — no new runtime dependency; zero-eval, rejects control chars, NUL, malformed YAML, traversal, and calendar-invalid ISO dates). `buildFrontMatter` byte-identical to prior output (legacy error message preserved). 40 new tests in `tests/unit/shared/frontMatterParse.test.ts` (parse→edit→parse round-trip, unedited-field raw-line preservation, literal/folded/block scalars, control-char + traversal rejection, status convention) plus 2 read-only fixtures (`tests/fixtures/front-matter/secondbrain-article.md`, `secondbrain-journal-entry.md`). Full vitest 1164/1164; lint clean; typecheck (web+server+integration) clean; web + server builds pass; offline integration 54/54; Playwright E2E 46/46; `openspec validate design-gitdatnote-ui` valid.
 
 ## Phase 3 — Article dashboard (after foundation 4.2)
 
