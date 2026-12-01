@@ -27,10 +27,11 @@
  *    nested mappings, and complex/nested structures). `null` values are
  *    re-emitted from their raw source and never edited through the API.
  *
- * Status convention (design A-03): `draft: true` marks a draft; an absent or
- * `false` `draft` field means published. `getPostStatus` implements this;
- * `buildFrontMatter` and `applyFrontMatterEdits` serialize it (draft emits
- * `draft: true`, published omits the field).
+ * Status convention (design A-03): a boolean `draft: true` marks a draft; an
+ * absent `draft` field or a boolean `false` means published; any other value
+ * is invalid. `getPostStatus` implements this strictly (invalid values
+ * throw); `buildFrontMatter` and `applyFrontMatterEdits` serialize it (draft
+ * emits `draft: true`, published omits the field).
  *
  * Platform independence: no Node or DOM APIs, no YAML library, no network.
  */
@@ -201,12 +202,20 @@ export function parseFrontMatter(markdown: string): ParsedPost {
 }
 
 /**
- * Approved status convention: `draft: true` is a draft; absent or `false`
- * (or any non-`true` value) is published.
+ * Approved status convention (design A-03), enforced strictly: a boolean
+ * `draft: true` marks a draft; an absent `draft` field or a boolean
+ * `draft: false` means published. Any other value (strings, numbers, `null`,
+ * block scalars, sequences, nested structures) is invalid and throws a
+ * clear error — it must never silently read as published.
  */
 export function getPostStatus(post: ParsedPost): PostStatus {
   const field = post.fields.find((f) => f.key === 'draft');
-  return field !== undefined && field.value === true ? 'draft' : 'published';
+  if (field === undefined) return 'published';
+  if (field.value === true) return 'draft';
+  if (field.value === false) return 'published';
+  throw new Error(
+    `getPostStatus: invalid draft value ${JSON.stringify(field.value)} (must be boolean true or false)`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -467,10 +476,17 @@ function parseInlineValue(vRaw: string): FrontMatterValue {
   if (v[0] === '"') return parseDoubleQuoted(v).value;
   if (v[0] === "'") return parseSingleQuoted(v).value;
   if (v[0] === '[') return parseFlowSequence(v);
-  if (v === 'true') return true;
-  if (v === 'false') return false;
-  if (v === 'null' || v === '~') return null;
+  const plain = stripTrailingComment(v);
+  if (plain === 'true') return true;
+  if (plain === 'false') return false;
+  if (plain === 'null' || plain === '~') return null;
   return parsePlainScalar(v);
+}
+
+/** Strip a trailing YAML comment (` # ...` — a `#` must be preceded by a space). */
+function stripTrailingComment(v: string): string {
+  const ci = v.indexOf(' #');
+  return (ci === -1 ? v : v.slice(0, ci)).trim();
 }
 
 /**
@@ -486,14 +502,22 @@ function parsePlainScalar(v: string): string | null {
   if (/:$/.test(v) || v.includes(': ')) {
     throw new Error(`parseFrontMatter: malformed plain scalar "${v}" (embedded mapping)`);
   }
-  const ci = v.indexOf(' #');
-  if (ci !== -1) v = v.slice(0, ci);
-  v = v.trim();
+  v = stripTrailingComment(v);
   if (v === '') return null;
   return v;
 }
 
-/** A flow sequence `[a, b]` of scalar items, single-line, no nesting. */
+/**
+ * A single-line flow sequence `[a, b]` of scalar items, no nesting.
+ *
+ * Items are split with quote and escape awareness: a comma inside a
+ * double-quoted item (where `\` escapes apply) or a single-quoted item
+ * (where `''` is the only escape) is part of the item, never a separator.
+ * Quoted items may therefore contain commas, brackets, and backslash
+ * escapes. Unquoted items are plain scalars. An unquoted `[` or `]` inside
+ * the sequence is rejected as nested structure, and each item is validated
+ * by the same scalar parsers used for top-level values.
+ */
 function parseFlowSequence(s: string): string[] {
   if (s[0] !== '[') throw new Error('parseFrontMatter: malformed flow sequence');
   const close = s.lastIndexOf(']');
@@ -503,15 +527,71 @@ function parseFlowSequence(s: string): string[] {
     throw new Error('parseFrontMatter: unexpected content after flow sequence');
   }
   const inner = s.slice(1, close);
-  if (inner.includes('[') || inner.includes(']')) {
-    throw new Error('parseFrontMatter: nested flow sequences are not supported');
+  if (inner.trim() === '') return [];
+
+  const rawItems: string[] = [];
+  let buf = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote === null) {
+      if (ch === ',') {
+        const t = buf.trim();
+        if (t === '') throw new Error('parseFrontMatter: empty item in flow sequence');
+        rawItems.push(t);
+        buf = '';
+      } else if (ch === '"') {
+        quote = '"';
+        buf += ch;
+      } else if (ch === "'") {
+        quote = "'";
+        buf += ch;
+      } else if (ch === '[' || ch === ']') {
+        throw new Error('parseFrontMatter: nested flow sequences are not supported');
+      } else {
+        buf += ch;
+      }
+    } else if (quote === '"') {
+      if (ch === '\\') {
+        const esc = inner.slice(i + 1, i + 2);
+        if (esc === '') throw new Error('parseFrontMatter: unterminated escape in quoted value');
+        if (esc === 'x' || esc === 'u' || esc === 'U') {
+          throw new Error('parseFrontMatter: hex escapes are not supported');
+        }
+        const mapped = DQ_ESCAPES[esc];
+        if (mapped === undefined) {
+          throw new Error(`parseFrontMatter: unsupported escape "\\${esc}"`);
+        }
+        buf += ch + esc;
+        i += 1; // consume the escaped character
+      } else if (ch === '"') {
+        quote = null;
+        buf += ch;
+      } else {
+        buf += ch;
+      }
+    } else {
+      if (ch === "'") {
+        if (inner[i + 1] === "'") {
+          buf += "''";
+          i += 1; // consume the doubled quote
+        } else {
+          quote = null;
+          buf += ch;
+        }
+      } else {
+        buf += ch;
+      }
+    }
   }
-  const trimmed = inner.trim();
-  if (trimmed === '') return [];
-  const items = trimmed.split(',');
-  return items.map((item) => {
-    const t = item.trim();
-    if (t === '') throw new Error('parseFrontMatter: empty item in flow sequence');
+  if (quote !== null) {
+    throw new Error('parseFrontMatter: unterminated quoted value in flow sequence');
+  }
+  const last = buf.trim();
+  if (last !== '') rawItems.push(last);
+  if (rawItems.length === 0) return [];
+
+  return rawItems.map((t) => {
     if (t[0] === '"') return parseDoubleQuoted(t).value;
     if (t[0] === "'") return parseSingleQuoted(t).value;
     if (t[0] === '[') throw new Error('parseFrontMatter: nested flow sequences are not supported');

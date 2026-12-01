@@ -16,6 +16,16 @@ const fixtureDir = path.join(
 );
 const articleSrc = readFileSync(path.join(fixtureDir, 'secondbrain-article.md'), 'utf8');
 const journalSrc = readFileSync(path.join(fixtureDir, 'secondbrain-journal-entry.md'), 'utf8');
+// Provenance: sanitized copy of a real published SecondBrain/Eleventy post —
+// the front matter is verbatim and the body is the first paragraph of
+// Articles/2020-07-24-Goodbye-Hugo-hello-Gatsby.md in the local SecondBrain
+// vault (kctofel.com), copied read-only on 2026-12-01.
+const realArticleSrc = readFileSync(
+  path.join(fixtureDir, 'secondbrain-goodbye-hugo-hello-gatsby.md'),
+  'utf8',
+);
+const realArticleBody =
+  'After a month of [considering a switch of the Static Site Generator, or SSG, that creates the pages for this blog](/n/articles/the-great-gatsby-vs-hugo-for-static-site-generation/), I decided to make the switch. As of now, [Gatsby](https://www.gatsbyjs.org/), which replaces Hugo for me, is the tool creating the static files from the blog GitHub repo where the content is stored.\n';
 
 const articleBody = [
   '',
@@ -147,6 +157,63 @@ describe('parseFrontMatter: SecondBrain journal fixture', () => {
   });
 });
 
+describe('real SecondBrain post fixture (sanitized, read-only provenance)', () => {
+  it('parses the real front matter with its exact Eleventy metadata', () => {
+    const post = parseFrontMatter(realArticleSrc);
+    expect(post.hasFrontMatter).toBe(true);
+    expect(post.fields.map((f) => f.key)).toEqual(['title', 'description', 'date', 'tags']);
+    const byKey = new Map(post.fields.map((f) => [f.key, f]));
+    expect(byKey.get('title')?.value).toBe('Goodbye Hugo, hello Gatsby!');
+    expect(byKey.get('description')?.value).toBe(
+      'After a month of considering a switch of the Static Site Generator, or SSG, that creates the pages for this blog…',
+    );
+    expect(byKey.get('date')?.value).toBe('2020-07-24');
+    expect(byKey.get('tags')?.value).toEqual(['article', 'gatsby']);
+    expect(getPostStatus(post)).toBe('published');
+  });
+
+  it('preserves the real body byte-for-byte and re-emits unedited docs verbatim', () => {
+    const post = parseFrontMatter(realArticleSrc);
+    expect(post.body).toBe(realArticleBody);
+    expect(applyFrontMatterEdits(post, {})).toBe(realArticleSrc);
+  });
+
+  it('round-trips real metadata: build → parse keeps the same typed values', () => {
+    const post = parseFrontMatter(realArticleSrc);
+    const byKey = new Map(post.fields.map((f) => [f.key, f]));
+    const built = buildFrontMatter({
+      title: byKey.get('title')!.value as string,
+      description: byKey.get('description')!.value as string,
+      date: byKey.get('date')!.value as string,
+      tags: byKey.get('tags')!.value as string[],
+    });
+    const reparsed = parseFrontMatter(built);
+    const rb = new Map(reparsed.fields.map((f) => [f.key, f]));
+    expect(rb.get('title')?.value).toBe(byKey.get('title')?.value);
+    expect(rb.get('description')?.value).toBe(byKey.get('description')?.value);
+    expect(rb.get('date')?.value).toBe(byKey.get('date')?.value);
+    expect(rb.get('tags')?.value).toEqual(byKey.get('tags')?.value);
+    expect(getPostStatus(reparsed)).toBe('published');
+  });
+
+  it('editing known fields keeps unrelated real fields verbatim and the body intact', () => {
+    const post = parseFrontMatter(realArticleSrc);
+    const edited = applyFrontMatterEdits(post, {
+      title: 'Goodbye Hugo, hello Gatsby (updated)',
+      status: 'draft',
+    });
+    const reparsed = parseFrontMatter(edited);
+    expect(reparsed.body).toBe(post.body);
+    const byKey = new Map(reparsed.fields.map((f) => [f.key, f]));
+    expect(byKey.get('date')?.value).toBe('2020-07-24');
+    expect(byKey.get('tags')?.value).toEqual(['article', 'gatsby']);
+    expect(byKey.get('description')?.rawLines).toEqual([
+      'description: After a month of considering a switch of the Static Site Generator, or SSG, that creates the pages for this blog…',
+    ]);
+    expect(getPostStatus(reparsed)).toBe('draft');
+  });
+});
+
 describe('parse → build → parse round trip', () => {
   it('round-trips canonical built front matter', () => {
     const built = buildFrontMatter({
@@ -199,9 +266,17 @@ describe('status convention', () => {
     expect(parseStatus('---\ntitle: X')).toBe('published');
   });
 
-  it('a non-boolean draft value (string, number) is published', () => {
-    expect(parseStatus('---\ndraft: "true"')).toBe('published');
-    expect(parseStatus('---\ndraft: 1')).toBe('published');
+  it('an invalid draft value fails clearly instead of silently publishing', () => {
+    expect(() => parseStatus('---\ndraft: "true"')).toThrow(/invalid draft value/);
+    expect(() => parseStatus('---\ndraft: 1')).toThrow(/invalid draft value/);
+    expect(() => parseStatus('---\ndraft: yes')).toThrow(/invalid draft value/);
+    expect(() => parseStatus('---\ndraft:')).toThrow(/invalid draft value/);
+    expect(() => parseStatus('---\ndraft: [true]')).toThrow(/invalid draft value/);
+  });
+
+  it('a boolean draft with a trailing comment still reads as that boolean', () => {
+    expect(parseStatus('---\ndraft: true # hold')).toBe('draft');
+    expect(parseStatus('---\ndraft: false # shipped')).toBe('published');
   });
 
   it('edits flip the status correctly in both directions', () => {
@@ -442,6 +517,63 @@ describe('value shapes', () => {
     expect(single.fields.find((f) => f.key === 'title')?.value).toBe("it's");
     const doubled = parseFrontMatter('---\ntitle: "a\\nb"\n---\n');
     expect(doubled.fields.find((f) => f.key === 'title')?.value).toBe('a\nb');
+  });
+});
+
+describe('flow sequences: quote and escape aware item splitting', () => {
+  const tagsOf = (doc: string): unknown =>
+    parseFrontMatter(doc).fields.find((f) => f.key === 'tags')?.value;
+
+  it('keeps commas inside double-quoted items as part of the item', () => {
+    expect(tagsOf('---\ntags: ["linux, drivers", kernel]\n---\nx')).toEqual([
+      'linux, drivers',
+      'kernel',
+    ]);
+  });
+
+  it('keeps commas inside single-quoted items and decodes doubled quotes', () => {
+    expect(tagsOf("---\ntags: ['it''s, ok', b]\n---\nx")).toEqual(["it's, ok", 'b']);
+  });
+
+  it('decodes backslash escapes inside quoted items and allows brackets', () => {
+    expect(tagsOf('---\ntags: ["a\\nb", "[c]"]\n---\nx')).toEqual(['a\nb', '[c]']);
+  });
+
+  it('round-trips comma-bearing tags through build → parse → build', () => {
+    const tags = ['linux, drivers', 'a "quoted" tag', "it's"];
+    const built = buildFrontMatter({ title: 'T', date: '2026-01-01', tags });
+    const parsed = parseFrontMatter(built);
+    expect(parsed.fields.find((f) => f.key === 'tags')?.value).toEqual(tags);
+    const rebuilt = buildFrontMatter({
+      title: parsed.fields.find((f) => f.key === 'title')!.value as string,
+      date: parsed.fields.find((f) => f.key === 'date')!.value as string,
+      tags: parsed.fields.find((f) => f.key === 'tags')!.value as string[],
+    });
+    expect(rebuilt).toBe(built);
+  });
+
+  it('unrelated edits preserve comma-bearing tag lines; tag edits re-emit canonically', () => {
+    const doc =
+      '---\ntitle: "T"\neleventyExcludeFromCollections: true\ntags: ["a, b", c]\n---\nbody\n';
+    const post = parseFrontMatter(doc);
+    expect(post.fields.find((f) => f.key === 'tags')?.value).toEqual(['a, b', 'c']);
+
+    const untouched = applyFrontMatterEdits(post, { title: 'U' });
+    expect(untouched).toContain('tags: ["a, b", c]');
+    expect(applyFrontMatterEdits(post, {})).toBe(doc);
+
+    const edited = applyFrontMatterEdits(post, { tags: ['x, y', 'z'] });
+    expect(edited).toContain('tags: ["x, y", "z"]');
+    const reparsed = parseFrontMatter(edited);
+    expect(reparsed.fields.find((f) => f.key === 'tags')?.value).toEqual(['x, y', 'z']);
+    expect(reparsed.body).toBe('body\n');
+  });
+
+  it('still rejects nested, empty, and unterminated flow sequences', () => {
+    expect(() => parseFrontMatter('---\ntags: [a, [b]]\n---\nx')).toThrow(/nested/);
+    expect(() => parseFrontMatter('---\ntags: [a, , b]\n---\nx')).toThrow(/empty item/);
+    expect(() => parseFrontMatter('---\ntags: ["a\n---\nx')).toThrow(/unterminated/);
+    expect(() => parseFrontMatter('---\ntags: ["a, b]\n---\nx')).toThrow(/unterminated/);
   });
 });
 
