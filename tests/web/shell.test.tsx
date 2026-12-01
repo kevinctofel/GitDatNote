@@ -149,8 +149,19 @@ describe("app shell — desktop layout (>= 1024px)", () => {
     }
   });
 
-  it("navigates to placeholder screens with an accessible active state", async () => {
-    const { host, unmount } = await renderAt(1024, makeClient({ state: CONNECTED_SESSION }));
+  it("navigates to the Articles screen with an accessible active state", async () => {
+    const contentCalls: string[] = [];
+    const client = {
+      getSession: () => Promise.resolve({ state: CONNECTED_SESSION }),
+      listRepositories: () => Promise.resolve([]),
+      connectGithub: () => undefined,
+      disconnectGithub: () => Promise.resolve(undefined),
+      readContent: (...args: unknown[]) => {
+        contentCalls.push(String(args[2]));
+        return Promise.reject(new Error("no content request expected"));
+      },
+    } as unknown as ApiClient;
+    const { host, unmount } = await renderAt(1024, client);
     try {
       const articles = buttonByText(host, "Articles")!;
       await act(async () => {
@@ -159,14 +170,17 @@ describe("app shell — desktop layout (>= 1024px)", () => {
       expect(articles.getAttribute("aria-current")).toBe("page");
       expect(headingWith(host, "Articles")).toBe(true);
 
-      // Honest placeholder: no fabricated counts, no editing/publishing claims.
+      // Honest pre-selection state for an empty repository list (task 3.1):
+      // no fabricated articles, and no live content request is issued.
       const mainText = host.textContent ?? "";
-      expect(mainText).toMatch(/arrives in a later phase/);
       expect(mainText).not.toMatch(/\d+ articles/i);
-      // Honest pre-selection state for an empty repository list.
       const mainLabels = host.querySelectorAll(".screen .selected-repo");
       expect(mainLabels.length).toBe(1);
       expect(mainLabels[0].textContent).toMatch(/No repositories available/);
+      expect(host.querySelector(".screen")?.textContent).toMatch(
+        /Select a repository to view its articles/,
+      );
+      expect(contentCalls).toEqual([]);
     } finally {
       unmount();
     }

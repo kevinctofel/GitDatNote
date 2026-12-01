@@ -5,6 +5,7 @@ import type { ConnectionState, NavScreen } from "./types";
 import type { NavTarget } from "./components/AppShell";
 import { AppShell } from "./components/AppShell";
 import { ApiErrorRecovery } from "./components/ApiErrorRecovery";
+import { ArticleList } from "./components/ArticleList";
 import { ConnectedView } from "./components/ConnectedView";
 import { DisconnectedView } from "./components/DisconnectedView";
 import { ErrorView } from "./components/ErrorView";
@@ -159,13 +160,18 @@ export function App({ client: clientProp }: AppProps = {}) {
     // Task 2.3: privileged content screens render only with a live
     // connected session (the navigation gate above prevents reaching them
     // while signed out; this is the render-level boundary).
-    content = (
-      <PlaceholderScreen
-        screen={activeScreen}
-        connected={connection.status === "connected"}
-        onConnect={() => client.connectGithub()}
-      />
-    );
+    // Task 3.1: Articles is the first real content screen; the other three
+    // stay honest placeholders until tasks 3.2–3.4.
+    content =
+      activeScreen === "articles" ? (
+        <ArticleList client={client} />
+      ) : (
+        <PlaceholderScreen
+          screen={activeScreen}
+          connected={connection.status === "connected"}
+          onConnect={() => client.connectGithub()}
+        />
+      );
   } else if (connection.status === "loading") {
     content = (
       <section aria-busy="true">

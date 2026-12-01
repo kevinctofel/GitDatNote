@@ -5,6 +5,7 @@
 @import "./theme/tokens.css";
 @import "./components/settings.css";
 @import "./components/shell.css";
+@import "./components/article-list.css";
 
 * {
   box-sizing: border-box;
