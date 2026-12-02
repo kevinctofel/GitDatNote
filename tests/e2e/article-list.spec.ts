@@ -165,7 +165,11 @@ async function openArticlesAndSelectBlog(page: Page): Promise<void> {
   await page
     .locator("select#repository-select-sidebar")
     .selectOption(`${OWNER}/${BLOG}`);
-  await expect(page.locator(".article-row").first()).toBeVisible();
+  // Wait for a real row: skeleton rows share the .article-row class, so a
+  // .article-row wait can pass while the list is still loading and the next
+  // assertion can read an empty list. The first title only exists once real
+  // rows have rendered (all rows commit together in one render).
+  await expect(page.locator(".article-title").first()).toBeVisible();
 }
 
 function rowTitles(page: Page) {
@@ -215,8 +219,9 @@ test.describe("article list", () => {
     await routeConnectedFixtures(page);
     await openArticlesAndSelectBlog(page);
 
-    // Newest first; the undated article sorts last.
-    expect(await rowTitles(page)).toEqual([
+    // Newest first; the undated article sorts last. Poll: the snapshot read
+    // must not race a still-settling list (all rows commit together).
+    await expect.poll(async () => rowTitles(page)).toEqual([
       "Beta: Second Post",
       "Alpha: First Post",
       "Gamma: No Date",
@@ -226,7 +231,7 @@ test.describe("article list", () => {
     await expect(page.locator(".article-row").first().locator(".article-title")).toHaveText(
       "Alpha: First Post",
     );
-    expect(await rowTitles(page)).toEqual([
+    await expect.poll(async () => rowTitles(page)).toEqual([
       "Alpha: First Post",
       "Beta: Second Post",
       "Gamma: No Date",
@@ -258,14 +263,14 @@ test.describe("article list", () => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await routeConnectedFixtures(page);
     await openArticlesAndSelectBlog(page);
-    expect(await rowTitles(page)).toHaveLength(3);
+    await expect.poll(async () => rowTitles(page)).toHaveLength(3);
 
     await page
       .locator("select#repository-select-sidebar")
       .selectOption(`${OWNER}/${JOURNAL}`);
     const first = page.locator(".article-row").first();
     await expect(first.locator(".article-title")).toHaveText("Journal One");
-    expect(await rowTitles(page)).toEqual(["Journal One"]);
+    await expect.poll(async () => rowTitles(page)).toEqual(["Journal One"]);
   });
 
   test("no horizontal overflow on the Articles screen at 320/768/1024/1280 px", async ({ page }) => {
