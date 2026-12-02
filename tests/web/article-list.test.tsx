@@ -7,7 +7,8 @@
  *   Draft/Published badge, and an Article date sourced only from front matter;
  * - sorting defaults to newest Article date (missing dates sort last) and the
  *   sort control switches honestly;
- * - the per-row ⋯ menu structure exists without wired actions (3.3);
+ * - the per-row ⋯ affordance exists, clearly unavailable in 3.1 (its
+ *   actions land in 3.3), with an accessible explanation;
  * - no New Article / search / filter controls are presented in 3.1;
  * - the list stays tied to the selected repository: no live content requests
  *   in sample preview or while disconnected, no stale rows after a
@@ -169,10 +170,10 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
     client,
     calls,
     resolveDeferredListing(key: string): void {
-      const base = key.slice(0, key.indexOf("<root>"));
+      const base = key.slice(0, key.indexOf("<root>")); // "owner/name/"
       const children = Object.keys(options.files)
-        .filter((k) => k.startsWith(`${base}/`) && k.length > base.length + 1)
-        .map((k) => k.slice(base.length + 1))
+        .filter((k) => k.startsWith(base) && k.length > base.length)
+        .map((k) => k.slice(base.length))
         .map((name) => ({ name, type: "file" as const, sha: "sha-x", size: 1 }));
       deferredResolvers.get(key)?.({ type: "directory", path: "", children });
     },
@@ -286,20 +287,23 @@ describe("article list — rows and fields (design §5.2)", () => {
         "Body of a post with no front-matter title.",
       );
 
-      // Per-row ⋯ menu structure, no wired actions.
+      // Per-row ⋯ affordance: retained structure, clearly unavailable in
+      // 3.1 (its actions land in 3.3), with an accessible explanation.
       const menuButtons = mounted.host.querySelectorAll(".article-menu-toggle");
       expect(menuButtons.length).toBe(4);
       const first = menuButtons[0] as HTMLButtonElement;
-      expect(first.getAttribute("aria-label")).toMatch(/^More options for /);
-      expect(first.getAttribute("aria-expanded")).toBe("false");
-      await act(async () => {
-        first.click();
-      });
-      await flush();
-      const menu = mounted.host.querySelector(".article-menu");
-      expect(menu).not.toBeNull();
-      expect(menu!.textContent).toContain("later task");
-      expect(menu!.textContent).not.toMatch(/Edit|Delete/i);
+      expect(first.textContent).toContain("⋯");
+      expect(first.disabled).toBe(true);
+      expect(first.getAttribute("aria-label")).toMatch(
+        /^More options for .* — unavailable$/,
+      );
+      const noteId = first.getAttribute("aria-describedby");
+      expect(noteId).not.toBeNull();
+      const note = document.getElementById(noteId!);
+      expect(note).not.toBeNull();
+      expect(note!.textContent).toMatch(/not available yet/i);
+      // No menu can open: the affordance is unavailable, not dead.
+      expect(mounted.host.querySelector(".article-menu")).toBeNull();
       // No dead New Article / search / filter controls anywhere on the screen.
       const screen = mounted.host.querySelector("main");
       expect(screen?.textContent).not.toContain("New Article");
@@ -488,6 +492,73 @@ describe("article list — repository/session coupling", () => {
       await flush();
       expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
       expect(rowTitles(mounted.host)).not.toContain("Beta: Second Post");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("switching from a loaded repository to one whose listing is pending never shows old rows under the new label", async () => {
+    const { client, resolveDeferredListing } = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: { ...BLOG_FILES, ...JOURNAL_FILES },
+      deferListingFor: "octo/journal/<root>",
+    });
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      // The blog is already loaded: its rows are visible.
+      await selectRepo(mounted.host, "octo", "blog");
+      expect(rowTitles(mounted.host)).toHaveLength(4);
+
+      // Switch to the journal, whose root listing never settles yet.
+      await selectRepo(mounted.host, "octo", "journal");
+      // Before the journal's response settles: no blog rows may appear
+      // under the journal label — the loading state holds instead.
+      expect(rowTitles(mounted.host)).toEqual([]);
+      expect(
+        mounted.host.querySelectorAll(".article-row:not(.article-row-skeleton)"),
+      ).toHaveLength(0);
+      expect(mounted.host.querySelector(".article-list-skeleton")).not.toBeNull();
+
+      // The journal's own response settles: only journal rows appear.
+      resolveDeferredListing("octo/journal/<root>");
+      await flush();
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+      expect(
+        mounted.host.querySelectorAll(".article-row:not(.article-row-skeleton)"),
+      ).toHaveLength(1);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("switching from a failed repository to one whose listing is pending never shows the old error under the new label", async () => {
+    const { client, resolveDeferredListing } = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: { ...BLOG_FILES, ...JOURNAL_FILES },
+      deferListingFor: "octo/journal/<root>",
+      failFile: "octo/blog/beta.md",
+    });
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      // The blog listing fails: an honest error tied to the blog.
+      await selectRepo(mounted.host, "octo", "blog");
+      expect(mounted.host.querySelector(".article-error")).not.toBeNull();
+      expect(rowTitles(mounted.host)).toEqual([]);
+
+      // Switch to the journal before its listing settles: the old blog
+      // error must not appear under the journal label.
+      await selectRepo(mounted.host, "octo", "journal");
+      expect(mounted.host.querySelector(".article-error")).toBeNull();
+      expect(rowTitles(mounted.host)).toEqual([]);
+      expect(mounted.host.querySelector(".article-list-skeleton")).not.toBeNull();
+
+      // The journal's own response settles: its rows, still no error.
+      resolveDeferredListing("octo/journal/<root>");
+      await flush();
+      expect(mounted.host.querySelector(".article-error")).toBeNull();
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
     } finally {
       mounted.unmount();
     }

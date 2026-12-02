@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApiClient, ApiError } from "../api";
 import {
   ARTICLE_STATUS_LABEL,
@@ -22,25 +22,36 @@ import { SelectedRepositoryLabel } from "./RepositoryArea";
  * excerpt, a textual Draft/Published badge, and the front-matter Article
  * date (nothing fabricated). A sort control defaults to newest date.
  *
- * Scope honesty (3.1): the per-row ⋯ menu exists as structure only — no Edit
- * action before 3.2/3.3, no delete, no New Article/search/filter controls
- * (those land in 3.2–3.4). The list is bound to the repository selected by
- * the shared RepositoryProvider: no content requests while repositories are
- * loading or unselected, and a repository switch (or session loss) invalidates
- * any in-flight response so stale rows are never rendered.
+ * Scope honesty (3.1): the per-row ⋯ affordance exists as structure only,
+ * presented as clearly unavailable until its actions land in a later task
+ * (3.3), with an accessible explanation — no wired Edit (3.2/3.3), no
+ * delete, no New Article/search/filter controls (those land in 3.2–3.4).
+ * The list is bound to the repository selected by the shared
+ * RepositoryProvider: no content requests while repositories are loading
+ * or unselected, and a repository switch (or session loss) invalidates any
+ * in-flight response so stale rows are never rendered. Ready/error state
+ * is tagged with the repository identity that produced it and gated
+ * synchronously against the current selection, so old rows and old errors
+ * can never appear under a different repository's label — not even in the
+ * single render between a selection change and the invalidating load.
  *
  * Any failed read or invalid front matter surfaces as an honest list-level
- * error — never a partial list presented as complete (spec: "no partial list
- * is presented as complete").
+ * error — never a partial list presented as complete (spec: "no partial
+ * list is presented as complete").
  */
 interface ArticleListProps {
   client: ApiClient;
 }
 
+/**
+ * List state for the selected repository. Settled states (ready/error)
+ * carry the `repoKey` (owner/name) of the repository that produced them,
+ * so a render can be gated synchronously against the current selection.
+ */
 type ListState =
   | { kind: "loading" }
-  | { kind: "error"; detail: ErrorDetail }
-  | { kind: "ready"; rows: ArticleRow[] };
+  | { kind: "error"; detail: ErrorDetail; repoKey: string }
+  | { kind: "ready"; rows: ArticleRow[]; repoKey: string };
 
 function detailFromError(err: unknown): ErrorDetail {
   if (err instanceof ApiError) return err.detail;
@@ -67,64 +78,30 @@ function detailFromError(err: unknown): ErrorDetail {
 }
 
 /**
- * Per-row ⋯ action menu (design §5.2 structure). In 3.1 the menu carries a
- * single honest placeholder item — no Edit (3.2/3.3), no delete (no deletion
- * API exists), so nothing dead is offered.
+ * Per-row ⋯ affordance (design §5.2 row structure, scope-honest 3.1).
+ *
+ * The row retains its intended structure — a ⋯ button in the row's action
+ * slot — but the affordance is clearly unavailable until its actions land
+ * in a later task (3.3): the button is disabled (no menu can open, no dead
+ * items are offered), and an accessible explanation says why.
  */
 function ArticleRowMenu({ title }: { title: string }) {
-  const [open, setOpen] = useState(false);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLUListElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-        buttonRef.current?.focus();
-      }
-    };
-    const onClick = (event: MouseEvent) => {
-      const target = event.target;
-      if (target instanceof Node &&
-        !menuRef.current?.contains(target) &&
-        !buttonRef.current?.contains(target)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    document.addEventListener("click", onClick);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      document.removeEventListener("click", onClick);
-    };
-  }, [open]);
-
+  const noteId = useId();
   return (
     <div className="article-row-menu">
       <button
-        ref={buttonRef}
         type="button"
         className="article-menu-toggle"
-        aria-label={`More options for ${title}`}
-        aria-expanded={open}
-        aria-haspopup="menu"
-        onClick={() => setOpen((value) => !value)}
+        aria-label={`More options for ${title} — unavailable`}
+        aria-describedby={noteId}
+        disabled
       >
-        ⋯
+        <span aria-hidden="true">⋯</span>
       </button>
-      {open && (
-        <ul
-          ref={menuRef}
-          role="menu"
-          aria-label={`Options for ${title}`}
-          className="article-menu"
-        >
-          <li role="menuitem" aria-disabled="true">
-            Article actions arrive in a later task
-          </li>
-        </ul>
-      )}
+      <span id={noteId} className="sr-only article-menu-note">
+        Article actions are not available yet. They arrive in a later
+        update.
+      </span>
     </div>
   );
 }
@@ -168,6 +145,7 @@ export function ArticleList({ client }: ArticleListProps) {
 
   const load = useCallback(() => {
     if (selected === null) return;
+    const repoKey = `${selected.owner}/${selected.name}`;
     const requestId = ++requestIdRef.current;
     setState({ kind: "loading" });
     void (async () => {
@@ -198,10 +176,10 @@ export function ArticleList({ client }: ArticleListProps) {
           return parseArticleRow(mdFiles[index].name, file.content);
         });
         if (requestId !== requestIdRef.current) return; // repository switched
-        setState({ kind: "ready", rows });
+        setState({ kind: "ready", rows, repoKey });
       } catch (err) {
         if (requestId !== requestIdRef.current) return; // repository switched
-        setState({ kind: "error", detail: detailFromError(err) });
+        setState({ kind: "error", detail: detailFromError(err), repoKey });
       }
     })();
   }, [client, selected]);
@@ -220,6 +198,18 @@ export function ArticleList({ client }: ArticleListProps) {
     () => (state.kind === "ready" ? sortArticleRows(state.rows, sortOrder) : []),
     [state, sortOrder],
   );
+
+  // Ready/error state is tagged with the repository identity that produced
+  // it. When the selection has moved on — including in the single render
+  // that happens before the invalidating load effect above has run — the
+  // stored state is stale: it must be presented as loading, never rendered
+  // under the new repository's label.
+  const selectionKey =
+    selected !== null ? `${selected.owner}/${selected.name}` : null;
+  const stateStale =
+    selectionKey !== null &&
+    state.kind !== "loading" &&
+    state.repoKey !== selectionKey;
 
   return (
     <section className="screen" aria-labelledby="screen-articles-heading">
@@ -242,26 +232,26 @@ export function ArticleList({ client }: ArticleListProps) {
 
       {(repositoryStatus === "ready" && selected !== null) && (
         <>
-          {state.kind === "loading" && (
+          {(state.kind === "loading" || stateStale) && (
             <>
               <p role="status" className="sr-only">
                 Loading articles…
               </p>
               <ul className="article-list article-list-skeleton" aria-hidden="true">
-              {Array.from({ length: 3 }, (_, index) => (
-                <li key={index} className="article-row article-row-skeleton">
-                  <span className="article-skeleton-icon" />
-                  <div className="article-skeleton-text">
-                    <span className="article-skeleton-line article-skeleton-line-title" />
-                    <span className="article-skeleton-line article-skeleton-line-desc" />
-                  </div>
-                </li>
-              ))}
+                {Array.from({ length: 3 }, (_, index) => (
+                  <li key={index} className="article-row article-row-skeleton">
+                    <span className="article-skeleton-icon" />
+                    <div className="article-skeleton-text">
+                      <span className="article-skeleton-line article-skeleton-line-title" />
+                      <span className="article-skeleton-line article-skeleton-line-desc" />
+                    </div>
+                  </li>
+                ))}
               </ul>
             </>
           )}
 
-          {state.kind === "error" && (
+          {state.kind === "error" && !stateStale && (
             <div role="alert" className="article-error">
               <h2>Could not load articles</h2>
               <p>{state.detail.message}</p>
@@ -273,13 +263,13 @@ export function ArticleList({ client }: ArticleListProps) {
             </div>
           )}
 
-          {state.kind === "ready" && sortedRows.length === 0 && (
+          {state.kind === "ready" && !stateStale && sortedRows.length === 0 && (
             <p className="article-empty">
               No articles were found in {selected.owner}/{selected.name}.
             </p>
           )}
 
-          {state.kind === "ready" && sortedRows.length > 0 && (
+          {state.kind === "ready" && !stateStale && sortedRows.length > 0 && (
             <>
               <label className="article-sort">
                 Sort by

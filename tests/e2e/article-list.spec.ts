@@ -8,7 +8,8 @@ import { expect, test, type Page } from "@playwright/test";
  * - rows render with the design §5.2 fields (icon, title, description/excerpt,
  *   textual Draft/Published badge, front-matter date);
  * - sorting defaults to newest Article date and the control switches honestly;
- * - the per-row ⋯ menu opens/closes with no wired actions (task 3.3);
+ * - the per-row ⋯ affordance is clearly unavailable in 3.1, with an
+ *   accessible explanation (its actions land in task 3.3);
  * - switching repositories replaces the list;
  * - no horizontal overflow at 320/768/1024/1280 px on the Articles screen;
  * - signed out, the app makes no repository content requests.
@@ -232,21 +233,25 @@ test.describe("article list", () => {
     ]);
   });
 
-  test("the per-row ⋯ menu opens and closes with Escape, and offers no wired actions in 3.1", async ({ page }) => {
+  test("the per-row ⋯ affordance is retained as structure but clearly unavailable in 3.1", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await routeConnectedFixtures(page);
     await openArticlesAndSelectBlog(page);
 
     const toggle = page.locator(".article-menu-toggle").first();
+    // The affordance stays in its row slot, but is clearly unavailable in
+    // 3.1 (its actions land in 3.3): disabled, with an accessible
+    // explanation — not a dead control.
     await expect(toggle).toBeVisible();
-    await toggle.click();
-    const menu = page.locator(".article-menu");
-    await expect(menu).toBeVisible();
-    await expect(menu).toContainText("later task");
-    await expect(menu).not.toContainText(/Edit|Delete/i);
-    await page.keyboard.press("Escape");
-    await expect(menu).toHaveCount(0);
-    await expect(toggle).toBeFocused();
+    await expect(toggle).toBeDisabled();
+    await expect(toggle).toHaveAttribute("aria-label", /unavailable/i);
+    const noteId = await toggle.getAttribute("aria-describedby");
+    expect(noteId).not.toBeNull();
+    await expect(page.locator(".article-menu-note").first()).toHaveText(
+      /not available yet/i,
+    );
+    // No menu can open: there are no wired actions in 3.1.
+    await expect(page.locator(".article-menu")).toHaveCount(0);
   });
 
   test("switching repositories replaces the article list", async ({ page }) => {
