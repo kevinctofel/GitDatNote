@@ -95,9 +95,18 @@
   color: var(--text-primary);
 }
 
+/* Selected tab: --text-primary label on the app surface — measured >= 4.5:1
+   in every palette/mode combination (the previous --accent-on-app value was
+   below 4.5:1 as normal text in 7 of 12 combinations; the raw accent is a
+   3:1 icon/large-text token, not a body-text pairing). The selected state
+   stays distinguishable without the label color: the 2px underline uses the
+   semantic --accent-on-app token (raw accent, or the approved Clay
+   --accent-strong in the scoped Clay light exception) and holds >= 3:1
+   against --surface-app in every palette/mode (worst 3.14:1 sage light),
+   plus font-weight 600 and aria-selected="true". */
 .article-filter-tab[aria-selected="true"] {
-  color: var(--accent-on-app);
-  border-bottom-color: var(--accent);
+  color: var(--text-primary);
+  border-bottom-color: var(--accent-on-app);
   font-weight: 600;
 }
 
@@ -131,12 +140,19 @@
   color: var(--text-secondary);
 }
 
+/* Both clear buttons: quiet text buttons using --text-primary, measured
+   >= 4.5:1 on the app surface (header clear) and on the no-match card's
+   --surface-panel in every palette/mode combination (the previous
+   --accent-strong value is a light-mode fill/foreground token: below 4.5:1
+   in dark mode on both surfaces, and on the light app surface for
+   ocean/slate/clay/teal). The hover underline (currentColor) and the accent
+   focus ring keep the affordance. */
 .article-search-clear,
 .article-no-match-clear {
   font: inherit;
   font-size: var(--text-sm);
   font-weight: 600;
-  color: var(--accent-strong);
+  color: var(--text-primary);
   background: transparent;
   border: 0;
   border-radius: var(--radius-sm);

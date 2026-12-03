@@ -645,3 +645,96 @@ describe("Connect GitHub hover pairing (task 2.3 regression)", () => {
     },
   );
 });
+
+/**
+ * Task 3.2 regression guard — filter tab and Clear-search text pairings.
+ *
+ * Parses the ACTUAL article-list.css rules (base tab, selected tab, both
+ * Clear buttons, no-match card) — not token values in isolation — and
+ * verifies, in every palette × mode:
+ *  - default tab label:   --text-secondary on --surface-app    >= 4.5:1
+ *  - selected tab label:  --text-primary   on --surface-app    >= 4.5:1
+ *  - header Clear label:  --text-primary   on --surface-app    >= 4.5:1
+ *  - no-match Clear:      --text-primary   on the card's own
+ *                         background (--surface-panel)          >= 4.5:1
+ *  - selected underline (non-text): --accent-on-app on
+ *    --surface-app                                              >= 3:1
+ *    (semantic token: raw accent, or the approved Clay
+ *    --accent-strong in the scoped Clay light exception)
+ *
+ * The selected state must stay distinguishable without the label color:
+ * the 2px accent underline + font-weight 600 + aria-selected="true".
+ * (The previous --accent-on-app / --accent-strong text values were below
+ * 4.5:1 as normal text in 7 of 12 combinations for the selected tab, and in
+ * 8 of 12 on the app surface and 8 of 12 on the panel for the Clear
+ * buttons.)
+ */
+const ARTICLE_LIST_CSS = readFileSync(
+  new URL("../../src/web/components/article-list.css", import.meta.url),
+  "utf8",
+);
+
+/** Declarations (property → value) of one article-list.css rule by selector. */
+function articleRule(selector: string): Record<string, string> {
+  // Anchored at line start with `\s*{` so only the bare rule matches —
+  // `:hover`, `[aria-selected]`, and multi-selector continuations carry
+  // more text between the selector and the brace.
+  const match = new RegExp(`^${selector}\\s*\\{([^}]*)\\}`, "m").exec(ARTICLE_LIST_CSS);
+  if (match === null) {
+    throw new Error(`rule ${selector} not found in article-list.css`);
+  }
+  const declarations: Record<string, string> = {};
+  for (const chunk of match[1].split(";")) {
+    const idx = chunk.indexOf(":");
+    if (idx === -1) continue;
+    declarations[chunk.slice(0, idx).trim()] = chunk.slice(idx + 1).trim();
+  }
+  return declarations;
+}
+
+describe("Filter tab + Clear text pairings (task 3.2 regression)", () => {
+  const TAB_RULE = articleRule("\\.article-filter-tab");
+  const TAB_SELECTED_RULE = articleRule("\\.article-filter-tab\\[aria-selected=\\\"true\"\\]");
+  const CLEAR_RULE = articleRule("\\.article-search-clear,\\s*\\.article-no-match-clear");
+  const NO_MATCH_RULE = articleRule("\\.article-no-match");
+
+  it("declares the approved >= 4.5:1 normal-text pairings and the non-color selected cues", () => {
+    // Normal-text pairs use the approved body-text tokens.
+    expect(requireDecl(TAB_RULE, "color")).toBe("var(--text-secondary)");
+    expect(requireDecl(TAB_SELECTED_RULE, "color")).toBe("var(--text-primary)");
+    expect(requireDecl(CLEAR_RULE, "color")).toBe("var(--text-primary)");
+    // Selected state stays distinguishable via non-color cues: the accent
+    // underline, weight, and aria-selected (markup) — never text color alone.
+    expect(requireDecl(TAB_SELECTED_RULE, "border-bottom-color")).toBe("var(--accent-on-app)");
+    expect(requireDecl(TAB_SELECTED_RULE, "font-weight")).toBe("600");
+    // The no-match Clear sits on the card's own surface.
+    expect(requireDecl(NO_MATCH_RULE, "background")).toBe("var(--surface-panel)");
+  });
+
+  it.each(PALETTES.flatMap((palette) => MODES.map((mode) => ({ palette, mode }))))(
+    "tab + Clear text pairings for $palette/$mode clear WCAG thresholds",
+    ({ palette, mode }) => {
+      const tokens = tokenMapFor(palette, mode);
+      const surfaceApp = resolveColor("--surface-app", tokens);
+      const noMatchBg = resolveColor(
+        tokenOf(requireDecl(NO_MATCH_RULE, "background")),
+        tokens,
+      );
+
+      const checks: Array<[string, string, string, number]> = [
+        ["default tab label", resolveColor(tokenOf(requireDecl(TAB_RULE, "color")), tokens), surfaceApp, 4.5],
+        ["selected tab label", resolveColor(tokenOf(requireDecl(TAB_SELECTED_RULE, "color")), tokens), surfaceApp, 4.5],
+        ["header Clear label", resolveColor(tokenOf(requireDecl(CLEAR_RULE, "color")), tokens), surfaceApp, 4.5],
+        ["no-match Clear label", resolveColor(tokenOf(requireDecl(CLEAR_RULE, "color")), tokens), noMatchBg, 4.5],
+        ["selected tab underline (non-text)", resolveColor(tokenOf(requireDecl(TAB_SELECTED_RULE, "border-bottom-color")), tokens), surfaceApp, 3.0],
+      ];
+
+      for (const [label, fg, bg, min] of checks) {
+        expect(
+          contrastRatio(fg, bg),
+          `${palette}/${mode}: ${label} ${fg} on ${bg}`,
+        ).toBeGreaterThanOrEqual(min);
+      }
+    },
+  );
+});
