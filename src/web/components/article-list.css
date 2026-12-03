@@ -671,3 +671,110 @@
   padding: 0 var(--space-1);
   border-radius: var(--radius-sm);
 }
+
+/* ============================================================
+ * Task 3.4 — distinct dashboard states
+ * ============================================================ */
+
+/* No repositories connected: honest onboarding empty state with a single
+ * CTA into the existing connection path (not a phase-5 wizard). */
+.article-no-repos {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-panel);
+}
+
+.article-no-repos h2 {
+  margin: 0;
+  font-size: var(--text-base);
+}
+
+.article-no-repos p {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+/* GitHub unavailable for the repository list: the safe envelope message
+ * in a distinct banner; Retry renders only when retryable. */
+.article-repo-error {
+  padding: var(--space-4);
+  border: 1px solid var(--error-soft);
+  border-radius: var(--radius-md);
+  background: var(--error-soft);
+}
+
+.article-repo-error h2 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-base);
+}
+
+.article-repo-error p {
+  margin: 0 0 var(--space-2);
+  color: var(--text-secondary);
+}
+
+/* Access revoked (REPO_NOT_ALLOWED on a content read): distinct warning
+ * banner with a working reconnect action. text-secondary on warning-soft
+ * holds in both modes (the soft surfaces are tuned token pairs); the
+ * CTA reuses the approved accent-strong pairing, so no new contrast
+ * combination is introduced. */
+.article-revoked {
+  padding: var(--space-4);
+  border: 1px solid var(--warning-soft);
+  border-radius: var(--radius-md);
+  background: var(--warning-soft);
+}
+
+.article-revoked h2 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-base);
+}
+
+.article-revoked p {
+  margin: 0 0 var(--space-2);
+  color: var(--text-secondary);
+}
+
+/* Empty repository: "No articles yet" plus the working New Article CTA
+ * (rendered only when writing is permitted). */
+.article-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+}
+
+.article-empty p {
+  margin: 0;
+}
+
+/* State CTA buttons (Connect GitHub, Reconnect, empty-state New Article):
+ * the same fill/label pairing as the New Article toggle — --accent-strong
+ * background with --text-on-accent-strong label, already approved in every
+ * palette/mode. Non-color hover lift + focus ring match that toggle. */
+.article-cta {
+  height: var(--touch-target-min);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--accent-strong);
+  border-radius: var(--radius-sm);
+  background: var(--accent-strong);
+  color: var(--text-on-accent-strong);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.article-cta:hover {
+  box-shadow: var(--shadow-md);
+}
+
+.article-cta:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}

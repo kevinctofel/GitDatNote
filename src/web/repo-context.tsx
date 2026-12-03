@@ -226,7 +226,10 @@ export function RepositoryProvider({
   } else if (selected === null) {
     writeDeniedReason = "No repository is selected yet.";
   } else if (!selected.canWrite) {
-    writeDeniedReason = `This repository is read-only (canWrite is false).`;
+    // Task 3.4: the user-facing read-only reason. The permission decision
+    // above (server-provided canWrite) is unchanged — this is display
+    // text only.
+    writeDeniedReason = "This repository is read-only for you.";
   }
 
   const value = useMemo<RepositoryContextValue>(

@@ -381,7 +381,7 @@ draft: true
     const toggle = page.locator(".article-new-toggle");
     await expect(toggle).toBeDisabled();
     await expect(page.locator(".article-new-reason")).toHaveText(
-      "This repository is read-only (canWrite is false).",
+      "This repository is read-only for you.",
     );
     await expect(page.locator(".article-new-form")).toHaveCount(0);
     expect(posts.length).toBe(0);

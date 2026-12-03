@@ -238,7 +238,7 @@ describe("repository context (task 2.2)", () => {
     expect(text(host, "selected")).toBe("octo/docs");
     expect(text(host, "canwrite")).toBe("false");
     expect(text(host, "denied")).toBe(
-      "This repository is read-only (canWrite is false).",
+      "This repository is read-only for you.",
     );
     unmount();
   });
@@ -396,7 +396,7 @@ describe("repository context (task 2.2)", () => {
     expect(text(host, "selected")).toBe("octo/docs");
     expect(text(host, "canwrite")).toBe("false");
     expect(text(host, "denied")).toBe(
-      "This repository is read-only (canWrite is false).",
+      "This repository is read-only for you.",
     );
 
     // A repository not present in the loaded list must not become

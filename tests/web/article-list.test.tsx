@@ -1042,9 +1042,12 @@ describe("article list — filter tabs and client-side search (task 3.2)", () =>
     const m1 = await renderApp(emptyRepo.client);
     try {
       await openLoadedBlog(m1);
-      expect(m1.host.querySelector(".article-empty")?.textContent).toBe(
-        "No articles were found in octo/blog.",
+      expect(m1.host.querySelector(".article-empty p")?.textContent).toBe(
+        "No articles yet",
       );
+      // No write session in this fixture: no New Article CTA in the
+      // empty state.
+      expect(m1.host.querySelector(".article-empty .article-cta")).toBeNull();
       expect(m1.host.querySelector(".article-no-match")).toBeNull();
     } finally {
       m1.unmount();
@@ -1478,7 +1481,7 @@ describe("article list — New Article (task 3.3)", () => {
       const reasonId = toggle.getAttribute("aria-describedby");
       expect(reasonId).not.toBeNull();
       expect(document.getElementById(reasonId!)?.textContent).toBe(
-        "This repository is read-only (canWrite is false).",
+        "This repository is read-only for you.",
       );
       expect(made.createCalls.length).toBe(0);
     } finally {
@@ -1936,6 +1939,404 @@ describe("article list — per-article menu and Edit (task 3.3)", () => {
       expect(mounted.host.querySelector(".article-notice")?.textContent).toBe(
         "GitHub is temporarily unavailable.",
       );
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+describe("dashboard states and recovery (task 3.4)", () => {
+  it("shows a bounded skeleton while the listing is in flight, then replaces it with rows", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      deferListingFor: "octo/blog/<root>",
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      const skeletons = mounted.host.querySelectorAll(".article-row-skeleton");
+      expect(skeletons.length).toBeGreaterThan(0);
+      expect(skeletons.length).toBeLessThanOrEqual(8);
+      for (const s of Array.from(skeletons)) {
+        expect(s.textContent).toBe("");
+      }
+      expect(rowTitles(mounted.host)).toEqual([]);
+
+      await act(async () => {
+        made.resolveDeferredListing("octo/blog/<root>");
+      });
+      await flush();
+      expect(
+        mounted.host.querySelectorAll(".article-row-skeleton"),
+      ).toHaveLength(0);
+      expect(rowTitles(mounted.host)).toHaveLength(4);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("shows No articles yet with a working New Article CTA in an empty repository", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: {},
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      expect(mounted.host.querySelector(".article-empty p")?.textContent).toBe(
+        "No articles yet",
+      );
+      const cta = Array.from(
+        mounted.host.querySelectorAll<HTMLButtonElement>(".article-cta"),
+      ).find((b) => b.textContent?.trim() === "New Article");
+      expect(cta).not.toBeUndefined();
+      await act(async () => {
+        cta!.click();
+      });
+      await flush();
+      // The existing create form opens with its fields.
+      const form = mounted.host.querySelector(".article-new-form");
+      expect(form).not.toBeNull();
+      expect(form!.querySelectorAll("input").length).toBeGreaterThanOrEqual(3);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("keeps an empty read-only repository write-free with the clear reason", async () => {
+    const readOnly = { ...BLOG, canWrite: false };
+    const made = makeContentClient({
+      repos: [readOnly],
+      files: {},
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      expect(mounted.host.querySelector(".article-empty p")?.textContent).toBe(
+        "No articles yet",
+      );
+      expect(mounted.host.querySelector(".article-empty .article-cta")).toBeNull();
+      const toggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(toggle.disabled).toBe(true);
+      const reasonId = toggle.getAttribute("aria-describedby");
+      expect(document.getElementById(reasonId!)?.textContent).toBe(
+        "This repository is read-only for you.",
+      );
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("shows one working onboarding CTA when no repositories exist", async () => {
+    let connectCalls = 0;
+    const client: ApiClient = {
+      getSession: () =>
+        Promise.resolve({
+          state: {
+            connected: true,
+            user: { login: "octo-tester", name: "Octo Tester" },
+          },
+        }),
+      listRepositories: () => Promise.resolve([]),
+      connectGithub: () => {
+        connectCalls += 1;
+      },
+      disconnectGithub: () => Promise.resolve(undefined),
+    };
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+
+      const empty = mounted.host.querySelector(".article-no-repos");
+      expect(empty).not.toBeNull();
+      expect(empty!.querySelector("h2")?.textContent).toBe(
+        "No repositories connected",
+      );
+      expect(empty!.querySelector("p")?.textContent).toBe(
+        "Connect your GitHub account to see your repositories here.",
+      );
+      // One CTA across the dashboard, and it is the onboarding action.
+      const ctas = mounted.host.querySelectorAll(".article-cta");
+      expect(ctas.length).toBe(1);
+      const cta = ctas[0] as HTMLButtonElement;
+      expect(cta.textContent).toBe("Connect GitHub");
+      await act(async () => {
+        cta.click();
+      });
+      expect(connectCalls).toBe(1);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("shows the revoked-access banner with a working reconnect action and blocks create", async () => {
+    const REVOKE: ErrorDetail = {
+      code: "REPO_NOT_ALLOWED",
+      message: "Repository access was revoked.",
+      retryable: false,
+      status: 403,
+    };
+    const made = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: JOURNAL_FILES,
+      sessionWithToken: true,
+    });
+    let connectCalls = 0;
+    const client: ApiClient = {
+      ...made.client,
+      connectGithub: () => {
+        connectCalls += 1;
+      },
+      readContent(owner: string, repo: string, path: string) {
+        if (owner === "octo" && repo === "blog" && path === "") {
+          return Promise.reject(new ApiError(REVOKE));
+        }
+        return made.client.readContent(owner, repo, path);
+      },
+    };
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      // Distinct banner (not the generic error banner), no stale rows.
+      const revoked = mounted.host.querySelector(".article-revoked");
+      expect(revoked).not.toBeNull();
+      expect(revoked!.getAttribute("role")).toBe("alert");
+      expect(revoked!.querySelector("h2")?.textContent).toBe(
+        "Access to this repository was revoked",
+      );
+      expect(revoked!.querySelector("p")?.textContent).toBe(
+        "Your connection no longer has access to octo/blog. Reconnect to restore access.",
+      );
+      expect(mounted.host.querySelector(".article-error")).toBeNull();
+      expect(rowTitles(mounted.host)).toEqual([]);
+
+      // Create is blocked while access is revoked, even though the
+      // repository list still reports canWrite for octo/blog.
+      const toggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(toggle.disabled).toBe(true);
+      const reasonId = toggle.getAttribute("aria-describedby");
+      expect(document.getElementById(reasonId!)?.textContent).toBe(
+        "Repository access was revoked \u2014 reconnect to create articles.",
+      );
+
+      // Reconnect works through the existing connection flow.
+      const reconnect = revoked!.querySelector<HTMLButtonElement>(".article-cta");
+      expect(reconnect?.textContent).toBe("Reconnect");
+      await act(async () => {
+        reconnect!.click();
+      });
+      expect(connectCalls).toBe(1);
+      expect(made.createCalls.length).toBe(0);
+
+      // Selecting another repository recovers: the revoked state is
+      // scoped to the repository that produced it.
+      await selectRepo(mounted.host, "octo", "journal");
+      expect(mounted.host.querySelector(".article-revoked")).toBeNull();
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+      const journalToggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(journalToggle.disabled).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("shows Retry on a retryable article read error and re-issues the request", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      failFile: "octo/blog/<root>",
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      const error = mounted.host.querySelector(".article-error");
+      expect(error).not.toBeNull();
+      expect(error!.getAttribute("role")).toBe("alert");
+      expect(error!.querySelector("h2")?.textContent).toBe(
+        "Could not load articles",
+      );
+      expect(error!.querySelector("p")?.textContent).toBe(
+        "GitHub is temporarily unavailable.",
+      );
+      expect(rowTitles(mounted.host)).toEqual([]);
+
+      const retry = error!.querySelector<HTMLButtonElement>("button");
+      expect(retry?.textContent).toBe("Try again");
+      const callsBefore = made.calls.length;
+      await act(async () => {
+        retry!.click();
+      });
+      await flush();
+      // The retry re-issued the article request; the fixture keeps
+      // failing, so the banner stays (no partial rows, no fake success).
+      expect(made.calls.length).toBe(callsBefore + 1);
+      expect(mounted.host.querySelector(".article-error p")?.textContent).toBe(
+        "GitHub is temporarily unavailable.",
+      );
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("hides Retry when the article read error is not retryable", async () => {
+    const NOT_RETRYABLE: ErrorDetail = {
+      code: "GITHUB_UNAVAILABLE",
+      message: "GitHub is temporarily unavailable.",
+      retryable: false,
+      status: 503,
+    };
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const client: ApiClient = {
+      ...made.client,
+      readContent(owner: string, repo: string, path: string) {
+        if (owner === "octo" && repo === "blog" && path === "") {
+          return Promise.reject(new ApiError(NOT_RETRYABLE));
+        }
+        return made.client.readContent(owner, repo, path);
+      },
+    };
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      const error = mounted.host.querySelector(".article-error");
+      expect(error).not.toBeNull();
+      expect(error!.querySelector("button")).toBeNull();
+      expect(error!.querySelector("p")?.textContent).toBe(
+        "GitHub is temporarily unavailable.",
+      );
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("shows Retry on a retryable repository-list error and recovers the list", async () => {
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    let listCalls = 0;
+    const client: ApiClient = {
+      ...made.client,
+      listRepositories() {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return Promise.reject(
+            new ApiError({
+              code: "GITHUB_UNAVAILABLE",
+              message: "GitHub is temporarily unavailable.",
+              retryable: true,
+              status: 502,
+            }),
+          );
+        }
+        return made.client.listRepositories();
+      },
+    };
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+
+      const error = mounted.host.querySelector(".article-repo-error");
+      expect(error).not.toBeNull();
+      expect(error!.getAttribute("role")).toBe("alert");
+      expect(error!.querySelector("h2")?.textContent).toBe(
+        "Could not load repositories",
+      );
+      expect(error!.querySelector("p")?.textContent).toBe(
+        "GitHub is temporarily unavailable.",
+      );
+      const retry = error!.querySelector<HTMLButtonElement>(".article-cta");
+      expect(retry?.textContent).toBe("Try again");
+
+      await act(async () => {
+        retry!.click();
+      });
+      await flush();
+      expect(listCalls).toBe(2);
+      expect(mounted.host.querySelector(".article-repo-error")).toBeNull();
+      expect(mounted.host.querySelector(".repo-area select")).not.toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("hides Retry when the repository-list error is not retryable", async () => {
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const client: ApiClient = {
+      ...made.client,
+      listRepositories: () =>
+        Promise.reject(
+          new ApiError({
+            code: "GITHUB_UNAVAILABLE",
+            message: "GitHub is temporarily unavailable.",
+            retryable: false,
+            status: 503,
+          }),
+        ),
+    };
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+
+      const error = mounted.host.querySelector(".article-repo-error");
+      expect(error).not.toBeNull();
+      expect(error!.querySelector("button")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("drops a stale in-flight error when the repository changes", async () => {
+    const made = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: JOURNAL_FILES,
+    });
+    const client: ApiClient = {
+      ...made.client,
+      readContent(owner: string, repo: string, path: string) {
+        if (owner === "octo" && repo === "blog" && path === "") {
+          return Promise.reject(
+            new ApiError({
+              code: "GITHUB_UNAVAILABLE",
+              message: "GitHub is temporarily unavailable.",
+              retryable: true,
+              status: 502,
+            }),
+          );
+        }
+        return made.client.readContent(owner, repo, path);
+      },
+    };
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      expect(mounted.host.querySelector(".article-error")).not.toBeNull();
+
+      // Switch away while the previous repository is erroring: the blog
+      // error must not appear under the journal label.
+      await selectRepo(mounted.host, "octo", "journal");
+      expect(mounted.host.querySelector(".article-error")).toBeNull();
+      expect(mounted.host.querySelector(".article-revoked")).toBeNull();
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
     } finally {
       mounted.unmount();
     }

@@ -110,7 +110,12 @@ interface ArticleListProps {
 type ListState =
   | { kind: "loading" }
   | { kind: "error"; detail: ErrorDetail; repoKey: string }
-  | { kind: "ready"; rows: ArticleRow[]; repoKey: string };
+  | { kind: "ready"; rows: ArticleRow[]; repoKey: string }
+  // Access to the repository was revoked (REPO_NOT_ALLOWED on a content
+  // read): a distinct banner offers the reconnect action and no rows —
+  // stale or partial rows must never be shown as current (task 3.4,
+  // design §5.2).
+  | { kind: "revoked"; repoKey: string };
 
 function detailFromError(err: unknown): ErrorDetail {
   if (err instanceof ApiError) return err.detail;
@@ -331,8 +336,15 @@ export function ArticleList({ client, session }: ArticleListProps) {
   // (App's render gate), so by the time this component is mounted the
   // repositories have either loaded or will; no selection simply means the
   // shared provider has not settled on a repository yet.
-  const { status: repositoryStatus, selected, canWrite, writeDeniedReason } =
-    useRepository();
+  const {
+    status: repositoryStatus,
+    repositories,
+    detail: repositoryError,
+    selected,
+    canWrite,
+    writeDeniedReason,
+    retry,
+  } = useRepository();
   const [state, setState] = useState<ListState>({ kind: "loading" });
   const [sortOrder, setSortOrder] = useState<ArticleSortOrder>("newest");
   const [filter, setFilter] = useState<ArticleFilter>("all");
@@ -411,6 +423,14 @@ export function ArticleList({ client, session }: ArticleListProps) {
         setState({ kind: "ready", rows, repoKey });
       } catch (err) {
         if (requestId !== requestIdRef.current) return; // repository switched
+        if (err instanceof ApiError && err.detail.code === "REPO_NOT_ALLOWED") {
+          // Access to this repository was revoked mid-session: a distinct
+          // banner explains why and offers the reconnect action — and no
+          // rows (old or partial) are ever shown under it (task 3.4,
+          // design §5.2).
+          setState({ kind: "revoked", repoKey });
+          return;
+        }
         setState({ kind: "error", detail: detailFromError(err), repoKey });
       }
     })();
@@ -490,16 +510,23 @@ export function ArticleList({ client, session }: ArticleListProps) {
   // connected session without a usable CSRF token also denies: the token
   // travels exclusively in the X-CSRF-Token header, so a create can never
   // be issued without one (the client fails closed before the request).
+  // Task 3.4: a revoked repository (REPO_NOT_ALLOWED on the content read)
+  // also denies create while that state is presented — a read error must
+  // never turn into write permission, even when canWrite is still true
+  // from the (stale) repository list.
   const csrfToken =
     session !== undefined && session.connected === true
       ? session.csrfToken
       : undefined;
-  const canCreate = canWrite && csrfToken !== undefined;
-  const createDeniedReason: string | null = canWrite
-    ? csrfToken === undefined
-      ? "Creating articles requires a connected session with write access."
-      : null
-    : writeDeniedReason;
+  const stateRevoked = state.kind === "revoked" && !stateStale;
+  const canCreate = canWrite && csrfToken !== undefined && !stateRevoked;
+  const createDeniedReason: string | null = stateRevoked
+    ? "Repository access was revoked — reconnect to create articles."
+    : canWrite
+      ? csrfToken === undefined
+        ? "Creating articles requires a connected session with write access."
+        : null
+      : writeDeniedReason;
 
   const onSubmitCreate = useCallback(
     (event: FormEvent<HTMLFormElement>) => {
@@ -839,12 +866,42 @@ export function ArticleList({ client, session }: ArticleListProps) {
         <p role="status">Loading repositories…</p>
       )}
 
-      {repositoryStatus === "ready" && selected === null && (
+      {repositoryStatus === "ready" && selected === null && repositories.length === 0 && (
+        // No repositories connected: an honest onboarding empty state with
+        // exactly one CTA into the existing connection path (task 3.4,
+        // design §5.2). The phase-5 setup wizard does not exist yet — this
+        // points only at the real `GET /api/auth/github/start` flow the
+        // client already uses.
+        <div className="article-no-repos">
+          <h2>No repositories connected</h2>
+          <p>Connect your GitHub account to see your repositories here.</p>
+          <button
+            type="button"
+            className="article-cta"
+            onClick={() => client.connectGithub()}
+          >
+            Connect GitHub
+          </button>
+        </div>
+      )}
+
+      {repositoryStatus === "ready" && selected === null && repositories.length > 0 && (
         <p>Select a repository to view its articles.</p>
       )}
 
       {repositoryStatus === "error" && (
-        <p>Repositories are unavailable right now — see the connection status above.</p>
+        // GitHub unavailable for the repository list (task 3.4): the safe
+        // error-envelope message, with Retry only when the envelope says
+        // the failure is retryable. No repositories are implied.
+        <div role="alert" className="article-repo-error">
+          <h2>Could not load repositories</h2>
+          <p>{repositoryError?.message ?? "Repositories are unavailable right now."}</p>
+          {repositoryError?.retryable === true && (
+            <button type="button" className="article-cta" onClick={retry}>
+              Try again
+            </button>
+          )}
+        </div>
       )}
 
       {(repositoryStatus === "ready" && selected !== null) && (
@@ -886,6 +943,28 @@ export function ArticleList({ client, session }: ArticleListProps) {
                     Try again
                   </button>
                 )}
+              </div>
+            )}
+
+            {state.kind === "revoked" && !stateStale && (
+              // Access revoked: a distinct banner (not the generic error
+              // envelope) explains what happened and offers the working
+              // reconnect action. No rows — stale or partial — are shown
+              // under it (task 3.4, design §5.2).
+              <div role="alert" className="article-revoked">
+                <h2>Access to this repository was revoked</h2>
+                <p>
+                  Your connection no longer has access to{" "}
+                  {selected.owner}/{selected.name}. Reconnect to restore
+                  access.
+                </p>
+                <button
+                  type="button"
+                  className="article-cta"
+                  onClick={() => client.connectGithub()}
+                >
+                  Reconnect
+                </button>
               </div>
             )}
 
@@ -958,10 +1037,24 @@ export function ArticleList({ client, session }: ArticleListProps) {
                         </button>
                       </div>
                     ) : state.rows.length === 0 ? (
-                      // The repository has no articles at all (3.1 state).
-                      <p className="article-empty">
-                        No articles were found in {selected.owner}/{selected.name}.
-                      </p>
+                      // The repository has no articles at all (task 3.4,
+                      // design §5.2): "No articles yet" plus a working New
+                      // Article CTA that opens the existing create form —
+                      // shown only when writing is actually permitted
+                      // (canCreate). Distinct from an empty filter and a
+                      // no-match query.
+                      <div className="article-empty">
+                        <p>No articles yet</p>
+                        {canCreate && (
+                          <button
+                            type="button"
+                            className="article-cta"
+                            onClick={() => setCreateFormOpen(true)}
+                          >
+                            New Article
+                          </button>
+                        )}
+                      </div>
                     ) : filter === "draft" ? (
                       // Loaded rows exist but none are drafts.
                       <p className="article-empty">

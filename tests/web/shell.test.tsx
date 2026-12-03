@@ -177,9 +177,19 @@ describe("app shell — desktop layout (>= 1024px)", () => {
       const mainLabels = host.querySelectorAll(".screen .selected-repo");
       expect(mainLabels.length).toBe(1);
       expect(mainLabels[0].textContent).toMatch(/No repositories available/);
+      // Task 3.4: an empty repository list shows the explanatory
+      // no-repositories state with the onboarding CTA instead of the
+      // bare pre-selection hint.
       expect(host.querySelector(".screen")?.textContent).toMatch(
-        /Select a repository to view its articles/,
+        /No repositories connected/,
       );
+      expect(host.querySelector(".screen")?.textContent).toMatch(
+        /Connect your GitHub account to see your repositories here\./,
+      );
+      const connectCta = host.querySelector(
+        ".screen .article-no-repos .article-cta",
+      );
+      expect(connectCta?.textContent).toBe("Connect GitHub");
       expect(contentCalls).toEqual([]);
     } finally {
       unmount();
