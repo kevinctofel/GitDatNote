@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 /**
  * Article list component tests (design-gitdatnote-ui task 3.1, extended by
- * task 3.2):
+ * tasks 3.2 and 3.3):
  *
  * - one semantic row per article with the design §5.2 fields: small icon,
  *   front-matter title, description or safe plain-text excerpt, textual
@@ -13,9 +13,16 @@
  *   correctly, making no additional content requests, with distinct
  *   empty / no-match / empty-repository states and safe (text) rendering of
  *   the query;
- * - the per-row ⋯ affordance exists, clearly unavailable in 3.1 (its
- *   actions land in 3.3), with an accessible explanation;
- * - no New Article control is presented until task 3.3;
+ * - the per-row ⋯ affordance (task 3.3) is a keyboard-operable menu
+ *   containing Edit only (no Delete), enabled whenever a readable
+ *   repository is selected (editing is a read, so it needs no CSRF
+ *   token); Edit hands the real file content plus the server-returned
+ *   blob SHA to the minimal editor entry;
+ * - the prominent New Article control (task 3.3) is disabled, with an
+ *   accessible reason, unless the session is connected with write
+ *   access AND carries a usable CSRF token; a 409 FILE_EXISTS is a
+ *   field error next to the title input that retains the entered
+ *   values, and no create request is issued without a token;
  * - the list stays tied to the selected repository: no live content requests
  *   in sample preview or while disconnected, no stale rows after a
  *   repository switch, and session loss clears the loaded list;
@@ -30,7 +37,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ApiError } from "../../src/web/api";
 import type { ApiClient, SessionOutcome } from "../../src/web/api";
 import { formatArticleDate } from "../../src/web/articles";
-import type { ContentResult, Repository } from "../../src/shared/types";
+import type {
+  ContentResult,
+  ErrorDetail,
+  Repository,
+} from "../../shared/types";
+import { buildFrontMatter } from "../../src/shared/frontMatter";
+import { generateSlug } from "../../src/shared/slug";
 import { App } from "../../src/web/App";
 import { ThemeProvider } from "../../src/web/theme/theme-provider";
 import { flush, mount, rerender } from "./test-utils";
@@ -39,6 +52,19 @@ const CONNECTED: SessionOutcome = {
   state: {
     connected: true,
     user: { login: "octo-tester", name: "Octo Tester" },
+  },
+};
+
+/** Usable 64-hex CSRF token carried by CONNECTED_WITH_TOKEN (task 3.3). */
+const TEST_CSRF =
+  "9f2c4e7a1b83d05f6c1e4a9b2d7f03c8e5a61b4d90f3c7a2e8b5d1f40c6a9320";
+
+/** Connected session carrying a usable CSRF token (task 3.3). */
+const CONNECTED_WITH_TOKEN: SessionOutcome = {
+  state: {
+    connected: true,
+    user: { login: "octo-tester", name: "Octo Tester" },
+    csrfToken: TEST_CSRF,
   },
 };
 
@@ -104,24 +130,62 @@ Journal one body.
 interface ContentClientOptions {
   repos: Repository[];
   files: Record<string, string>;
+  /** Serve a connected session that carries a usable CSRF token. */
+  sessionWithToken?: boolean;
+  /** createContent succeeds with this result (default: path + "sha-created"). */
+  createResult?: { path: string; sha: string };
+  /** createContent rejects with this detail. */
+  createReject?: ErrorDetail;
+  /** createContent never settles until resolveCreate() is called. */
+  deferCreate?: boolean;
   /** Fixture key (`owner/name/relative-path`) that rejects on read. */
   failFile?: string;
+  /** Second-and-later file reads of this fixture key reject with this detail. */
+  readRejectFor?: string;
+  readRejectDetail?: ErrorDetail;
+  /** Second-and-later file reads of this fixture key resolve as a directory. */
+  readAsDirectoryFor?: string;
+  /** Second-and-later file reads of this fixture key never settle. */
+  deferReadFor?: string;
   /** Fixture key whose root listing never settles (manual resolution). */
   deferListingFor?: string;
+}
+
+interface CreateCall {
+  owner: string;
+  repo: string;
+  path: string;
+  content: string;
+  csrfToken: string;
+  message?: string;
 }
 
 interface ContentClient {
   client: ApiClient;
   calls: Array<{ owner: string; repo: string; path: string }>;
+  createCalls: CreateCall[];
   resolveDeferredListing: (key: string) => void;
+  resolveCreate: () => void;
+  resolveDeferredRead: (key: string) => void;
 }
 
 function makeContentClient(options: ContentClientOptions): ContentClient {
   const calls: Array<{ owner: string; repo: string; path: string }> = [];
+  const createCalls: CreateCall[] = [];
   const deferredResolvers = new Map<string, (value: ContentResult) => void>();
+  const deferredReadResolvers = new Map<
+    string,
+    Array<(value: ContentResult) => void>
+  >();
+  const readCounts = new Map<string, number>();
+  let createResolve: ((value: { path: string; sha: string }) => void) | null =
+    null;
 
   const client = {
-    getSession: () => Promise.resolve(CONNECTED),
+    getSession: () =>
+      Promise.resolve(
+        options.sessionWithToken ? CONNECTED_WITH_TOKEN : CONNECTED,
+      ),
     listRepositories: () => Promise.resolve(options.repos),
     connectGithub: () => undefined,
     disconnectGithub: () => Promise.resolve(undefined),
@@ -143,6 +207,28 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
             status: 502,
           }),
         );
+      }
+
+      // Task 3.3: a second read of the same file may reject, resolve as
+      // a directory, or settle late (stale-response coverage for Edit).
+      const readCount = (readCounts.get(key) ?? 0) + 1;
+      readCounts.set(key, readCount);
+      if (
+        options.readRejectFor === key &&
+        options.readRejectDetail !== undefined &&
+        readCount > 1
+      ) {
+        return Promise.reject(new ApiError(options.readRejectDetail));
+      }
+      if (options.readAsDirectoryFor === key && readCount > 1) {
+        return Promise.resolve({ type: "directory", path, children: [] });
+      }
+      if (options.deferReadFor === key && readCount > 1) {
+        return new Promise<ContentResult>((resolve) => {
+          const pending = deferredReadResolvers.get(key) ?? [];
+          pending.push(resolve);
+          deferredReadResolvers.set(key, pending);
+        });
       }
       if (path === "") {
         const children = Object.keys(options.files)
@@ -170,11 +256,58 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
         size: content.length,
       });
     },
+    createContent(
+      owner: string,
+      repo: string,
+      path: string,
+      content: string,
+      csrfToken: string,
+      message?: string,
+    ): Promise<{ path: string; sha: string }> {
+      createCalls.push({ owner, repo, path, content, csrfToken, message });
+      if (options.createReject !== undefined) {
+        return Promise.reject(new ApiError(options.createReject));
+      }
+      if (options.deferCreate) {
+        return new Promise<{ path: string; sha: string }>((resolve) => {
+          createResolve = resolve;
+        });
+      }
+      return Promise.resolve(
+        options.createResult ?? { path, sha: "sha-created" },
+      );
+    },
   } as unknown as ApiClient;
 
   return {
     client,
     calls,
+    createCalls,
+    resolveCreate(): void {
+      const last = createCalls[createCalls.length - 1];
+      const result =
+        options.createResult ??
+        (last !== undefined
+          ? { path: last.path, sha: "sha-created" }
+          : undefined);
+      if (result !== undefined) createResolve?.(result);
+      createResolve = null;
+    },
+    resolveDeferredRead(key: string): void {
+      const rel = key.slice(key.lastIndexOf("/") + 1);
+      const content = options.files[key] ?? "";
+      const value: ContentResult = {
+        type: "file",
+        path: rel,
+        content,
+        sha: "sha-x",
+        size: content.length,
+      };
+      for (const resolve of deferredReadResolvers.get(key) ?? []) {
+        resolve(value);
+      }
+      deferredReadResolvers.delete(key);
+    },
     resolveDeferredListing(key: string): void {
       const base = key.slice(0, key.indexOf("<root>")); // "owner/name/"
       const children = Object.keys(options.files)
@@ -293,27 +426,41 @@ describe("article list — rows and fields (design §5.2)", () => {
         "Body of a post with no front-matter title.",
       );
 
-      // Per-row ⋯ affordance: retained structure, clearly unavailable in
-      // 3.1 (its actions land in 3.3), with an accessible explanation.
+      // Per-row ⋯ affordance (task 3.3): a keyboard-operable menu,
+      // enabled whenever a readable repository is selected — editing is
+      // a read, so it needs no CSRF token (this fixture's session has
+      // none).
       const menuButtons = mounted.host.querySelectorAll(".article-menu-toggle");
       expect(menuButtons.length).toBe(4);
-      const first = menuButtons[0] as HTMLButtonElement;
-      expect(first.textContent).toContain("⋯");
-      expect(first.disabled).toBe(true);
-      expect(first.getAttribute("aria-label")).toMatch(
-        /^More options for .* — unavailable$/,
+      const alphaMenu = rowFor(mounted.host, "Alpha: First Post")!.querySelector(
+        ".article-menu-toggle",
+      ) as HTMLButtonElement;
+      expect(alphaMenu.textContent).toContain("⋯");
+      expect(alphaMenu.disabled).toBe(false);
+      expect(alphaMenu.getAttribute("aria-label")).toBe(
+        "Article actions for Alpha: First Post",
       );
-      const noteId = first.getAttribute("aria-describedby");
-      expect(noteId).not.toBeNull();
-      const note = document.getElementById(noteId!);
-      expect(note).not.toBeNull();
-      expect(note!.textContent).toMatch(/not available yet/i);
-      // No menu can open: the affordance is unavailable, not dead.
+      expect(alphaMenu.getAttribute("aria-haspopup")).toBe("menu");
+      expect(alphaMenu.getAttribute("aria-expanded")).toBe("false");
+      // No menu is open until the affordance is activated.
       expect(mounted.host.querySelector(".article-menu")).toBeNull();
-      // No New Article control anywhere on the screen (task 3.3). The
-      // search field (task 3.2) is present, labeled, and empty.
+      // New Article (task 3.3) is prominent in the screen header. This
+      // fixture's session carries no CSRF token, so the action is
+      // disabled with a plain reason and no create can be issued.
+      const newToggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(newToggle).not.toBeNull();
+      expect(newToggle.textContent).toBe("New Article");
+      expect(newToggle.disabled).toBe(true);
+      const newReasonId = newToggle.getAttribute("aria-describedby");
+      expect(newReasonId).not.toBeNull();
+      const newReason = document.getElementById(newReasonId!);
+      expect(newReason?.textContent).toBe(
+        "Creating articles requires a connected session with write access.",
+      );
+      // The search field (task 3.2) is present, labeled, and empty.
       const screen = mounted.host.querySelector("main");
-      expect(screen?.textContent).not.toContain("New Article");
       const search = screen?.querySelector<HTMLInputElement>(
         "input[type='search']",
       );
@@ -1085,6 +1232,498 @@ describe("article list — filter tabs and client-side search (task 3.2)", () =>
       expect(rowTitles(mounted.host)).toEqual([]);
       expect(mounted.host.querySelector('[role="tablist"]')).toBeNull();
       expect(mounted.host.querySelector("input[type='search']")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+/**
+ * New Article create flow (task 3.3, design §5.2, boundaries 1–3).
+ *
+ * The shared front-matter builder and the existing slug/path conventions
+ * are the single serialization rules; the session's X-CSRF-Token travels
+ * only in the request (never rendered), and at most one create request
+ * is ever in flight.
+ */
+describe("article list — New Article (task 3.3)", () => {
+  async function typeInto(el: HTMLInputElement, value: string): Promise<void> {
+    // React's controlled-input value tracker swallows a direct
+    // `el.value =` assignment; the native prototype setter keeps the
+    // tracker stale so the dispatched input event reaches onChange
+    // (same trick as setQuery in the 3.2 suite).
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    if (setter === undefined) throw new Error("no native input value setter");
+    await act(async () => {
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+  }
+
+  async function openNewForm(host: HTMLElement): Promise<void> {
+    const toggle = host.querySelector(".article-new-toggle");
+    if (toggle === null) throw new Error("no New Article toggle rendered");
+    const button = toggle as HTMLButtonElement;
+    if (button.disabled) throw new Error("New Article toggle is disabled");
+    await act(async () => {
+      button.click();
+    });
+    await flush();
+  }
+
+  function newFormTextInputs(host: HTMLElement): HTMLInputElement[] {
+    return Array.from(
+      host.querySelectorAll<HTMLInputElement>(
+        ".article-new-form input[type='text']",
+      ),
+    );
+  }
+
+  it("creates a draft through the shared builder with the session's CSRF token", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      await openNewForm(mounted.host);
+
+      const form = mounted.host.querySelector(".article-new-form");
+      expect(form).not.toBeNull();
+      const textInputs = newFormTextInputs(mounted.host);
+      expect(textInputs.length).toBe(2);
+      await typeInto(textInputs[0], "Fresh Ideas");
+      await typeInto(textInputs[1], "A fresh take");
+      const dateInput = mounted.host.querySelector<HTMLInputElement>(
+        ".article-new-form input[type='date']",
+      );
+      expect(dateInput).not.toBeNull();
+      const date = dateInput!.value;
+
+      const submit = mounted.host.querySelector<HTMLButtonElement>(
+        ".article-new-form-submit",
+      );
+      expect(submit).not.toBeNull();
+      await act(async () => {
+        submit!.click();
+      });
+      await flush();
+
+      // Exactly one create request, with the shared builder's payload,
+      // the derived path, and the session's CSRF token.
+      expect(made.createCalls.length).toBe(1);
+      const call = made.createCalls[0];
+      expect(call.owner).toBe("octo");
+      expect(call.repo).toBe("blog");
+      expect(call.path).toBe(`${generateSlug("Fresh Ideas")}.md`);
+      const expectedContent = `${buildFrontMatter({
+        title: "Fresh Ideas",
+        description: "A fresh take",
+        date,
+        status: "draft",
+      })}\n# Fresh Ideas\n`;
+      expect(call.content).toBe(expectedContent);
+      expect(call.csrfToken).toBe(TEST_CSRF);
+      // The token never appears in the rendered DOM.
+      expect(mounted.host.innerHTML).not.toContain(TEST_CSRF);
+
+      // A successful create opens the honest editor on the new file with
+      // the real draft content and the server-returned SHA.
+      const editor = mounted.host.querySelector(".article-editor");
+      expect(editor).not.toBeNull();
+      expect(
+        editor!.querySelector(".article-editor-doc")?.textContent,
+      ).toBe(expectedContent);
+      expect(
+        editor!.querySelector(".article-editor-sha")?.textContent,
+      ).toContain("sha-created");
+      expect(
+        editor!.querySelector(".article-editor-note")?.textContent,
+      ).toContain("Draft view only");
+      // The form closes and is cleared after success.
+      expect(mounted.host.querySelector(".article-new-form")).toBeNull();
+      const newToggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(newToggle.textContent).toBe("New Article");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("shows a 409 FILE_EXISTS as a field error and retains the entered values", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      createReject: {
+        code: "FILE_EXISTS",
+        message: "An article already exists at this path.",
+        retryable: false,
+        status: 409,
+      },
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      await openNewForm(mounted.host);
+
+      const textInputs = newFormTextInputs(mounted.host);
+      await typeInto(textInputs[0], "Fresh Ideas");
+      await typeInto(textInputs[1], "A fresh take");
+
+      const submit = mounted.host.querySelector<HTMLButtonElement>(
+        ".article-new-form-submit",
+      );
+      await act(async () => {
+        submit!.click();
+      });
+      await flush();
+
+      expect(made.createCalls.length).toBe(1);
+      // The 409 lands next to the title input as a field error (not a
+      // form-level error) and the form stays open with its values.
+      const fieldError = mounted.host.querySelector(
+        ".article-new-form-field-error",
+      );
+      expect(fieldError?.textContent).toBe(
+        'An article already exists at "fresh-ideas.md". Choose a different title.',
+      );
+      expect(fieldError?.getAttribute("role")).toBe("alert");
+      expect(mounted.host.querySelector(".article-new-form-error")).toBeNull();
+      const kept = newFormTextInputs(mounted.host);
+      expect(kept[0].value).toBe("Fresh Ideas");
+      expect(kept[1].value).toBe("A fresh take");
+      const newToggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(newToggle.textContent).toBe("Close");
+      // No editor was opened and no success was claimed.
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("denies creation without a usable CSRF token and issues no request", async () => {
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      const toggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(toggle.disabled).toBe(true);
+      const reasonId = toggle.getAttribute("aria-describedby");
+      expect(reasonId).not.toBeNull();
+      expect(document.getElementById(reasonId!)?.textContent).toBe(
+        "Creating articles requires a connected session with write access.",
+      );
+      // The disabled action cannot open the form, so no create can fire.
+      await act(async () => {
+        toggle.click();
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-new-form")).toBeNull();
+      expect(made.createCalls.length).toBe(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("denies creation on a read-only repository even with a token", async () => {
+    const readOnly = { ...BLOG, canWrite: false };
+    const made = makeContentClient({
+      repos: [readOnly],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      const toggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(toggle.disabled).toBe(true);
+      const reasonId = toggle.getAttribute("aria-describedby");
+      expect(reasonId).not.toBeNull();
+      expect(document.getElementById(reasonId!)?.textContent).toBe(
+        "This repository is read-only (canWrite is false).",
+      );
+      expect(made.createCalls.length).toBe(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("never issues a duplicate create request while one is in flight", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      deferCreate: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      await openNewForm(mounted.host);
+
+      const textInputs = newFormTextInputs(mounted.host);
+      await typeInto(textInputs[0], "Fresh Ideas");
+      const submit = mounted.host.querySelector<HTMLButtonElement>(
+        ".article-new-form-submit",
+      );
+      await act(async () => {
+        submit!.click();
+      });
+      await flush();
+
+      // One request is in flight; the form is busy and every submit path
+      // is disabled, so a second submit cannot start another request.
+      expect(made.createCalls.length).toBe(1);
+      const busySubmit = mounted.host.querySelector<HTMLButtonElement>(
+        ".article-new-form-submit",
+      );
+      expect(busySubmit?.textContent).toBe("Creating…");
+      expect(busySubmit?.disabled).toBe(true);
+      const toggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(toggle.disabled).toBe(true);
+      await act(async () => {
+        busySubmit!.click();
+      });
+      await flush();
+      expect(made.createCalls.length).toBe(1);
+
+      // Settling the request opens the editor exactly once.
+      made.resolveCreate();
+      await flush();
+      expect(made.createCalls.length).toBe(1);
+      const editor = mounted.host.querySelector(".article-editor");
+      expect(editor).not.toBeNull();
+      expect(
+        editor!.querySelector(".article-editor-note")?.textContent,
+      ).toContain("fresh-ideas.md");
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+/**
+ * Per-article ⋯ menu and Edit (task 3.3, design §5.2, boundaries 4–5).
+ *
+ * Edit is a read (no CSRF token required) and hands the real file content
+ * plus the server-returned blob SHA to the minimal editor entry. Stale
+ * responses (a newer selection, a repository switch, or session loss) are
+ * never displayed.
+ */
+describe("article list — per-article menu and Edit (task 3.3)", () => {
+  async function openMenu(host: HTMLElement, title: string): Promise<void> {
+    const row = rowFor(host, title);
+    if (row === null) throw new Error(`no row titled ${title}`);
+    const toggle = row.querySelector<HTMLButtonElement>(".article-menu-toggle");
+    if (toggle === null) throw new Error("no ⋯ toggle on the row");
+    await act(async () => {
+      toggle.click();
+    });
+    await flush();
+  }
+
+  async function clickEdit(host: HTMLElement): Promise<void> {
+    const item = host.querySelector<HTMLButtonElement>(".article-menu-item");
+    if (item === null) throw new Error("no Edit menu item open");
+    await act(async () => {
+      item.click();
+    });
+    await flush();
+  }
+
+  it("opens a keyboard-operable menu containing Edit only (no Delete)", async () => {
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      await openMenu(mounted.host, "Alpha: First Post");
+      const menu = mounted.host.querySelector(".article-menu");
+      expect(menu).not.toBeNull();
+      expect(menu!.getAttribute("role")).toBe("menu");
+      const items = Array.from(menu!.querySelectorAll(".article-menu-item"));
+      expect(items.length).toBe(1);
+      expect(items[0].textContent).toBe("Edit");
+      expect(menu!.textContent).not.toContain("Delete");
+      // Opening focuses the single item, so Enter/Space activates it.
+      expect(document.activeElement).toBe(items[0]);
+      const toggle = rowFor(mounted.host, "Alpha: First Post")!.querySelector(
+        ".article-menu-toggle",
+      )!;
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+      // ArrowDown keeps focus on the single item...
+      await act(async () => {
+        items[0].dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+        );
+      });
+      await flush();
+      expect(document.activeElement).toBe(items[0]);
+
+      // ...and Escape closes the menu, returning focus to the toggle.
+      await act(async () => {
+        items[0].dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+        );
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-menu")).toBeNull();
+      expect(document.activeElement).toBe(toggle);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Edit reads that row's file and hands content and blob SHA to the editor", async () => {
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      const readsBefore = made.calls.filter((c) => c.path === "alpha.md").length;
+      await openMenu(mounted.host, "Alpha: First Post");
+      await clickEdit(mounted.host);
+
+      // Exactly one fresh read of the row's file, for the currently
+      // selected repository.
+      const readsAfter = made.calls.filter((c) => c.path === "alpha.md").length;
+      expect(readsAfter).toBe(readsBefore + 1);
+      const lastRead = made.calls[made.calls.length - 1];
+      expect(lastRead).toEqual({ owner: "octo", repo: "blog", path: "alpha.md" });
+
+      // The editor shows the real loaded content and the server-returned
+      // blob SHA, retained for phase 4.
+      const editor = mounted.host.querySelector(".article-editor");
+      expect(editor).not.toBeNull();
+      expect(
+        editor!.querySelector(".article-editor-doc")?.textContent,
+      ).toBe(BLOG_FILES["octo/blog/alpha.md"]);
+      expect(
+        editor!.querySelector(".article-editor-sha")?.textContent,
+      ).toContain("sha-x");
+      // No Save or Publish control exists in this minimal entry; the note
+      // says exactly that.
+      const note = editor!.querySelector(".article-editor-note");
+      expect(note?.textContent).toContain("Draft view only");
+      expect(
+        note?.textContent,
+      ).toContain("saving and publishing arrive in a later update");
+      // Back returns to the list.
+      const back = editor!.querySelector<HTMLButtonElement>(
+        ".article-editor-back",
+      );
+      expect(back).not.toBeNull();
+      await act(async () => {
+        back!.click();
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(rowTitles(mounted.host)).toHaveLength(4);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a stale edit read is never displayed after a repository switch", async () => {
+    const made = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: { ...BLOG_FILES, ...JOURNAL_FILES },
+      deferReadFor: "octo/blog/alpha.md",
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      expect(rowTitles(mounted.host)).toHaveLength(4);
+
+      // Start an Edit whose file read is still in flight...
+      await openMenu(mounted.host, "Alpha: First Post");
+      await clickEdit(mounted.host);
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+
+      // ...and switch repositories before the read settles.
+      await selectRepo(mounted.host, "octo", "journal");
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+
+      // Now settle the stale read: it must not surface anywhere.
+      made.resolveDeferredRead("octo/blog/alpha.md");
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(mounted.host.querySelector(".article-notice")).toBeNull();
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a folder read yields a safe notice instead of an editor", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      readAsDirectoryFor: "octo/blog/alpha.md",
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      await openMenu(mounted.host, "Alpha: First Post");
+      await clickEdit(mounted.host);
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(mounted.host.querySelector(".article-notice")?.textContent).toBe(
+        '"alpha.md" is a folder, not a file — there is nothing to edit.',
+      );
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a failed edit read shows a safe notice", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      readRejectFor: "octo/blog/alpha.md",
+      readRejectDetail: {
+        code: "GITHUB_UNAVAILABLE",
+        message: "GitHub is temporarily unavailable.",
+        retryable: true,
+        status: 502,
+      },
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      await openMenu(mounted.host, "Alpha: First Post");
+      await clickEdit(mounted.host);
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(mounted.host.querySelector(".article-notice")?.textContent).toBe(
+        "GitHub is temporarily unavailable.",
+      );
     } finally {
       mounted.unmount();
     }

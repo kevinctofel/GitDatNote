@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { ApiClient, ApiError } from "../api";
 import {
   ARTICLE_STATUS_LABEL,
@@ -13,6 +22,10 @@ import {
 } from "../articles";
 import { useRepository } from "../repo-context";
 import type { ErrorDetail } from "../../shared/types";
+import { buildFrontMatter } from "../../shared/frontMatter";
+import { generateSlug } from "../../shared/slug";
+import { validateContentPath } from "../../shared/validate";
+import type { SessionState } from "../types";
 import { SelectedRepositoryLabel } from "./RepositoryArea";
 
 /**
@@ -23,11 +36,6 @@ import { SelectedRepositoryLabel } from "./RepositoryArea";
  * icon, the front-matter title, an optional description or safe plain-text
  * excerpt, a textual Draft/Published badge, and the front-matter Article
  * date (nothing fabricated). A sort control defaults to newest date.
- *
- * Scope honesty: the per-row ⋯ affordance exists as structure only,
- * presented as clearly unavailable until its actions land in a later task
- * (3.3), with an accessible explanation — no wired Edit (3.3), no delete,
- * no New Article button (3.3).
  *
  * Filters + search (task 3.2, design §5.2): All / Drafts / Published
  * filter tabs (an accessible tablist with roving tabindex and
@@ -53,9 +61,41 @@ import { SelectedRepositoryLabel } from "./RepositoryArea";
  * Any failed read or invalid front matter surfaces as an honest list-level
  * error — never a partial list presented as complete (spec: "no partial
  * list is presented as complete").
+ *
+ * Task 3.3 adds the two write flows:
+ * - **New Article** (prominent, in the screen header): creates a Markdown
+ *   draft through the local content API using the shared front-matter
+ *   builder and the connected session's X-CSRF-Token. Only the
+ *   RepositoryProvider's authoritative `canWrite`/`writeDeniedReason`
+ *   state authorizes it (preview, read-only, unselected, loading, error,
+ *   and disconnected states all deny it, each with the provider's reason),
+ *   and a session without a usable CSRF token can never issue a create
+ *   (the client also fails closed before the network request). A 409
+ *   `FILE_EXISTS` is displayed as a field error next to the title input
+ *   while the entered values are retained; every other failure shows safe,
+ *   actionable copy. A duplicate-submission guard ensures at most one
+ *   create request at a time, and the editor opens only on a successful
+ *   201.
+ * - **Per-article ⋯ menu** (keyboard-operable, Edit only — no Delete):
+ *   reads that row's file for the currently selected repository and hands
+ *   its content and the server-returned blob SHA to the minimal editor
+ *   entry. A generation guard plus the current selection key make stale
+ *   responses (a newer selection, a repository switch, or session loss)
+ *   impossible to display.
+ *
+ * Scope honesty (task 3.3, boundary 5): the editor view is the smallest
+ * honest handoff — it shows the real loaded draft/article and its blob SHA
+ * (retained for the phase-4 save work) and says plainly that saving and
+ * publishing are not here yet. There are intentionally NO Save/Publish
+ * controls, functional or fake.
  */
 interface ArticleListProps {
   client: ApiClient;
+  /**
+   * The live connected session. A connected session may lack a usable
+   * `csrfToken`; only a session carrying a valid token may create.
+   */
+  session?: SessionState;
 }
 
 /**
@@ -107,35 +147,99 @@ const FILTER_TABS: Array<{
 ];
 
 /**
- * Per-row ⋯ affordance (design §5.2 row structure, scope-honest 3.1).
- *
- * The row retains its intended structure — a ⋯ button in the row's action
- * slot — but the affordance is clearly unavailable until its actions land
- * in a later task (3.3): the button is disabled (no menu can open, no dead
- * items are offered), and an accessible explanation says why.
+ * Per-article ⋯ action menu (task 3.3): keyboard-operable, containing
+ * Edit only (no Delete). Opening focuses the single item so Enter/Space
+ * activates it directly; Escape closes the menu and returns focus to the
+ * toggle; a click outside closes it.
  */
-function ArticleRowMenu({ title }: { title: string }) {
-  const noteId = useId();
+function ArticleRowMenu({
+  title,
+  busy,
+  onEdit,
+}: {
+  title: string;
+  busy: boolean;
+  onEdit: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const itemRef = useRef<HTMLButtonElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    itemRef.current?.focus();
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        toggleRef.current?.focus();
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        itemRef.current?.focus();
+      }
+    };
+    const onPointerDown = (event: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [open]);
+
   return (
-    <div className="article-row-menu">
+    <div className="article-row-menu" ref={rootRef}>
       <button
         type="button"
+        ref={toggleRef}
         className="article-menu-toggle"
-        aria-label={`More options for ${title} — unavailable`}
-        aria-describedby={noteId}
-        disabled
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`Article actions for ${title}`}
+        disabled={busy}
+        onClick={() => setOpen((value) => !value)}
       >
         <span aria-hidden="true">⋯</span>
       </button>
-      <span id={noteId} className="sr-only article-menu-note">
-        Article actions are not available yet. They arrive in a later
-        update.
-      </span>
+      {open && (
+        <ul className="article-menu" role="menu" aria-label={`Actions for ${title}`}>
+          <li>
+            <button
+              type="button"
+              ref={itemRef}
+              role="menuitem"
+              className="article-menu-item"
+              disabled={busy}
+              onClick={() => {
+                if (busy) return;
+                setOpen(false);
+                onEdit();
+              }}
+            >
+              Edit
+            </button>
+          </li>
+        </ul>
+      )}
     </div>
   );
 }
 
-function ArticleRowView({ row }: { row: ArticleRow }) {
+function ArticleRowView({
+  row,
+  menuBusy,
+  onEdit,
+}: {
+  row: ArticleRow;
+  menuBusy: boolean;
+  onEdit: () => void;
+}) {
   const subtitle = row.description ?? (row.excerpt === "" ? null : row.excerpt);
   return (
     <li className="article-row">
@@ -157,17 +261,74 @@ function ArticleRowView({ row }: { row: ArticleRow }) {
           </span>
         </p>
       </div>
-      <ArticleRowMenu title={row.title} />
+      <ArticleRowMenu title={row.title} busy={menuBusy} onEdit={onEdit} />
     </li>
   );
 }
 
-export function ArticleList({ client }: ArticleListProps) {
+/** Today's date as YYYY-MM-DD (local time) — the new draft's default date. */
+function todayIso(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/**
+ * The minimal editor entry (task 3.3, boundary 5): shows the real loaded
+ * draft/article content and the server-returned blob SHA, and states
+ * plainly that saving and publishing arrive later (phase 4). There are no
+ * Save/Publish controls here — none functional, none fake.
+ */
+function EditorView({
+  path,
+  content,
+  sha,
+  repoName,
+  onBack,
+}: {
+  path: string;
+  content: string;
+  sha: string;
+  repoName: string;
+  onBack: () => void;
+}) {
+  const backRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    backRef.current?.focus();
+  }, []);
+  return (
+    <div className="article-editor">
+      <div className="article-editor-bar">
+        <button
+          type="button"
+          className="article-editor-back"
+          ref={backRef}
+          onClick={onBack}
+        >
+          ← Back to articles
+        </button>
+        <p className="article-editor-note">
+          Draft view only — saving and publishing arrive in a later update.
+          Showing <code>{path}</code> exactly as loaded from {repoName}.
+        </p>
+      </div>
+      <pre className="article-editor-doc" aria-label={`Loaded contents of ${path}`}>
+        {content}
+      </pre>
+      <p className="article-editor-sha">
+        Blob SHA <code>{sha}</code> — retained for the follow-up save work.
+      </p>
+    </div>
+  );
+}
+
+export function ArticleList({ client, session }: ArticleListProps) {
   // The Articles screen renders only when a live connected session exists
   // (App's render gate), so by the time this component is mounted the
   // repositories have either loaded or will; no selection simply means the
   // shared provider has not settled on a repository yet.
-  const { status: repositoryStatus, selected } = useRepository();
+  const { status: repositoryStatus, selected, canWrite, writeDeniedReason } =
+    useRepository();
   const [state, setState] = useState<ListState>({ kind: "loading" });
   const [sortOrder, setSortOrder] = useState<ArticleSortOrder>("newest");
   const [filter, setFilter] = useState<ArticleFilter>("all");
@@ -176,6 +337,31 @@ export function ArticleList({ client }: ArticleListProps) {
   const tabId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const prevSelectionKeyRef = useRef<string | null>(null);
+
+  // Task 3.3: New Article create flow.
+  const [createFormOpen, setCreateFormOpen] = useState(false);
+  const [formTitle, setFormTitle] = useState("");
+  const [formDesc, setFormDesc] = useState("");
+  const [formDate, setFormDate] = useState(todayIso);
+  const [createFormBusy, setCreateFormBusy] = useState(false);
+  const createBusyRef = useRef(false);
+  const [fieldError, setFieldError] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
+  // Task 3.3: Edit flow and the minimal editor entry.
+  const [editor, setEditor] = useState<{
+    path: string;
+    content: string;
+    sha: string;
+  } | null>(null);
+  const [editBusyFor, setEditBusyFor] = useState<string | null>(null);
+  const [editNotice, setEditNotice] = useState<string | null>(null);
+  const editGenRef = useRef(0);
+  const selectedKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    selectedKeyRef.current =
+      selected !== null ? `${selected.owner}/${selected.name}` : null;
+  }, [selected]);
 
   const load = useCallback(() => {
     if (selected === null) return;
@@ -224,16 +410,32 @@ export function ArticleList({ client }: ArticleListProps) {
       requestIdRef.current += 1; // invalidate any in-flight load
       setState({ kind: "loading" });
       prevSelectionKeyRef.current = null; // filter/query reset on return
+      editGenRef.current += 1; // invalidate any in-flight Edit read
+      setEditor(null);
+      setCreateFormOpen(false);
+      setFieldError(null);
+      setCreateError(null);
+      setEditNotice(null);
+      setEditBusyFor(null);
       return;
     }
     const key = `${selected.owner}/${selected.name}`;
     if (key !== prevSelectionKeyRef.current) {
       // First selection or repository changed: start from a clean filter
       // and query so the new repository's list is never shown with
-      // another repository's results or counts.
+      // another repository's results or counts — and close any open create
+      // form or editor, so no stale response or entered values can ever
+      // belong to the new selection.
       prevSelectionKeyRef.current = key;
       setFilter("all");
       setQuery("");
+      editGenRef.current += 1;
+      setEditor(null);
+      setCreateFormOpen(false);
+      setFieldError(null);
+      setCreateError(null);
+      setEditNotice(null);
+      setEditBusyFor(null);
     }
     load();
   }, [repositoryStatus, selected, load]);
@@ -267,6 +469,151 @@ export function ArticleList({ client }: ArticleListProps) {
     const draft = rows.filter((row) => row.status === "draft").length;
     return { all: rows.length, draft, published: rows.length - draft };
   }, [state]);
+
+  // Task 3.3: write authorization. The RepositoryProvider's canWrite is the
+  // single authoritative source — preview, read-only, unselected, loading,
+  // error, and disconnected states all deny it (with their reasons). A
+  // connected session without a usable CSRF token also denies: the token
+  // travels exclusively in the X-CSRF-Token header, so a create can never
+  // be issued without one (the client fails closed before the request).
+  const csrfToken =
+    session !== undefined && session.connected === true
+      ? session.csrfToken
+      : undefined;
+  const canCreate = canWrite && csrfToken !== undefined;
+  const createDeniedReason: string | null = canWrite
+    ? csrfToken === undefined
+      ? "Creating articles requires a connected session with write access."
+      : null
+    : writeDeniedReason;
+
+  const onSubmitCreate = useCallback(
+    (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      // Duplicate-submission guard: a second submit while one is in flight
+      // is ignored, so at most one create request is ever issued.
+      if (createBusyRef.current) return;
+      // Re-check authorization at submit time (the form only renders when
+      // it is authorized; this guards against a race).
+      if (selected === null || !canWrite || csrfToken === undefined) return;
+      const title = formTitle.trim();
+      if (title === "") {
+        setFieldError("Enter a title for the article.");
+        return;
+      }
+      const relativePath = `${generateSlug(title)}.md`;
+      const pathCheck = validateContentPath(
+        selected.contentRoot,
+        relativePath,
+        "file",
+      );
+      if (!pathCheck.ok) {
+        setFieldError(
+          "This title doesn't produce a valid file name. Try another title.",
+        );
+        return;
+      }
+      let frontMatter: string;
+      try {
+        // The shared front-matter builder is the single serialization rule.
+        frontMatter = buildFrontMatter({
+          title,
+          description: formDesc.trim() !== "" ? formDesc.trim() : undefined,
+          date: formDate,
+          status: "draft",
+        });
+      } catch {
+        setFieldError("Enter a valid date in YYYY-MM-DD format.");
+        return;
+      }
+      const content = `${frontMatter}\n# ${title}\n`;
+      createBusyRef.current = true;
+      setCreateFormBusy(true);
+      setFieldError(null);
+      setCreateError(null);
+      client
+        .createContent(
+          selected.owner,
+          selected.name,
+          pathCheck.relativePath,
+          content,
+          csrfToken,
+          `Create draft "${title}"`,
+        )
+        .then((created) => {
+          // Only a successful 201 creates anything: open the editor on the
+          // new file with the server-returned SHA and refresh the list.
+          setCreateFormOpen(false);
+          setFormTitle("");
+          setFormDesc("");
+          setFormDate(todayIso());
+          setEditor({ path: created.path, content, sha: created.sha });
+          load();
+        })
+        .catch((err: unknown) => {
+          const detail = detailFromError(err);
+          if (detail.code === "FILE_EXISTS") {
+            // The 409 is a field error next to the title input; the entered
+            // values are retained (the form stays open with its values).
+            setFieldError(
+              `An article already exists at "${relativePath}". Choose a different title.`,
+            );
+          } else {
+            // Safe, actionable copy for every other failure (session and
+            // permission failures included — the server's own message).
+            setCreateError(detail.message);
+          }
+        })
+        .finally(() => {
+          createBusyRef.current = false;
+          setCreateFormBusy(false);
+        });
+    },
+    [selected, canWrite, csrfToken, formTitle, formDesc, formDate, client, load],
+  );
+
+  const openEdit = useCallback(
+    (row: ArticleRow) => {
+      if (selected === null) return;
+      const key = `${selected.owner}/${selected.name}`;
+      const generation = ++editGenRef.current;
+      setEditBusyFor(row.path);
+      setEditNotice(null);
+      client
+        .readContent(selected.owner, selected.name, row.path)
+        .then((result) => {
+          // Stale-response guard: a newer selection (another Edit while this
+          // one was in flight), a repository switch, or a session loss
+          // (the reset effect bumps the generation) voids the result — the
+          // editor never opens with a stale response.
+          if (generation !== editGenRef.current) return;
+          if (selectedKeyRef.current !== key) return;
+          if (result.type === "file") {
+            // Hand the real content AND the actual blob SHA to the editor
+            // entry (the SHA is retained in state for the phase-4 save).
+            setEditor({
+              path: row.path,
+              content: result.content,
+              sha: result.sha,
+            });
+          } else {
+            setEditNotice(
+              `"${row.path}" is a folder, not a file — there is nothing to edit.`,
+            );
+          }
+        })
+        .catch((err: unknown) => {
+          if (generation !== editGenRef.current) return;
+          if (selectedKeyRef.current !== key) return;
+          // Safe, actionable copy (session and permission failures included).
+          setEditNotice(detailFromError(err).message);
+        })
+        .finally(() => {
+          if (generation === editGenRef.current) setEditBusyFor(null);
+        });
+    },
+    [selected, client],
+  );
 
   // Roving-tabindex keyboard operation for the filter tabs (same pattern
   // as the settings tablist): ArrowLeft/ArrowRight/Home/End move AND
@@ -308,12 +655,39 @@ export function ArticleList({ client }: ArticleListProps) {
   const activeTabId = `${tabId}-tab-${filter}`;
   const panelId = `${tabId}-panel`;
   const searchId = `${tabId}-search`;
+  const newArticleId = `${tabId}-new-article`;
+  const newArticleReasonId = `${tabId}-new-article-reason`;
 
   return (
     <section className="screen" aria-labelledby="screen-articles-heading">
       <div className="screen-header">
         <h1 id="screen-articles-heading">Articles</h1>
         <SelectedRepositoryLabel />
+        <div className="article-new">
+          <button
+            type="button"
+            id={newArticleId}
+            className="article-new-toggle"
+            aria-expanded={createFormOpen}
+            aria-controls={createFormOpen ? `${tabId}-new-article-form` : undefined}
+            aria-describedby={
+              createDeniedReason !== null ? newArticleReasonId : undefined
+            }
+            disabled={!canCreate || createFormBusy}
+            onClick={() => setCreateFormOpen((value) => !value)}
+          >
+            {createFormOpen ? "Close" : "New Article"}
+          </button>
+          {createDeniedReason !== null && (
+            <span
+              className="article-new-reason"
+              id={newArticleReasonId}
+              role="note"
+            >
+              {createDeniedReason}
+            </span>
+          )}
+        </div>
         {repositoryStatus === "ready" && selected !== null && (
           <div className="article-search">
             <label htmlFor={searchId}>Search</label>
@@ -339,6 +713,101 @@ export function ArticleList({ client }: ArticleListProps) {
         )}
       </div>
 
+      {createFormOpen && canCreate && selected !== null && (
+        <form
+          id={`${tabId}-new-article-form`}
+          className="article-new-form"
+          aria-label="New article draft"
+          aria-labelledby={newArticleId}
+          onSubmit={onSubmitCreate}
+        >
+          <div className="article-new-form-row">
+            <label htmlFor={`${tabId}-new-article-title`}>Title</label>
+            <input
+              id={`${tabId}-new-article-title`}
+              className="article-new-form-input"
+              type="text"
+              placeholder="My new article"
+              value={formTitle}
+              onChange={(event) => setFormTitle(event.target.value)}
+              required
+              disabled={createFormBusy}
+              aria-invalid={fieldError !== null ? true : undefined}
+              aria-describedby={
+                fieldError !== null
+                  ? `${tabId}-new-article-field-error`
+                  : undefined
+              }
+            />
+          </div>
+          {fieldError !== null && (
+            <p
+              id={`${tabId}-new-article-field-error`}
+              className="article-new-form-field-error"
+              role="alert"
+            >
+              {fieldError}
+            </p>
+          )}
+          <div className="article-new-form-row">
+            <label htmlFor={`${tabId}-new-article-description`}>
+              Description (optional)
+            </label>
+            <input
+              id={`${tabId}-new-article-description`}
+              className="article-new-form-input"
+              type="text"
+              value={formDesc}
+              onChange={(event) => setFormDesc(event.target.value)}
+              disabled={createFormBusy}
+            />
+          </div>
+          <div className="article-new-form-row">
+            <label htmlFor={`${tabId}-new-article-date`}>Date</label>
+            <input
+              id={`${tabId}-new-article-date`}
+              className="article-new-form-input"
+              type="date"
+              value={formDate}
+              onChange={(event) => setFormDate(event.target.value)}
+              disabled={createFormBusy}
+            />
+          </div>
+          {createError !== null && (
+            <p className="article-new-form-error" role="alert">
+              {createError}
+            </p>
+          )}
+          <div className="article-new-form-actions">
+            <button
+              type="button"
+              className="article-new-form-cancel"
+              disabled={createFormBusy}
+              onClick={() => {
+                setCreateFormOpen(false);
+                setFieldError(null);
+                setCreateError(null);
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="article-new-form-submit"
+              disabled={createFormBusy}
+            >
+              {createFormBusy ? "Creating…" : "Create draft"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {editNotice !== null && (
+        <p className="article-notice" role="alert">
+          {editNotice}
+        </p>
+      )}
+
       {repositoryStatus === "loading" && (
         <p role="status">Loading repositories…</p>
       )}
@@ -352,133 +821,148 @@ export function ArticleList({ client }: ArticleListProps) {
       )}
 
       {(repositoryStatus === "ready" && selected !== null) && (
-        <>
-          {(state.kind === "loading" || stateStale) && (
-            <>
-              <p role="status" className="sr-only">
-                Loading articles…
-              </p>
-              <ul className="article-list article-list-skeleton" aria-hidden="true">
-                {Array.from({ length: 3 }, (_, index) => (
-                  <li key={index} className="article-row article-row-skeleton">
-                    <span className="article-skeleton-icon" />
-                    <div className="article-skeleton-text">
-                      <span className="article-skeleton-line article-skeleton-line-title" />
-                      <span className="article-skeleton-line article-skeleton-line-desc" />
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-
-          {state.kind === "error" && !stateStale && (
-            <div role="alert" className="article-error">
-              <h2>Could not load articles</h2>
-              <p>{state.detail.message}</p>
-              {state.detail.retryable && (
-                <button type="button" onClick={load}>
-                  Try again
-                </button>
-              )}
-            </div>
-          )}
-
-          {state.kind === "ready" && !stateStale && (
-            <>
-              <div className="article-toolbar">
-                <div
-                  className="article-filter-tabs"
-                  role="tablist"
-                  aria-label="Article status filters"
-                  onKeyDown={onFilterTabKeyDown}
-                >
-                  {FILTER_TABS.map((tab, index) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      id={`${tabId}-tab-${tab.id}`}
-                      ref={(element) => {
-                        tabRefs.current[index] = element;
-                      }}
-                      className="article-filter-tab"
-                      aria-selected={filter === tab.id}
-                      aria-controls={panelId}
-                      tabIndex={filter === tab.id ? 0 : -1}
-                      onClick={() => setFilter(tab.id)}
-                    >
-                      {tab.label}
-                      {" "}
-                      <span className="article-filter-count">
-                        {tabCounts[tab.countKey]}
-                      </span>
-                    </button>
+        editor !== null ? (
+          <EditorView
+            path={editor.path}
+            content={editor.content}
+            sha={editor.sha}
+            repoName={selected.name}
+            onBack={() => setEditor(null)}
+          />
+        ) : (
+          <>
+            {(state.kind === "loading" || stateStale) && (
+              <>
+                <p role="status" className="sr-only">
+                  Loading articles…
+                </p>
+                <ul className="article-list article-list-skeleton" aria-hidden="true">
+                  {Array.from({ length: 3 }, (_, index) => (
+                    <li key={index} className="article-row article-row-skeleton">
+                      <span className="article-skeleton-icon" />
+                      <div className="article-skeleton-text">
+                        <span className="article-skeleton-line article-skeleton-line-title" />
+                        <span className="article-skeleton-line article-skeleton-line-desc" />
+                      </div>
+                    </li>
                   ))}
-                </div>
-                <label className="article-sort">
-                  Sort by
-                  <select
-                    value={sortOrder}
-                    onChange={(event) =>
-                      setSortOrder(event.target.value as ArticleSortOrder)
-                    }
-                  >
-                    <option value="newest">Newest first</option>
-                    <option value="oldest">Oldest first</option>
-                  </select>
-                </label>
-              </div>
+                </ul>
+              </>
+            )}
 
-              <div
-                id={panelId}
-                className="article-filter-panel"
-                role="tabpanel"
-                aria-labelledby={activeTabId}
-              >
-                {sortedRows.length === 0 ? (
-                  trimmedQuery !== "" ? (
-                    // Query matched nothing: "No articles match '…'" state
-                    // (task 3.2). Distinct from an empty filter and from an
-                    // empty repository. The query renders as text (React
-                    // escapes it) — never as markup.
-                    <div className="article-no-match">
-                      <p>{`No articles match '${trimmedQuery}'.`}</p>
-                      <button
-                        type="button"
-                        className="article-no-match-clear"
-                        onClick={() => setQuery("")}
-                      >
-                        Clear search
-                      </button>
-                    </div>
-                  ) : state.rows.length === 0 ? (
-                    // The repository has no articles at all (3.1 state).
-                    <p className="article-empty">
-                      No articles were found in {selected.owner}/{selected.name}.
-                    </p>
-                  ) : filter === "draft" ? (
-                    // Loaded rows exist but none are drafts.
-                    <p className="article-empty">
-                      No draft articles were found in {selected.owner}/{selected.name}.
-                    </p>
-                  ) : (
-                    // Loaded rows exist but none are published.
-                    <p className="article-empty">
-                      No published articles were found in {selected.owner}/{selected.name}.
-                    </p>
-                  )
-                ) : (
-                  <ul className="article-list">
-                    {sortedRows.map((row) => (
-                      <ArticleRowView key={row.path} row={row} />
-                    ))}
-                  </ul>
+            {state.kind === "error" && !stateStale && (
+              <div role="alert" className="article-error">
+                <h2>Could not load articles</h2>
+                <p>{state.detail.message}</p>
+                {state.detail.retryable && (
+                  <button type="button" onClick={load}>
+                    Try again
+                  </button>
                 )}
               </div>
-            </>
-          )}
-        </>
+            )}
+
+            {state.kind === "ready" && !stateStale && (
+              <>
+                <div className="article-toolbar">
+                  <div
+                    className="article-filter-tabs"
+                    role="tablist"
+                    aria-label="Article status filters"
+                    onKeyDown={onFilterTabKeyDown}
+                  >
+                    {FILTER_TABS.map((tab, index) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        id={`${tabId}-tab-${tab.id}`}
+                        ref={(element) => {
+                          tabRefs.current[index] = element;
+                        }}
+                        className="article-filter-tab"
+                        aria-selected={filter === tab.id}
+                        aria-controls={panelId}
+                        tabIndex={filter === tab.id ? 0 : -1}
+                        onClick={() => setFilter(tab.id)}
+                      >
+                        {tab.label}
+                        {" "}
+                        <span className="article-filter-count">
+                          {tabCounts[tab.countKey]}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  <label className="article-sort">
+                    Sort by
+                    <select
+                      value={sortOrder}
+                      onChange={(event) =>
+                        setSortOrder(event.target.value as ArticleSortOrder)
+                      }
+                    >
+                      <option value="newest">Newest first</option>
+                      <option value="oldest">Oldest first</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div
+                  id={panelId}
+                  className="article-filter-panel"
+                  role="tabpanel"
+                  aria-labelledby={activeTabId}
+                >
+                  {sortedRows.length === 0 ? (
+                    trimmedQuery !== "" ? (
+                      // Query matched nothing: "No articles match '…'" state
+                      // (task 3.2). Distinct from an empty filter and from an
+                      // empty repository. The query renders as text (React
+                      // escapes it) — never as markup.
+                      <div className="article-no-match">
+                        <p>{`No articles match '${trimmedQuery}'.`}</p>
+                        <button
+                          type="button"
+                          className="article-no-match-clear"
+                          onClick={() => setQuery("")}
+                        >
+                          Clear search
+                        </button>
+                      </div>
+                    ) : state.rows.length === 0 ? (
+                      // The repository has no articles at all (3.1 state).
+                      <p className="article-empty">
+                        No articles were found in {selected.owner}/{selected.name}.
+                      </p>
+                    ) : filter === "draft" ? (
+                      // Loaded rows exist but none are drafts.
+                      <p className="article-empty">
+                        No draft articles were found in {selected.owner}/{selected.name}.
+                      </p>
+                    ) : (
+                      // Loaded rows exist but none are published.
+                      <p className="article-empty">
+                        No published articles were found in {selected.owner}/{selected.name}.
+                      </p>
+                    )
+                  ) : (
+                    <ul className="article-list">
+                      {sortedRows.map((row) => (
+                        <ArticleRowView
+                          key={row.path}
+                          row={row}
+                          menuBusy={editBusyFor === row.path}
+                          onEdit={() => openEdit(row)}
+                        />
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </>
+            )}
+          </>
+        )
       )}
     </section>
   );

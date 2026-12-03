@@ -67,6 +67,13 @@ const directoryListingSchema = z.object({
   children: z.array(directoryChildSchema),
 });
 
+/** 201 response for POST /api/repos/{owner}/{repo}/content (task 3.3):
+ * the created file's path and blob SHA. */
+export const createResultSchema = z.object({
+  path: z.string(),
+  sha: z.string(),
+});
+
 /** `GET /api/repos/:owner/:repo/content` body (shared `ContentResult`). */
 export const contentResultSchema = z.discriminatedUnion("type", [
   fileContentSchema,

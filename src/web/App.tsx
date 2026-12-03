@@ -164,7 +164,11 @@ export function App({ client: clientProp }: AppProps = {}) {
     // stay honest placeholders until tasks 3.2–3.4.
     content =
       activeScreen === "articles" ? (
-        <ArticleList client={client} />
+        // Task 3.3: the live session (with its session-specific CSRF token,
+        // when present) authorizes the New Article create flow. The token
+        // travels only in the X-CSRF-Token header — never persisted,
+        // logged, displayed, or placed in a URL.
+        <ArticleList client={client} session={connection.session} />
       ) : (
         <PlaceholderScreen
           screen={activeScreen}

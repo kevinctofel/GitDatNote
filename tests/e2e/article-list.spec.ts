@@ -8,8 +8,9 @@ import { expect, test, type Page } from "@playwright/test";
  * - rows render with the design §5.2 fields (icon, title, description/excerpt,
  *   textual Draft/Published badge, front-matter date);
  * - sorting defaults to newest Article date and the control switches honestly;
- * - the per-row ⋯ affordance is clearly unavailable in 3.1, with an
- *   accessible explanation (its actions land in task 3.3);
+ * - the per-row ⋯ menu is keyboard-operable and contains Edit only (task
+ *   3.3); Edit loads the row's file and hands its content and the
+ *   server-returned blob SHA to the minimal editor entry (no Save/Publish);
  * - switching repositories replaces the list;
  * - no horizontal overflow at 320/768/1024/1280 px on the Articles screen;
  * - signed out, the app makes no repository content requests.
@@ -238,25 +239,53 @@ test.describe("article list", () => {
     ]);
   });
 
-  test("the per-row ⋯ affordance is retained as structure but clearly unavailable in 3.1", async ({ page }) => {
+  test("the per-row ⋯ menu is keyboard-operable and contains Edit only (task 3.3)", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await routeConnectedFixtures(page);
     await openArticlesAndSelectBlog(page);
 
-    const toggle = page.locator(".article-menu-toggle").first();
-    // The affordance stays in its row slot, but is clearly unavailable in
-    // 3.1 (its actions land in 3.3): disabled, with an accessible
-    // explanation — not a dead control.
-    await expect(toggle).toBeVisible();
-    await expect(toggle).toBeDisabled();
-    await expect(toggle).toHaveAttribute("aria-label", /unavailable/i);
-    const noteId = await toggle.getAttribute("aria-describedby");
-    expect(noteId).not.toBeNull();
-    await expect(page.locator(".article-menu-note").first()).toHaveText(
-      /not available yet/i,
+    // Oldest first so alpha is the first row — a deterministic Edit target.
+    await page.locator(".article-sort select").selectOption("oldest");
+    await expect(page.locator(".article-row").first().locator(".article-title")).toHaveText(
+      "Alpha: First Post",
     );
-    // No menu can open: there are no wired actions in 3.1.
+
+    const toggle = page.locator(".article-menu-toggle").first();
+    // The affordance is live now (task 3.3): enabled and no "unavailable"
+    // explanation; the menu stays closed until opened.
+    await expect(toggle).toBeVisible();
+    await expect(toggle).toBeEnabled();
+    expect(await toggle.getAttribute("aria-label")).not.toMatch(/unavailable/i);
     await expect(page.locator(".article-menu")).toHaveCount(0);
+
+    await toggle.click();
+    const menu = page.locator(".article-menu");
+    await expect(menu).toBeVisible();
+    // A single Edit action — no Delete.
+    const items = menu.locator(".article-menu-item");
+    await expect(items).toHaveCount(1);
+    await expect(items.first()).toHaveText("Edit");
+    expect(await menu.textContent()).not.toContain("Delete");
+
+    // Edit loads that row's file and hands the content plus the
+    // server-returned blob SHA to the minimal editor entry.
+    await items.first().click();
+    const editor = page.locator(".article-editor");
+    await expect(editor).toBeVisible();
+    await expect(editor.locator(".article-editor-doc")).toContainText("# Alpha");
+    await expect(editor.locator(".article-editor-sha")).toContainText("sha-x");
+    await expect(editor.locator(".article-editor-note")).toContainText(
+      "Draft view only",
+    );
+    // The minimal entry has exactly one control: Back (no Save/Publish).
+    expect(await editor.locator("button").count()).toBe(1);
+    await expect(editor.locator(".article-editor-back")).toHaveText(
+      /back to articles/i,
+    );
+    // Back returns to the list.
+    await editor.locator(".article-editor-back").click();
+    await expect(page.locator(".article-editor")).toHaveCount(0);
+    await expect(page.locator(".article-title").first()).toBeVisible();
   });
 
   test("switching repositories replaces the article list", async ({ page }) => {

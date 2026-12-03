@@ -16,6 +16,7 @@ import type {
 import type { SessionState } from "./types";
 import {
   contentResultSchema,
+  createResultSchema,
   repositoryListSchema,
   sessionStateSchema,
 } from "./api-schemas";
@@ -124,6 +125,51 @@ export class ApiClient {
     return this.request<ContentResult>(
       `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/content?${query}`,
       contentResultSchema,
+    );
+  }
+
+  /**
+   * Create a new file (task 4.3 route / UI task 3.3) via
+   * `POST /api/repos/{owner}/{repo}/content`.
+   *
+   * `path` is relative to the repository's configured content root (e.g.
+   * `"2026/hello-world.md"`); `message` is optional — the server defaults
+   * it. Success is 201 with the created file's `{ path, sha }`; every
+   * failure maps to the shared `ErrorDetail` contract (e.g. 409
+   * `FILE_EXISTS`).
+   *
+   * The session-specific CSRF token (foundation task 3.4) travels
+   * exclusively in the `X-CSRF-Token` header — never in the query string,
+   * request body, cookie, URL, or logs — and a missing or malformed token
+   * rejects before any network request is made, so a session without a
+   * usable token can never issue a create.
+   */
+  async createContent(
+    owner: string,
+    repo: string,
+    path: string,
+    content: string,
+    csrfToken: string,
+    message?: string,
+  ): Promise<{ path: string; sha: string }> {
+    if (!CSRF_TOKEN_PATTERN.test(csrfToken)) {
+      throw new ApiError(errorDetail("CSRF_INVALID"));
+    }
+    const body: Record<string, unknown> = { path, content };
+    if (message !== undefined) {
+      body.message = message;
+    }
+    return this.request<{ path: string; sha: string }>(
+      `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/content`,
+      createResultSchema,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken,
+        },
+        body: JSON.stringify(body),
+      },
     );
   }
 
