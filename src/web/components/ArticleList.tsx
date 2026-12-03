@@ -496,6 +496,18 @@ export function ArticleList({ client, session }: ArticleListProps) {
     state.kind !== "loading" &&
     state.repoKey !== selectionKey;
 
+  // Task 3.4: exactly the renders in which the bounded skeleton is visible
+  // — a fresh load of the selected repository, or a previous repository's
+  // settled state (rows, error, or revoked) masked as stale behind it.
+  // While that content is in flight the Articles region reports itself
+  // busy, so assistive technology is aware the list is still loading; the
+  // attribute clears as soon as the current repository settles into
+  // whatever state that is (design §5.2).
+  const showingSkeleton =
+    repositoryStatus === "ready" &&
+    selected !== null &&
+    (state.kind === "loading" || stateStale);
+
   // Tab counts derive from the loaded rows only (task 3.2) and are shown
   // only while a ready, non-stale state is presented.
   const tabCounts = useMemo(() => {
@@ -713,7 +725,11 @@ export function ArticleList({ client, session }: ArticleListProps) {
   const newArticleReasonId = `${tabId}-new-article-reason`;
 
   return (
-    <section className="screen" aria-labelledby="screen-articles-heading">
+    <section
+      className="screen"
+      aria-labelledby="screen-articles-heading"
+      aria-busy={showingSkeleton}
+    >
       <div className="screen-header">
         <h1 id="screen-articles-heading">Articles</h1>
         <SelectedRepositoryLabel />

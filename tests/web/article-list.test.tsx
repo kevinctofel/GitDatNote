@@ -165,6 +165,8 @@ interface ContentClient {
   calls: Array<{ owner: string; repo: string; path: string }>;
   createCalls: CreateCall[];
   resolveDeferredListing: (key: string) => void;
+  /** Reject the deferred root listing with an optional error detail. */
+  rejectDeferredListing: (key: string, detail?: ErrorDetail) => void;
   resolveCreate: () => void;
   /** Reject the deferred create with an optional error detail. */
   rejectCreate: (detail?: ErrorDetail) => void;
@@ -174,7 +176,10 @@ interface ContentClient {
 function makeContentClient(options: ContentClientOptions): ContentClient {
   const calls: Array<{ owner: string; repo: string; path: string }> = [];
   const createCalls: CreateCall[] = [];
-  const deferredResolvers = new Map<string, (value: ContentResult) => void>();
+  const deferredResolvers = new Map<
+    string,
+    { resolve: (value: ContentResult) => void; reject: (error: Error) => void }
+  >();
   const deferredReadResolvers = new Map<
     string,
     Array<(value: ContentResult) => void>
@@ -197,8 +202,8 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
       const base = `${owner}/${repo}`;
       const key = path === "" ? `${base}/<root>` : `${base}/${path}`;
       if (path === "" && options.deferListingFor === key) {
-        return new Promise<ContentResult>((resolve) => {
-          deferredResolvers.set(key, resolve);
+        return new Promise<ContentResult>((resolve, reject) => {
+          deferredResolvers.set(key, { resolve, reject });
         });
       }
       if (options.failFile === key) {
@@ -327,12 +332,30 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
       deferredReadResolvers.delete(key);
     },
     resolveDeferredListing(key: string): void {
+      const entry = deferredResolvers.get(key);
+      if (entry === undefined) return;
+      deferredResolvers.delete(key);
       const base = key.slice(0, key.indexOf("<root>")); // "owner/name/"
       const children = Object.keys(options.files)
         .filter((k) => k.startsWith(base) && k.length > base.length)
         .map((k) => k.slice(base.length))
         .map((name) => ({ name, type: "file" as const, sha: "sha-x", size: 1 }));
-      deferredResolvers.get(key)?.({ type: "directory", path: "", children });
+      entry.resolve({ type: "directory", path: "", children });
+    },
+    rejectDeferredListing(key: string, detail?: ErrorDetail): void {
+      const entry = deferredResolvers.get(key);
+      if (entry === undefined) return;
+      deferredResolvers.delete(key);
+      entry.reject(
+        new ApiError(
+          detail ?? {
+            code: "GITHUB_UNAVAILABLE",
+            message: "GitHub is temporarily unavailable.",
+            retryable: true,
+            status: 502,
+          },
+        ),
+      );
     },
   };
 }
@@ -2304,7 +2327,50 @@ describe("dashboard states and recovery (task 3.4)", () => {
     }
   });
 
-  it("drops a stale in-flight error when the repository changes", async () => {
+  it("a deferred read that settles with an error after the repository switches never shows that error in the new view", async () => {
+    const made = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: JOURNAL_FILES,
+      deferListingFor: "octo/blog/<root>",
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      // The blog read is genuinely in flight: the bounded skeleton
+      // holds, no real rows have settled yet, and no error exists.
+      expect(
+        mounted.host.querySelectorAll(".article-row:not(.article-row-skeleton)"),
+      ).toHaveLength(0);
+      expect(mounted.host.querySelector(".article-list-skeleton")).not.toBeNull();
+      expect(mounted.host.querySelector(".article-error")).toBeNull();
+
+      // Switch to the journal while the blog read is still pending. The
+      // journal settles immediately, so its rows appear under its label.
+      await selectRepo(mounted.host, "octo", "journal");
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+
+      // The old blog read now settles with a retryable GitHub failure. It
+      // must be dropped: no blog error or revoked banner, no stale retry
+      // affordance, and the journal rows stand.
+      await act(async () => {
+        made.rejectDeferredListing("octo/blog/<root>");
+      });
+      await flush();
+
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+      expect(mounted.host.querySelector(".article-error")).toBeNull();
+      expect(mounted.host.querySelector(".article-revoked")).toBeNull();
+      expect(mounted.host.querySelector(".article-error button")).toBeNull();
+      expect(mounted.host.querySelector(".article-revoked button")).toBeNull();
+      expect(mounted.host.querySelector(".article-list-skeleton")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("switching away from an already displayed error never shows it under the new repository label", async () => {
     const made = makeContentClient({
       repos: [BLOG, JOURNAL],
       files: JOURNAL_FILES,
@@ -2331,12 +2397,63 @@ describe("dashboard states and recovery (task 3.4)", () => {
       await selectRepo(mounted.host, "octo", "blog");
       expect(mounted.host.querySelector(".article-error")).not.toBeNull();
 
-      // Switch away while the previous repository is erroring: the blog
-      // error must not appear under the journal label.
+      // Switch away while the blog error is displayed: it must not
+      // appear under the journal label.
       await selectRepo(mounted.host, "octo", "journal");
       expect(mounted.host.querySelector(".article-error")).toBeNull();
       expect(mounted.host.querySelector(".article-revoked")).toBeNull();
       expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("reports the Articles region busy while the skeleton is visible, including when an old state is masked as stale, and clears it once the current repository settles", async () => {
+    const made = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: { ...BLOG_FILES, ...JOURNAL_FILES },
+      deferListingFor: "octo/journal/<root>",
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      const region = () =>
+        mounted.host.querySelector(
+          'section[aria-labelledby="screen-articles-heading"]',
+        );
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+
+      // The blog settles immediately: rows are shown and the region is
+      // not busy.
+      expect(rowTitles(mounted.host)).toHaveLength(4);
+      expect(region()?.getAttribute("aria-busy")).toBe("false");
+
+      // Switch to the journal whose listing is still pending. The
+      // selection commit is synchronous while the passive load effect
+      // has not run yet, so the old ready blog state is masked as stale
+      // behind the skeleton and the region reports busy.
+      const select = mounted.host.querySelector<HTMLSelectElement>(
+        ".repo-area select",
+      );
+      if (select === null) throw new Error("no repository select rendered");
+      await act(async () => {
+        select.value = "octo/journal";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        expect(mounted.host.querySelector(".article-list-skeleton")).not.toBeNull();
+        expect(region()?.getAttribute("aria-busy")).toBe("true");
+      });
+
+      // Let the journal load start (its listing is still pending), then
+      // settle the listing: only journal rows, the skeleton is gone, and
+      // the region's busy flag is cleared.
+      await flush();
+      await act(async () => {
+        made.resolveDeferredListing("octo/journal/<root>");
+      });
+      await flush();
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+      expect(mounted.host.querySelector(".article-list-skeleton")).toBeNull();
+      expect(region()?.getAttribute("aria-busy")).toBe("false");
     } finally {
       mounted.unmount();
     }
