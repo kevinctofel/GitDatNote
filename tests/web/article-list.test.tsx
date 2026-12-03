@@ -166,6 +166,8 @@ interface ContentClient {
   createCalls: CreateCall[];
   resolveDeferredListing: (key: string) => void;
   resolveCreate: () => void;
+  /** Reject the deferred create with an optional error detail. */
+  rejectCreate: (detail?: ErrorDetail) => void;
   resolveDeferredRead: (key: string) => void;
 }
 
@@ -180,6 +182,7 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
   const readCounts = new Map<string, number>();
   let createResolve: ((value: { path: string; sha: string }) => void) | null =
     null;
+  let createReject: ((error: Error) => void) | null = null;
 
   const client = {
     getSession: () =>
@@ -269,8 +272,9 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
         return Promise.reject(new ApiError(options.createReject));
       }
       if (options.deferCreate) {
-        return new Promise<{ path: string; sha: string }>((resolve) => {
+        return new Promise<{ path: string; sha: string }>((resolve, reject) => {
           createResolve = resolve;
+          createReject = reject;
         });
       }
       return Promise.resolve(
@@ -292,6 +296,20 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
           : undefined);
       if (result !== undefined) createResolve?.(result);
       createResolve = null;
+      createReject = null;
+    },
+    rejectCreate(detail?: ErrorDetail): void {
+      const error = new ApiError(
+        detail ?? {
+          code: "GITHUB_UNAVAILABLE",
+          message: "GitHub is temporarily unavailable.",
+          retryable: true,
+          status: 502,
+        },
+      );
+      createReject?.(error);
+      createResolve = null;
+      createReject = null;
     },
     resolveDeferredRead(key: string): void {
       const rel = key.slice(key.lastIndexOf("/") + 1);
@@ -1518,6 +1536,200 @@ describe("article list — New Article (task 3.3)", () => {
       expect(
         editor!.querySelector(".article-editor-note")?.textContent,
       ).toContain("fresh-ideas.md");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a late success for a repository the user has left never opens the editor, shows an error, or re-lists in the new view", async () => {
+    const made = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: { ...BLOG_FILES, ...JOURNAL_FILES },
+      sessionWithToken: true,
+      deferCreate: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      await openNewForm(mounted.host);
+
+      const textInputs = newFormTextInputs(mounted.host);
+      await typeInto(textInputs[0], "Fresh Ideas");
+      const submit = mounted.host.querySelector<HTMLButtonElement>(
+        ".article-new-form-submit",
+      );
+      await act(async () => {
+        submit!.click();
+      });
+      await flush();
+      expect(made.createCalls.length).toBe(1);
+      expect(made.createCalls[0].repo).toBe("blog");
+
+      // The user switches to the journal before the blog's create
+      // response settles on the server.
+      await selectRepo(mounted.host, "octo", "journal");
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+
+      // The late success lands for the repository the user left: its
+      // effects must be dropped everywhere in the journal view.
+      made.resolveCreate();
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(
+        mounted.host.querySelector(".article-new-form-field-error"),
+      ).toBeNull();
+      expect(
+        mounted.host.querySelector(".article-new-form-error"),
+      ).toBeNull();
+      // No extra list request for the blog — the journal's list stands.
+      expect(
+        made.calls.map((c) => `${c.owner}/${c.repo}/${c.path}`),
+      ).toEqual([
+        "octo/blog/",
+        "octo/blog/alpha.md",
+        "octo/blog/beta.md",
+        "octo/blog/gamma.md",
+        "octo/blog/no-title.md",
+        "octo/journal/",
+        "octo/journal/one.md",
+      ]);
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+      // The single flight is released: a new create can start.
+      const toggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(toggle.disabled).toBe(false);
+      expect(toggle.textContent).toBe("New Article");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a late FILE_EXISTS for a repository the user has left never shows the error in the new view", async () => {
+    const made = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: { ...BLOG_FILES, ...JOURNAL_FILES },
+      sessionWithToken: true,
+      deferCreate: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      await openNewForm(mounted.host);
+
+      const textInputs = newFormTextInputs(mounted.host);
+      await typeInto(textInputs[0], "Fresh Ideas");
+      const submit = mounted.host.querySelector<HTMLButtonElement>(
+        ".article-new-form-submit",
+      );
+      await act(async () => {
+        submit!.click();
+      });
+      await flush();
+      expect(made.createCalls.length).toBe(1);
+      expect(made.createCalls[0].repo).toBe("blog");
+
+      // The user switches to the journal before the blog's create
+      // response settles on the server.
+      await selectRepo(mounted.host, "octo", "journal");
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+
+      // The late 409 lands for the repository the user left: the field
+      // error, the open form, and the retained values all belong to the
+      // blog view and must not appear in the journal view.
+      made.rejectCreate({
+        code: "FILE_EXISTS",
+        message: "An article already exists at this path.",
+        retryable: false,
+        status: 409,
+      });
+      await flush();
+      expect(
+        mounted.host.querySelector(".article-new-form-field-error"),
+      ).toBeNull();
+      expect(
+        mounted.host.querySelector(".article-new-form-error"),
+      ).toBeNull();
+      expect(mounted.host.querySelector(".article-new-form")).toBeNull();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(
+        made.calls.map((c) => `${c.owner}/${c.repo}/${c.path}`),
+      ).toEqual([
+        "octo/blog/",
+        "octo/blog/alpha.md",
+        "octo/blog/beta.md",
+        "octo/blog/gamma.md",
+        "octo/blog/no-title.md",
+        "octo/journal/",
+        "octo/journal/one.md",
+      ]);
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+      // The single flight is released: a new create can start.
+      const toggle = mounted.host.querySelector(
+        ".article-new-toggle",
+      ) as HTMLButtonElement;
+      expect(toggle.disabled).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a late success after session loss never opens the editor or renders rows", async () => {
+    const made = makeContentClient({
+      repos: [BLOG, JOURNAL],
+      files: { ...BLOG_FILES, ...JOURNAL_FILES },
+      sessionWithToken: true,
+      deferCreate: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      await openNewForm(mounted.host);
+
+      const textInputs = newFormTextInputs(mounted.host);
+      await typeInto(textInputs[0], "Fresh Ideas");
+      const submit = mounted.host.querySelector<HTMLButtonElement>(
+        ".article-new-form-submit",
+      );
+      await act(async () => {
+        submit!.click();
+      });
+      await flush();
+      expect(made.createCalls.length).toBe(1);
+
+      // The session is lost while the create is in flight: the app
+      // reconciles to the disconnected state and the privileged screen
+      // leaves the DOM.
+      await rerender(
+        mounted,
+        <ThemeProvider>
+          <App client={makeDisconnectedClient()} />
+        </ThemeProvider>,
+      );
+      await flush();
+      expect(rowTitles(mounted.host)).toEqual([]);
+      expect(mounted.host.querySelector(".article-new-form")).toBeNull();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+
+      // The late success for the old session settles: no editor, no
+      // rows, no error — the disconnected view is untouched.
+      made.resolveCreate();
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(
+        mounted.host.querySelector(".article-new-form-field-error"),
+      ).toBeNull();
+      expect(
+        mounted.host.querySelector(".article-new-form-error"),
+      ).toBeNull();
+      expect(rowTitles(mounted.host)).toEqual([]);
+      const headings = Array.from(
+        mounted.host.querySelectorAll("h1"),
+      ).map((h) => h.textContent);
+      expect(headings).not.toContain("Articles");
     } finally {
       mounted.unmount();
     }

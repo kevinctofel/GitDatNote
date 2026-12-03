@@ -738,3 +738,85 @@ describe("Filter tab + Clear text pairings (task 3.2 regression)", () => {
     },
   );
 });
+
+/**
+ * Task 3.3 regression guard — New Article / Create draft button pairings.
+ *
+ * Parses the ACTUAL `.article-new-toggle` and `.article-new-form-submit`
+ * rules (base, `:hover`, and `:focus-visible`) from article-list.css —
+ * not token values in isolation — and verifies, in every palette × mode:
+ *  - both buttons retain the approved `--text-on-accent-strong` on
+ *    `--accent-strong` pairing in base, hover, and focus states (>= 4.5:1);
+ *  - the hover is a non-color affordance: exactly a `--shadow-md` lift
+ *    with no fill, label, or filter override (a brightness()-style filter
+ *    dims the white label and broke the Ocean pairing in task 1.4) — the
+ *    same non-color hover the Settings and Connect GitHub buttons use;
+ *  - the keyboard focus indicator stays distinct and visible: a 2px
+ *    `--focus-ring` outline with a 2px offset, >= 3:1 against the adjacent
+ *    surface.
+ *
+ * The computed hover/focus colors in a real browser are additionally
+ * verified by the mocked-browser Playwright flow in
+ * tests/e2e/connection-flow.spec.ts ("verify computed hover/focus colors").
+ */
+describe("New Article / Create draft button pairings (task 3.3 regression)", () => {
+  const TOGGLE_RULE = articleRule("\\.article-new-toggle");
+  const TOGGLE_HOVER_RULE = articleRule("\\.article-new-toggle:hover:not\\(:disabled\\)");
+  const SUBMIT_RULE = articleRule("\\.article-new-form-submit");
+  const SUBMIT_HOVER_RULE = articleRule("\\.article-new-form-submit:hover:not\\(:disabled\\)");
+
+  it("both buttons retain the approved pairing with a non-color hover lift and a distinct focus ring", () => {
+    for (const [name, rule] of [
+      ["toggle", TOGGLE_RULE],
+      ["submit", SUBMIT_RULE],
+    ] as const) {
+      expect(requireDecl(rule, "color"), `${name} label`).toBe("var(--text-on-accent-strong)");
+      expect(requireDecl(rule, "background"), `${name} fill`).toBe("var(--accent-strong)");
+      expect(requireDecl(rule, "border"), `${name} border`).toBe("1px solid var(--accent-strong)");
+    }
+    for (const [name, rule] of [
+      ["toggle hover", TOGGLE_HOVER_RULE],
+      ["submit hover", SUBMIT_HOVER_RULE],
+    ] as const) {
+      expect(
+        rule["box-shadow"],
+        `${name} must lift with the --shadow-md token`,
+      ).toBe("var(--shadow-md)");
+      expect("background" in rule, `${name} must not override the fill`).toBe(false);
+      expect("color" in rule, `${name} must not override the label`).toBe(false);
+      expect("filter" in rule, `${name} must not apply a filter`).toBe(false);
+    }
+    // Distinct, visible keyboard focus indicator preserved on both.
+    expect(ARTICLE_LIST_CSS).toMatch(/\.article-new-toggle:focus-visible/);
+    expect(ARTICLE_LIST_CSS).toMatch(/\.article-new-form-submit:focus-visible/);
+    expect(ARTICLE_LIST_CSS).toMatch(
+      /outline:\s*2px solid var\(--focus-ring\);\s*outline-offset:\s*2px;/,
+    );
+  });
+
+  it.each(PALETTES.flatMap((palette) => MODES.map((mode) => ({ palette, mode }))))(
+    "effective hover/focus pairings for $palette/$mode clear WCAG thresholds",
+    ({ palette, mode }) => {
+      const tokens = tokenMapFor(palette, mode);
+      const surfaceApp = resolveColor("--surface-app", tokens);
+      const ring = resolveColor("--focus-ring", tokens);
+      for (const [name, rule] of [
+        ["toggle", TOGGLE_RULE],
+        ["submit", SUBMIT_RULE],
+      ] as const) {
+        // The hover rule changes no colors, so the effective hover and
+        // focus pairing is exactly the base rule's declared pairing.
+        const fg = resolveColor(tokenOf(requireDecl(rule, "color")), tokens);
+        const bg = resolveColor(tokenOf(requireDecl(rule, "background")), tokens);
+        expect(
+          contrastRatio(fg, bg),
+          `${palette}/${mode}: ${name} hover/focus label ${fg} on ${bg}`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          contrastRatio(ring, surfaceApp),
+          `${palette}/${mode}: ${name} focus ring ${ring} on --surface-app`,
+        ).toBeGreaterThanOrEqual(3.0);
+      }
+    },
+  );
+});

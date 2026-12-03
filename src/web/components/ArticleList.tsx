@@ -75,7 +75,11 @@ import { SelectedRepositoryLabel } from "./RepositoryArea";
  *   while the entered values are retained; every other failure shows safe,
  *   actionable copy. A duplicate-submission guard ensures at most one
  *   create request at a time, and the editor opens only on a successful
- *   201.
+ *   201. A create response that settles after the user switches
+ *   repositories or loses the session is dropped: its late success or
+ *   error never opens the editor, surfaces an error, or refreshes the
+ *   list for the repository the user has left (the request itself
+ *   cannot be canceled once sent).
  * - **Per-article ⋯ menu** (keyboard-operable, Edit only — no Delete):
  *   reads that row's file for the currently selected repository and hands
  *   its content and the server-returned blob SHA to the minimal editor
@@ -345,6 +349,14 @@ export function ArticleList({ client, session }: ArticleListProps) {
   const [formDate, setFormDate] = useState(todayIso);
   const [createFormBusy, setCreateFormBusy] = useState(false);
   const createBusyRef = useRef(false);
+  // Generation guard for in-flight create responses: a repository switch
+  // or session loss (both handled by the reset effect below) bumps this,
+  // voiding any outstanding create so its late success or error can never
+  // open the editor, surface an error, or refresh the list for a
+  // repository the user has left. The request itself cannot be canceled
+  // once sent — a response the server accepted still lands; only its
+  // stale UI effects are dropped.
+  const createGenRef = useRef(0);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
   // Task 3.3: Edit flow and the minimal editor entry.
@@ -411,6 +423,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
       setState({ kind: "loading" });
       prevSelectionKeyRef.current = null; // filter/query reset on return
       editGenRef.current += 1; // invalidate any in-flight Edit read
+      createGenRef.current += 1; // invalidate any in-flight create
       setEditor(null);
       setCreateFormOpen(false);
       setFieldError(null);
@@ -430,6 +443,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
       setFilter("all");
       setQuery("");
       editGenRef.current += 1;
+      createGenRef.current += 1;
       setEditor(null);
       setCreateFormOpen(false);
       setFieldError(null);
@@ -531,6 +545,11 @@ export function ArticleList({ client, session }: ArticleListProps) {
       setCreateFormBusy(true);
       setFieldError(null);
       setCreateError(null);
+      // Capture this create's generation: a repository switch or session
+      // loss bumps createGenRef before the response settles, and the
+      // stale success/error is dropped below (the in-flight request
+      // itself cannot be canceled once sent).
+      const createGeneration = ++createGenRef.current;
       client
         .createContent(
           selected.owner,
@@ -541,6 +560,11 @@ export function ArticleList({ client, session }: ArticleListProps) {
           `Create draft "${title}"`,
         )
         .then((created) => {
+          // Stale-response guard: if the user switched repositories or
+          // lost the session while this create was in flight, drop the
+          // late success — never open the editor or refresh the list for
+          // the repository the user has left.
+          if (createGeneration !== createGenRef.current) return;
           // Only a successful 201 creates anything: open the editor on the
           // new file with the server-returned SHA and refresh the list.
           setCreateFormOpen(false);
@@ -551,6 +575,9 @@ export function ArticleList({ client, session }: ArticleListProps) {
           load();
         })
         .catch((err: unknown) => {
+          // A stale error belongs to the repository the user has left —
+          // never surface it in the current view.
+          if (createGeneration !== createGenRef.current) return;
           const detail = detailFromError(err);
           if (detail.code === "FILE_EXISTS") {
             // The 409 is a field error next to the title input; the entered

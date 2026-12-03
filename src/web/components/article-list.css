@@ -436,11 +436,21 @@
   cursor: pointer;
 }
 
-.article-new-toggle:hover:not(:disabled),
+/* Hover affordance: lift the button with the existing --shadow-md token.
+   Deliberately NOT a color or filter change — the fill (--accent-strong)
+   and label (--text-on-accent-strong) are unchanged, so the approved
+   Task 1.2 pairing holds in every palette and mode. See
+   tests/web/contrast.test.ts (task 3.3 review regression). */
+.article-new-toggle:hover:not(:disabled) {
+  box-shadow: var(--shadow-md);
+}
+
+/* Distinct, visible keyboard focus indicator, matching the existing
+   Settings entry and Connect GitHub buttons. The approved pairing is
+   unchanged on focus. */
 .article-new-toggle:focus-visible {
-  background: var(--accent);
-  outline: none;
-  box-shadow: 0 0 0 2px var(--focus-ring);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .article-new-toggle:disabled {
@@ -563,11 +573,14 @@
   cursor: pointer;
 }
 
-.article-new-form-submit:hover:not(:disabled),
+/* Same hover/focus contract as the New Article toggle: a non-color lift
+   on hover, a distinct visible focus ring, approved pairing unchanged. */
+.article-new-form-submit:hover:not(:disabled) {
+  box-shadow: var(--shadow-md);
+}
 .article-new-form-submit:focus-visible {
-  background: var(--accent);
-  outline: none;
-  box-shadow: 0 0 0 2px var(--focus-ring);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .article-new-form-submit:disabled {

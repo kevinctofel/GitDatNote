@@ -763,3 +763,143 @@ test.describe("Settings entry contrast pairing (task 1.4, browser E2E)", () => {
     expect(hoveredOcean.color).toBe("rgb(255, 255, 255)");
   });
 });
+
+/**
+ * Review/task-3.3 correction — browser regression coverage for the
+ * computed hover and focus states of the New Article toggle and the
+ * Create draft submit button. In a mocked connected flow, both controls
+ * keep the approved Task 1.2 pairing (`--text-on-accent-strong` #FFFFFF
+ * on an `--accent-strong` fill) at rest, on hover, and on keyboard
+ * focus. Hover is a non-color affordance — the `--shadow-md` lift only,
+ * with no filter or color change — and keyboard focus paints the
+ * distinct, visible `--focus-ring` outline on top of that same pairing.
+ */
+/** A button's computed color, fill, filter, shadow, and outline state. */
+function controlState(
+  control: ReturnType<Page["locator"]>,
+): Promise<{
+  background: string;
+  color: string;
+  filter: string;
+  boxShadow: string;
+  outlineStyle: string;
+  outlineWidth: string;
+  outlineColor: string;
+  outlineOffset: string;
+}> {
+  return control.evaluate((el) => {
+    const s = getComputedStyle(el);
+    return {
+      background: s.backgroundColor,
+      color: s.color,
+      filter: s.filter,
+      boxShadow: s.boxShadow,
+      outlineStyle: s.outlineStyle,
+      outlineWidth: s.outlineWidth,
+      outlineColor: s.outlineColor,
+      outlineOffset: s.outlineOffset,
+    };
+  });
+}
+
+test.describe("New Article / Create draft hover and focus (review/task-3.3)", () => {
+  test("hover lifts without color change; keyboard focus shows the distinct ring", async ({
+    page,
+  }) => {
+    await routeSession(page, { count: 0 }, () => ({
+      status: 200,
+      body: sessionBody(CSRF_TOKEN),
+    }));
+    await routeJson(page, /\/api\/repositories/, 200, REPOSITORIES);
+    // An empty content root listing for the selected repository, in the
+    // exact ContentResult contract shape.
+    await routeJson(
+      page,
+      /\/api\/repos\/octo-tester\/public-notes\/content/,
+      200,
+      { type: "directory", path: "", children: [] },
+    );
+
+    await page.goto("/");
+
+    // Open the Articles screen and select a writable repository so the
+    // New Article flow is authorized (session token + canWrite).
+    await page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("button", { name: "Articles" })
+      .click();
+    const select = page.locator("select#repository-select-sidebar");
+    await select.waitFor({ state: "visible" });
+    await select.selectOption({ label: "octo-tester/public-notes · read+write" });
+
+    // Default palette (lavender), default color scheme (light).
+    const fill = hexToRgbCss(ACCENT_TOKENS.lavender["--accent-strong"]);
+    const label = "rgb(255, 255, 255)";
+    const ring = hexToRgbCss(ACCENT_TOKENS.lavender["--accent"]);
+    // The approved pairing reaches the AA floor in the browser.
+    expect(
+      contrastRatio("#FFFFFF", ACCENT_TOKENS.lavender["--accent-strong"]),
+      "new article pairing contrast",
+    ).toBeGreaterThanOrEqual(4.5);
+
+    const toggle = page.locator(".article-new-toggle");
+    await expect(toggle).toBeVisible();
+    await expect(toggle).toBeEnabled();
+
+    // At rest: the approved fill and label, with no filter, shadow, or
+    // outline.
+    const rest = await controlState(toggle);
+    expect(rest.background).toBe(fill);
+    expect(rest.color).toBe(label);
+    expect(rest.filter).toBe("none");
+    expect(rest.boxShadow).toBe("none");
+
+    // Hover: a non-color lift — the --shadow-md token appears, and the
+    // fill, label, and filter stay exactly as approved.
+    await toggle.hover();
+    const hovered = await controlState(toggle);
+    expect(hovered.boxShadow).toMatch(/0px 2px 8px 0px/);
+    expect(hovered.filter).toBe("none");
+    expect(hovered.background).toBe(fill);
+    expect(hovered.color).toBe(label);
+
+    // Keyboard focus: tab until the control is focused so the
+    // :focus-visible ring applies, then assert the distinct, visible
+    // --focus-ring outline on top of the unchanged approved pairing.
+    let toggleFocused = false;
+    for (let i = 0; i < 30 && !toggleFocused; i += 1) {
+      await page.keyboard.press("Tab");
+      toggleFocused = await page.evaluate(
+        () =>
+          document.activeElement?.classList.contains("article-new-toggle") ??
+          false,
+      );
+    }
+    expect(
+      toggleFocused,
+      "tab order must reach the New Article toggle",
+    ).toBe(true);
+    const focused = await controlState(toggle);
+    expect(focused.outlineStyle).toBe("solid");
+    expect(focused.outlineWidth).toBe("2px");
+    expect(focused.outlineColor).toBe(ring);
+    expect(focused.outlineOffset).toBe("2px");
+    expect(focused.background).toBe(fill);
+    expect(focused.color).toBe(label);
+
+    // The Create draft submit button shares the same hover/focus
+    // contract: approved colors at rest, a shadow-only hover lift.
+    await toggle.click();
+    const submit = page.locator(".article-new-form-submit");
+    await expect(submit).toBeVisible();
+    const submitRest = await controlState(submit);
+    expect(submitRest.background).toBe(fill);
+    expect(submitRest.color).toBe(label);
+    await submit.hover();
+    const submitHovered = await controlState(submit);
+    expect(submitHovered.boxShadow).toMatch(/0px 2px 8px 0px/);
+    expect(submitHovered.filter).toBe("none");
+    expect(submitHovered.background).toBe(fill);
+    expect(submitHovered.color).toBe(label);
+  });
+});
