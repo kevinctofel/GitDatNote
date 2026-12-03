@@ -28,7 +28,14 @@
  *   repository switch, and session loss clears the loaded list;
  * - a failed file read or invalid front matter is an honest error, never a
  *   partial list presented as complete;
- * - no horizontal overflow at 320/768/1024/1280 px (unit-level layout check).
+ * - no horizontal overflow at 320/768/1024/1280 px (unit-level layout check);
+ * - each row's primary action is a real, visibly focusable button that opens
+ *   the article through the task 3.3 Edit read + SHA handoff (enabled for
+ *   read-only repositories), the ⋯ menu stays a separate sibling control,
+ *   Tab/Enter/Space/ArrowUp/ArrowDown work over the currently visible rows
+ *   with deliberate boundaries, and "Back to articles" restores focus to the
+ *   originating row (or a sensible Articles control) after a re-list
+ *   (task 3.5);
  *
  * All API data is mocked/local — no network, no SecondBrain.
  */
@@ -2454,6 +2461,521 @@ describe("dashboard states and recovery (task 3.4)", () => {
       expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
       expect(mounted.host.querySelector(".article-list-skeleton")).toBeNull();
       expect(region()?.getAttribute("aria-busy")).toBe("false");
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+describe("article rows — primary action and keyboard contract (task 3.5)", () => {
+  const READONLY: Repository = {
+    owner: "octo",
+    name: "readonly",
+    contentRoot: "",
+    canRead: true,
+    canWrite: false,
+    private: false,
+  };
+
+  const READONLY_FILES: Record<string, string> = {
+    "octo/readonly/alpha.md": BLOG_FILES["octo/blog/alpha.md"] ?? "",
+  };
+
+  function rowActions(host: HTMLElement): HTMLButtonElement[] {
+    return Array.from(
+      host.querySelectorAll<HTMLButtonElement>(".article-row-action"),
+    );
+  }
+
+  function rowMenuToggle(action: HTMLElement): HTMLButtonElement {
+    const toggle = action
+      .closest(".article-row")
+      ?.querySelector<HTMLButtonElement>(".article-menu-toggle");
+    if (toggle === null) throw new Error("no ⋯ menu toggle in row");
+    return toggle;
+  }
+
+  async function focusElement(element: HTMLElement): Promise<void> {
+    await act(async () => {
+      element.focus();
+    });
+  }
+
+  async function pressKey(element: HTMLElement, key: string): Promise<void> {
+    await act(async () => {
+      element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    });
+    await flush();
+  }
+
+  function countCalls(
+    calls: Array<{ owner: string; repo: string; path: string }>,
+    path: string,
+  ): number {
+    return calls.filter((call) => call.path === path).length;
+  }
+
+  // DOMPosition.FOLLOWING — happy-dom does not expose the Node constants.
+  const FOLLOWING = 0x04;
+  function precedes(a: HTMLElement, b: HTMLElement): boolean {
+    return (a.compareDocumentPosition(b) & FOLLOWING) !== 0;
+  }
+
+  async function openLoadedBlog(
+    mounted: Awaited<ReturnType<typeof renderApp>>,
+  ): Promise<void> {
+    await openArticles(mounted.host);
+    await selectRepo(mounted.host, "octo", "blog");
+  }
+
+  function tabButton(host: HTMLElement, label: string): HTMLButtonElement {
+    const found = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    ).find((tab) => (tab.textContent ?? "").includes(label));
+    if (found === undefined) throw new Error(`no tab labeled ${label}`);
+    return found;
+  }
+
+  async function pressTabKey(
+    host: HTMLElement,
+    tab: HTMLButtonElement,
+    key: string,
+  ): Promise<void> {
+    tab.focus();
+    await act(async () => {
+      tab.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    });
+    await flush();
+  }
+
+  async function setQuery(host: HTMLElement, value: string): Promise<void> {
+    const el = host.querySelector<HTMLInputElement>("input[type='search']");
+    if (el === null) throw new Error("no search input rendered");
+    // React's controlled-input value tracker swallows a direct `el.value =`
+    // assignment; the native prototype setter keeps the tracker stale so
+    // the dispatched input event reaches onChange.
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    if (setter === undefined) throw new Error("no native input value setter");
+    await act(async () => {
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+  }
+
+  function makeBackClient(
+    listings: string[][],
+    files: Record<string, string>,
+  ): ApiClient {
+    let listingIndex = 0;
+    return {
+      getSession: () => Promise.resolve(CONNECTED),
+      listRepositories: () => Promise.resolve([BLOG]),
+      readContent(owner: string, repo: string, path: string): Promise<ContentResult> {
+        if (path === "") {
+          const names = listings[listingIndex++];
+          return Promise.resolve({
+            type: "directory",
+            path: "",
+            children: names.map((name) => ({
+              type: "file" as const,
+              name,
+              sha: "sha-s",
+              size: 1,
+            })),
+          });
+        }
+        const content = files[`${owner}/${repo}/${path}`] ?? "";
+        return Promise.resolve({
+          type: "file",
+          path,
+          content,
+          sha: "sha-x",
+          size: content.length,
+        });
+      },
+    } as unknown as ApiClient;
+  }
+
+  it("every row's primary action is a real focusable button, with the ⋯ menu as a separate sibling (no nested interactive elements, no roving tabindex)", async () => {
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+
+      const actions = rowActions(mounted.host);
+      expect(actions.length).toBe(4);
+      for (const action of actions) {
+        // A real, natively focusable button: Enter/Space activate it
+        // natively (verified by the real-browser keyboard walkthrough).
+        expect(action instanceof HTMLButtonElement).toBe(true);
+        expect(action.type).toBe("button");
+        expect(action.disabled).toBe(false);
+        // Normal tab order — no roving tabindex on the action.
+        expect(action.getAttribute("tabindex")).toBeNull();
+        // Accessible name names the row's article.
+        expect(action.getAttribute("aria-label")).toBe(
+          `Open ${action.textContent} in the editor`,
+        );
+        // No interactive element is nested inside the action.
+        expect(
+          action.querySelectorAll("button, a, input, select, textarea, [tabindex]"),
+        ).toHaveLength(0);
+      }
+
+      // No tabindex anywhere inside the rows.
+      expect(mounted.host.querySelectorAll(".article-row [tabindex]")).toHaveLength(0);
+
+      // Per row: the action precedes its ⋯ menu sibling, and row i's menu
+      // toggle precedes row i+1's action — i.e. Tab reaches each row's
+      // action and menu in displayed order.
+      for (let i = 0; i < actions.length; i += 1) {
+        const toggle = rowMenuToggle(actions[i]);
+        // The menu is a separate sibling control, not nested in the action.
+        expect(toggle instanceof HTMLButtonElement).toBe(true);
+        expect(actions[i].contains(toggle)).toBe(false);
+        expect(precedes(actions[i], toggle)).toBe(true);
+        // The only interactive element in the closed menu region is the toggle.
+        const menuRegion = toggle.closest(".article-row-menu")!;
+        expect(
+          menuRegion.querySelectorAll("button, a, input, select, textarea"),
+        ).toHaveLength(1);
+        if (i + 1 < actions.length) {
+          expect(precedes(toggle, actions[i + 1])).toBe(true);
+        }
+      }
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("ArrowDown/ArrowUp move focus between displayed rows and hold at the boundaries (no wrap, no scroll, no menu interaction)", async () => {
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      expect(rowTitles(mounted.host)).toEqual([
+        "Beta: Second Post",
+        "Alpha: First Post",
+        "Gamma: No Date",
+        "no-title",
+      ]);
+
+      const actions = rowActions(mounted.host);
+      expect(actions.length).toBe(4);
+      await focusElement(actions[0]);
+      expect(document.activeElement).toBe(actions[0]);
+      const scrollBefore = window.scrollY;
+
+      await pressKey(actions[0], "ArrowDown");
+      expect(document.activeElement).toBe(actions[1]);
+      await pressKey(actions[1], "ArrowDown");
+      expect(document.activeElement).toBe(actions[2]);
+      await pressKey(actions[2], "ArrowDown");
+      expect(document.activeElement).toBe(actions[3]);
+      // Last visible row: the boundary holds — no wrap to the first row.
+      await pressKey(actions[3], "ArrowDown");
+      expect(document.activeElement).toBe(actions[3]);
+
+      await pressKey(actions[3], "ArrowUp");
+      expect(document.activeElement).toBe(actions[2]);
+      await pressKey(actions[2], "ArrowUp");
+      expect(document.activeElement).toBe(actions[1]);
+      await pressKey(actions[1], "ArrowUp");
+      expect(document.activeElement).toBe(actions[0]);
+      // First visible row: the boundary holds — no wrap to the last row.
+      await pressKey(actions[0], "ArrowUp");
+      expect(document.activeElement).toBe(actions[0]);
+
+      expect(window.scrollY).toBe(scrollBefore);
+      // Row arrow keys never open or close a menu.
+      expect(mounted.host.querySelector(".article-menu")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("arrow movement follows the currently filtered and sorted visible rows", async () => {
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+
+      // Filter to the three rows whose visible text contains "post" —
+      // Gamma is hidden, so it must not be reachable by arrow keys.
+      await setQuery(mounted.host, "post");
+      expect(rowTitles(mounted.host)).toEqual([
+        "Beta: Second Post",
+        "Alpha: First Post",
+        "no-title",
+      ]);
+
+      const actions = rowActions(mounted.host);
+      expect(actions.length).toBe(3);
+      await focusElement(actions[0]);
+      await pressKey(actions[0], "ArrowDown");
+      expect(document.activeElement).toBe(actions[1]);
+      expect(actions[1].textContent).toBe("Alpha: First Post");
+      await pressKey(actions[1], "ArrowDown");
+      expect(document.activeElement).toBe(actions[2]);
+      expect(actions[2].textContent).toBe("no-title");
+      // Boundary at the last visible row — the hidden Gamma is never
+      // skipped over, and the position does not wrap.
+      await pressKey(actions[2], "ArrowDown");
+      expect(document.activeElement).toBe(actions[2]);
+      // Back up to the first visible row, then hold there.
+      await pressKey(actions[2], "ArrowUp");
+      expect(document.activeElement).toBe(actions[1]);
+      await pressKey(actions[1], "ArrowUp");
+      expect(document.activeElement).toBe(actions[0]);
+      await pressKey(actions[0], "ArrowUp");
+      expect(document.activeElement).toBe(actions[0]);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("the primary action opens its article through the Task 3.3 read and SHA handoff (native Enter/Space on a real button)", async () => {
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted);
+
+      const actions = rowActions(mounted.host);
+      // A real <button> with a click handler: Enter/Space activate it
+      // natively (verified by the real-browser keyboard walkthrough).
+      expect(actions[1] instanceof HTMLButtonElement).toBe(true);
+
+      const alphaReadsBefore = countCalls(made.calls, "alpha.md");
+      await act(async () => {
+        actions[1].click();
+      });
+      await flush();
+
+      const editor = mounted.host.querySelector(".article-editor");
+      expect(editor).not.toBeNull();
+      expect(editor!.querySelector(".article-editor-doc")?.textContent).toBe(
+        BLOG_FILES["octo/blog/alpha.md"],
+      );
+      expect(editor!.querySelector(".article-editor-sha")?.textContent).toContain("sha-x");
+      expect(countCalls(made.calls, "alpha.md")).toBe(alphaReadsBefore + 1);
+      // Opening the editor places focus sensibly: on the Back control.
+      const back = editor!.querySelector<HTMLButtonElement>(".article-editor-back");
+      expect(back).not.toBeNull();
+      expect(document.activeElement).toBe(back);
+
+      // Back, then open a second row the same way.
+      await act(async () => {
+        back!.click();
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+
+      const betaReadsBefore = countCalls(made.calls, "beta.md");
+      await act(async () => {
+        rowActions(mounted.host)[0].click();
+      });
+      await flush();
+      const editor2 = mounted.host.querySelector(".article-editor");
+      expect(editor2).not.toBeNull();
+      expect(editor2!.querySelector(".article-editor-doc")?.textContent).toBe(
+        BLOG_FILES["octo/blog/beta.md"],
+      );
+      expect(countCalls(made.calls, "beta.md")).toBe(betaReadsBefore + 1);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("row arrows never touch the ⋯ menu, and menu keys never move row focus", async () => {
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const actions = rowActions(mounted.host);
+
+      // Arrows on the ⋯ toggle (menu closed) do nothing: no menu opens and
+      // focus does not move.
+      const toggle = rowMenuToggle(actions[0]);
+      await focusElement(toggle);
+      await pressKey(toggle, "ArrowDown");
+      expect(document.activeElement).toBe(toggle);
+      expect(mounted.host.querySelector(".article-menu")).toBeNull();
+
+      // Open the menu: focus lands on the single Edit item.
+      await act(async () => {
+        toggle.click();
+      });
+      await flush();
+      const item = mounted.host.querySelector(".article-menu-item")!;
+      expect(document.activeElement).toBe(item);
+
+      // Arrow keys inside the menu are the menu's own business: the item
+      // keeps focus, and no row action gains it.
+      await pressKey(item, "ArrowDown");
+      expect(document.activeElement).toBe(item);
+
+      // A row action's arrow moves to the next row even while a menu is
+      // open — and leaves that menu open.
+      await focusElement(actions[1]);
+      await pressKey(actions[1], "ArrowDown");
+      expect(document.activeElement).toBe(actions[2]);
+      expect(
+        mounted.host.querySelector(".article-menu")?.querySelector(".article-menu-item"),
+      ).not.toBeNull();
+
+      // Escape (from inside the menu) closes it and returns focus to the
+      // toggle; row focus is left where the user put it.
+      await pressKey(item, "Escape");
+      expect(mounted.host.querySelector(".article-menu")).toBeNull();
+      expect(document.activeElement).toBe(toggle);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Back to articles re-lists and restores focus to the originating row", async () => {
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted);
+      const actions = rowActions(mounted.host);
+      await act(async () => {
+        actions[1].click(); // Alpha
+      });
+      await flush();
+      const editor = mounted.host.querySelector(".article-editor");
+      expect(editor).not.toBeNull();
+
+      const listingsBefore = countCalls(made.calls, "");
+      await act(async () => {
+        editor!.querySelector(".article-editor-back")!.click();
+      });
+      await flush();
+
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      // The list was re-fetched on the way back...
+      expect(countCalls(made.calls, "")).toBe(listingsBefore + 1);
+      // ...and focus returned to the originating row's action.
+      const alphaRow = rowFor(mounted.host, "Alpha: First Post");
+      expect(alphaRow).not.toBeNull();
+      expect(document.activeElement).toBe(
+        alphaRow!.querySelector(".article-row-action"),
+      );
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Back falls back to the first visible row when the originating row no longer exists", async () => {
+    // The listing changes while the editor is open: alpha.md disappears,
+    // so focus goes to the first remaining row (beta's action).
+    const client = makeBackClient(
+      [["alpha.md", "beta.md"], ["beta.md"]],
+      BLOG_FILES,
+    );
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const actions = rowActions(mounted.host);
+      expect(actions.map((action) => action.textContent)).toEqual([
+        "Beta: Second Post",
+        "Alpha: First Post",
+      ]);
+      await act(async () => {
+        actions[1].click(); // Alpha
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).not.toBeNull();
+
+      await act(async () => {
+        mounted.host.querySelector(".article-editor-back")!.click();
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      const after = rowActions(mounted.host);
+      expect(after.length).toBe(1);
+      expect(document.activeElement).toBe(after[0]);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Back falls back to the search field when no row is visible", async () => {
+    const client = makeBackClient([["alpha.md"], []], BLOG_FILES);
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const actions = rowActions(mounted.host);
+      expect(actions.length).toBe(1);
+      await act(async () => {
+        actions[0].click();
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).not.toBeNull();
+
+      await act(async () => {
+        mounted.host.querySelector(".article-editor-back")!.click();
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(rowActions(mounted.host)).toHaveLength(0);
+      const search = mounted.host.querySelector(".article-search-input");
+      expect(document.activeElement).toBe(search);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("read-only repositories still permit opening articles (action enabled and functional)", async () => {
+    const made = makeContentClient({ repos: [READONLY], files: READONLY_FILES });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "readonly");
+      const actions = rowActions(mounted.host);
+      expect(actions.length).toBe(1);
+      // Opening is a read: enabled even though the session cannot write.
+      expect(actions[0].disabled).toBe(false);
+      await act(async () => {
+        actions[0].click();
+      });
+      await flush();
+      const editor = mounted.host.querySelector(".article-editor");
+      expect(editor).not.toBeNull();
+      expect(editor!.querySelector(".article-editor-doc")?.textContent).toBe(
+        READONLY_FILES["octo/readonly/alpha.md"],
+      );
+      expect(editor!.querySelector(".article-editor-sha")?.textContent).toContain("sha-x");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("arrow keys on the search field and filter tabs do not move row focus", async () => {
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+
+      const search = mounted.host.querySelector<HTMLInputElement>(".article-search-input");
+      expect(search).not.toBeNull();
+      await focusElement(search!);
+      await pressKey(search!, "ArrowDown");
+      expect(document.activeElement).toBe(search);
+
+      const firstTab = tabButton(mounted.host, "All");
+      await pressTabKey(mounted.host, firstTab, "ArrowDown");
+      expect(document.activeElement).toBe(firstTab);
+
+      // No row gained focus, and no menu opened.
+      expect(
+        document.activeElement?.classList.contains("article-row-action"),
+      ).toBe(false);
+      expect(mounted.host.querySelector(".article-menu")).toBeNull();
     } finally {
       mounted.unmount();
     }

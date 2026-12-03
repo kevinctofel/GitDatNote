@@ -93,6 +93,22 @@ import { SelectedRepositoryLabel } from "./RepositoryArea";
  * publishing are not here yet. There are intentionally NO Save/Publish
  * controls, functional or fake.
  */
+/**
+ * The minimal editor handoff (task 3.3 boundary 5; focus handoff task 3.5).
+ */
+interface EditorDraft {
+  path: string;
+  content: string;
+  /** Exact SHA of the file as read (design §5.3). */
+  sha: string;
+  /**
+   * Path of the row this draft was opened from (the created file for the
+   * New Article flow), or null. "Back to articles" restores focus to that
+   * row when it is still visible (task 3.5).
+   */
+  originPath: string | null;
+}
+
 interface ArticleListProps {
   client: ApiClient;
   /**
@@ -179,6 +195,13 @@ function ArticleRowMenu({
     if (!open) return;
     itemRef.current?.focus();
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      // Only keys originating inside this row's menu region belong to the
+      // menu; row-level arrow navigation (task 3.5) and other page controls
+      // keep their own behavior while the menu is open.
+      const target = event.target;
+      if (!(target instanceof Node) || !rootRef.current?.contains(target)) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -242,10 +265,16 @@ function ArticleRowMenu({
 
 function ArticleRowView({
   row,
+  index,
+  actionRef,
   menuBusy,
   onEdit,
 }: {
   row: ArticleRow;
+  /** Position in the displayed, filtered-and-sorted list (row keyboard order). */
+  index: number;
+  /** Registers the row's primary-action element (arrow-key focus, focus return). */
+  actionRef: (element: HTMLButtonElement | null) => void;
   menuBusy: boolean;
   onEdit: () => void;
 }) {
@@ -259,7 +288,24 @@ function ArticleRowView({
         </svg>
       </span>
       <div className="article-main">
-        <p className="article-title">{row.title}</p>
+        {/* Primary action (task 3.5): a real, visibly focusable button —
+            native Enter/Space activation; ArrowUp/ArrowDown row movement is
+            handled on the list. The ⋯ menu is a separate sibling control;
+            no interactive nesting. Opening an article is a read, so the
+            action stays enabled for read-only repositories. It is
+            disabled only while this row's Edit read is in flight (the same
+            busy state as the menu, so both stay in lockstep). */}
+        <button
+          type="button"
+          className="article-title article-row-action"
+          data-row-index={index}
+          ref={actionRef}
+          disabled={menuBusy}
+          onClick={onEdit}
+          aria-label={`Open ${row.title} in the editor`}
+        >
+          {row.title}
+        </button>
         {subtitle !== null && <p className="article-desc">{subtitle}</p>}
         <p className="article-meta">
           <span className={`article-badge article-badge-${row.status}`}>
@@ -372,15 +418,20 @@ export function ArticleList({ client, session }: ArticleListProps) {
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
   // Task 3.3: Edit flow and the minimal editor entry.
-  const [editor, setEditor] = useState<{
-    path: string;
-    content: string;
-    sha: string;
-  } | null>(null);
+  const [editor, setEditor] = useState<EditorDraft | null>(null);
   const [editBusyFor, setEditBusyFor] = useState<string | null>(null);
   const [editNotice, setEditNotice] = useState<string | null>(null);
   const editGenRef = useRef(0);
   const selectedKeyRef = useRef<string | null>(null);
+
+  // Task 3.5: row primary-action elements in display order — arrow keys
+  // move focus between the currently visible rows, and "Back to articles"
+  // restores focus to the originating row (or a sensible Articles control).
+  const rowActionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const backFocusRef = useRef<
+    { kind: "row"; path: string } | { kind: "fallback" } | null
+  >(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     selectedKeyRef.current =
@@ -610,7 +661,12 @@ export function ArticleList({ client, session }: ArticleListProps) {
           setFormTitle("");
           setFormDesc("");
           setFormDate(todayIso());
-          setEditor({ path: created.path, content, sha: created.sha });
+          setEditor({
+            path: created.path,
+            content,
+            sha: created.sha,
+            originPath: created.path,
+          });
           load();
         })
         .catch((err: unknown) => {
@@ -661,6 +717,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
               path: row.path,
               content: result.content,
               sha: result.sha,
+              originPath: row.path,
             });
           } else {
             setEditNotice(
@@ -680,6 +737,70 @@ export function ArticleList({ client, session }: ArticleListProps) {
     },
     [selected, client],
   );
+
+  // Task 3.5: "Back to articles" restores focus to the row the editor was
+  // opened from, when it is still among the visible rows; otherwise to the
+  // first visible row, or the search field when no row is visible.
+  const handleBack = useCallback(() => {
+    const origin = editor?.originPath ?? null;
+    backFocusRef.current =
+      origin !== null ? { kind: "row", path: origin } : { kind: "fallback" };
+    setEditor(null);
+    // Re-list so "the originating row still exists" is judged against a
+    // fresh listing — the list may have changed while the editor was
+    // open. The focus handoff below waits for this refresh to settle.
+    void load();
+  }, [editor, load]);
+
+  // The list may still be refreshing when "Back to articles" is pressed
+  // (a post-create re-list is in flight), so the focus handoff waits for
+  // the list to settle before restoring focus.
+  useEffect(() => {
+    const target = backFocusRef.current;
+    if (target === null || editor !== null) return;
+    if (state.kind !== "ready" && state.kind !== "error") return;
+    backFocusRef.current = null;
+    const visiblePath =
+      target.kind === "row" &&
+      sortedRows.some((row) => row.path === target.path)
+        ? target.path
+        : sortedRows.length > 0
+          ? sortedRows[0].path
+          : null;
+    if (visiblePath !== null) {
+      const index = sortedRows.findIndex((row) => row.path === visiblePath);
+      const action = rowActionRefs.current[index];
+      if (action !== null && !action.disabled) {
+        action.focus();
+        return;
+      }
+    }
+    searchInputRef.current?.focus();
+  }, [editor, state, sortedRows]);
+
+  // Task 3.5: ArrowDown/ArrowUp on a focused row primary action moves
+  // focus to the next/previous visible row (the currently filtered and
+  // sorted order). First/last visible rows hold position (no wrap, no
+  // scroll); preventDefault also suppresses the browser's default
+  // arrow-key page scroll. The handler fires only when the key event's
+  // target is a row action, so the menu, search, filter tabs, and normal
+  // Tab are untouched.
+  const onRowsKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
+    const target = event.target;
+    if (
+      !(target instanceof HTMLElement) ||
+      !target.classList.contains("article-row-action")
+    ) {
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const index = Number(target.getAttribute("data-row-index"));
+    if (!Number.isInteger(index)) return;
+    event.preventDefault();
+    const next = event.key === "ArrowDown" ? index + 1 : index - 1;
+    if (next < 0 || next >= sortedRows.length) return;
+    rowActionRefs.current[next]?.focus({ preventScroll: true });
+  };
 
   // Roving-tabindex keyboard operation for the filter tabs (same pattern
   // as the settings tablist): ArrowLeft/ArrowRight/Home/End move AND
@@ -762,9 +883,10 @@ export function ArticleList({ client, session }: ArticleListProps) {
           <div className="article-search">
             <label htmlFor={searchId}>Search</label>
             <input
-              id={searchId}
-              className="article-search-input"
               type="search"
+              className="article-search-input"
+              id={searchId}
+              ref={searchInputRef}
               placeholder="Search titles and descriptions"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -927,7 +1049,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
             content={editor.content}
             sha={editor.sha}
             repoName={selected.name}
-            onBack={() => setEditor(null)}
+            onBack={handleBack}
           />
         ) : (
           <>
@@ -1083,11 +1205,15 @@ export function ArticleList({ client, session }: ArticleListProps) {
                       </p>
                     )
                   ) : (
-                    <ul className="article-list">
-                      {sortedRows.map((row) => (
+                    <ul className="article-list" onKeyDown={onRowsKeyDown}>
+                      {sortedRows.map((row, index) => (
                         <ArticleRowView
                           key={row.path}
                           row={row}
+                          index={index}
+                          actionRef={(element) => {
+                            rowActionRefs.current[index] = element;
+                          }}
                           menuBusy={editBusyFor === row.path}
                           onEdit={() => openEdit(row)}
                         />

@@ -778,3 +778,48 @@
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
+
+/* ============================================================
+ * Task 3.5 — Article row keyboard navigation
+ * ============================================================ */
+
+/* The row's primary action is the title, now a real <button>. Its default
+   chrome is reset so it reads exactly like the former text title. */
+.article-row-action {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  font-size: var(--text-base);
+  color: var(--text-primary);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+/* Hover keeps the current non-color channel (underline on the
+   currentColor) — the approved text-primary/surface-panel pairing is
+   unchanged. */
+.article-row-action:not(:disabled):hover {
+  text-decoration: underline;
+}
+
+/* Keyboard focus: a visible, contrast-safe ring (WCAG 2.4.7), distinct
+   from the hover underline and from any selected state (--focus-ring
+   holds >= 3:1 against the app surface per the approved tokens). */
+.article-row-action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* The action is disabled only while this row's Edit read is in flight —
+   the same busy state that disables the row's ⋯ menu. */
+.article-row-action:disabled {
+  color: var(--disabled-text);
+  cursor: not-allowed;
+}
