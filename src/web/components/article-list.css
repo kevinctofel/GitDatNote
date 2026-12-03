@@ -15,15 +15,148 @@
   border: 0;
 }
 
-/* Sort control (design: sort control above the feed; no filter tabs yet —
- * those arrive with 3.2, so it stands alone and is clearly functional). */
+/* Sort control (task 3.1; sits beside the filter tabs in the toolbar —
+ * task 3.2, design §5.2). */
 .article-sort {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  margin: 0 0 var(--space-3);
   color: var(--text-secondary);
   font-size: var(--text-sm);
+}
+
+/* Client-side search field (task 3.2, design §5.2 header row). The input
+ * shrinks (min-width: 0) so the header row never overflows at 320px. */
+.article-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 220px;
+  max-width: 320px;
+  min-width: 0;
+}
+
+.article-search label {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.article-search-input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  background: var(--surface-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  min-height: var(--touch-target-primary);
+}
+
+/* Toolbar: filter tabs + sort control beside them (design §5.2). */
+.article-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-4);
+}
+
+/* Filter tabs (task 3.2): an accessible tablist; the accent-selected
+ * state matches the settings tablist (task 2.4). */
+.article-filter-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--border);
+}
+
+.article-filter-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm-line-height);
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: var(--space-2) var(--space-3);
+  min-height: var(--touch-target-primary);
+  min-width: 44px;
+  cursor: pointer;
+}
+
+.article-filter-tab:hover {
+  color: var(--text-primary);
+}
+
+.article-filter-tab[aria-selected="true"] {
+  color: var(--accent-on-app);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+/* Counts derive from the loaded rows only (task 3.2). text-secondary on
+ * surface-panel measures >= 4.5:1 in both modes. */
+.article-filter-count {
+  font-size: var(--text-xs);
+  line-height: var(--text-xs-line-height);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+/* Search no-match state (task 3.2): "No articles match '…'" + Clear
+ * search, distinguished from the empty-filter and empty-repository
+ * states. */
+.article-no-match {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-panel);
+}
+
+.article-no-match p {
+  margin: 0;
+  flex: 1 1 200px;
+  min-width: 0;
+  color: var(--text-secondary);
+}
+
+.article-search-clear,
+.article-no-match-clear {
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--accent-strong);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--touch-target-min);
+  cursor: pointer;
+}
+
+.article-search-clear:hover,
+.article-no-match-clear:hover {
+  text-decoration: underline;
+}
+
+/* Keyboard focus (WCAG 2.4.7, task 7.1). */
+.article-filter-tab:focus-visible,
+.article-search-input:focus-visible,
+.article-search-clear:focus-visible,
+.article-no-match-clear:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .article-sort select {

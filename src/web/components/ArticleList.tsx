@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { ApiClient, ApiError } from "../api";
 import {
   ARTICLE_STATUS_LABEL,
   formatArticleDate,
   InvalidFrontMatterError,
+  filterArticleRows,
   parseArticleRow,
   sortArticleRows,
+  type ArticleFilter,
   type ArticleRow,
   type ArticleSortOrder,
 } from "../articles";
@@ -22,10 +24,23 @@ import { SelectedRepositoryLabel } from "./RepositoryArea";
  * excerpt, a textual Draft/Published badge, and the front-matter Article
  * date (nothing fabricated). A sort control defaults to newest date.
  *
- * Scope honesty (3.1): the per-row ⋯ affordance exists as structure only,
+ * Scope honesty: the per-row ⋯ affordance exists as structure only,
  * presented as clearly unavailable until its actions land in a later task
- * (3.3), with an accessible explanation — no wired Edit (3.2/3.3), no
- * delete, no New Article/search/filter controls (those land in 3.2–3.4).
+ * (3.3), with an accessible explanation — no wired Edit (3.3), no delete,
+ * no New Article button (3.3).
+ *
+ * Filters + search (task 3.2, design §5.2): All / Drafts / Published
+ * filter tabs (an accessible tablist with roving tabindex and
+ * ArrowLeft/ArrowRight/Home/End move-and-select) plus a labeled
+ * client-side search field apply to the rows already loaded by 3.1.
+ * Filtering and search are pure client-side derivations, so changing a
+ * filter or query never calls the backend or refetches article content.
+ * Tab counts derive from the loaded rows only. A query with no results
+ * shows "No articles match '…'" with a Clear search action, distinguished
+ * from an empty filter (e.g. "No draft articles…") and from the empty
+ * repository. A repository change or session loss resets filter and query
+ * alongside the list state, so stale results or misleading counts can
+ * never appear.
  * The list is bound to the repository selected by the shared
  * RepositoryProvider: no content requests while repositories are loading
  * or unselected, and a repository switch (or session loss) invalidates any
@@ -76,6 +91,20 @@ function detailFromError(err: unknown): ErrorDetail {
     status: 500,
   };
 }
+
+/**
+ * Filter tabs for the Articles screen (task 3.2, design §5.2). Counts are
+ * derived from the loaded rows only and shown inside each tab.
+ */
+const FILTER_TABS: Array<{
+  id: ArticleFilter;
+  label: string;
+  countKey: "all" | "draft" | "published";
+}> = [
+  { id: "all", label: "All", countKey: "all" },
+  { id: "draft", label: "Drafts", countKey: "draft" },
+  { id: "published", label: "Published", countKey: "published" },
+];
 
 /**
  * Per-row ⋯ affordance (design §5.2 row structure, scope-honest 3.1).
@@ -141,7 +170,12 @@ export function ArticleList({ client }: ArticleListProps) {
   const { status: repositoryStatus, selected } = useRepository();
   const [state, setState] = useState<ListState>({ kind: "loading" });
   const [sortOrder, setSortOrder] = useState<ArticleSortOrder>("newest");
+  const [filter, setFilter] = useState<ArticleFilter>("all");
+  const [query, setQuery] = useState("");
   const requestIdRef = useRef(0);
+  const tabId = useId();
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const prevSelectionKeyRef = useRef<string | null>(null);
 
   const load = useCallback(() => {
     if (selected === null) return;
@@ -189,14 +223,29 @@ export function ArticleList({ client }: ArticleListProps) {
       // Not connected / no selection: no content requests, no rows.
       requestIdRef.current += 1; // invalidate any in-flight load
       setState({ kind: "loading" });
+      prevSelectionKeyRef.current = null; // filter/query reset on return
       return;
+    }
+    const key = `${selected.owner}/${selected.name}`;
+    if (key !== prevSelectionKeyRef.current) {
+      // First selection or repository changed: start from a clean filter
+      // and query so the new repository's list is never shown with
+      // another repository's results or counts.
+      prevSelectionKeyRef.current = key;
+      setFilter("all");
+      setQuery("");
     }
     load();
   }, [repositoryStatus, selected, load]);
 
+  // Client-side filter + search (task 3.2): pure derivation over the rows
+  // already loaded for this repository — never a network request.
   const sortedRows = useMemo(
-    () => (state.kind === "ready" ? sortArticleRows(state.rows, sortOrder) : []),
-    [state, sortOrder],
+    () =>
+      state.kind === "ready"
+        ? sortArticleRows(filterArticleRows(state.rows, filter, query), sortOrder)
+        : [],
+    [state, filter, query, sortOrder],
   );
 
   // Ready/error state is tagged with the repository identity that produced
@@ -211,11 +260,83 @@ export function ArticleList({ client }: ArticleListProps) {
     state.kind !== "loading" &&
     state.repoKey !== selectionKey;
 
+  // Tab counts derive from the loaded rows only (task 3.2) and are shown
+  // only while a ready, non-stale state is presented.
+  const tabCounts = useMemo(() => {
+    const rows = state.kind === "ready" ? state.rows : [];
+    const draft = rows.filter((row) => row.status === "draft").length;
+    return { all: rows.length, draft, published: rows.length - draft };
+  }, [state]);
+
+  // Roving-tabindex keyboard operation for the filter tabs (same pattern
+  // as the settings tablist): ArrowLeft/ArrowRight/Home/End move AND
+  // select (automatic activation). The Tab key stays in the normal
+  // document flow, e.g. into the search field.
+  const onFilterTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Movement is relative to the tab that received the key (roving
+    // tabindex), not merely the selected one — the user can Tab into any
+    // tab and still expect ArrowRight to mean "the next tab".
+    const target =
+      event.target instanceof HTMLButtonElement ? event.target : null;
+    const current = FILTER_TABS.findIndex(
+      (tab) => target?.id === `${tabId}-tab-${tab.id}`,
+    );
+    if (current === -1) return;
+    let next = -1;
+    switch (event.key) {
+      case "ArrowRight":
+        next = (current + 1) % FILTER_TABS.length;
+        break;
+      case "ArrowLeft":
+        next = (current - 1 + FILTER_TABS.length) % FILTER_TABS.length;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = FILTER_TABS.length - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    setFilter(FILTER_TABS[next].id);
+    tabRefs.current[next]?.focus();
+  };
+
+  const trimmedQuery = query.trim();
+  const activeTabId = `${tabId}-tab-${filter}`;
+  const panelId = `${tabId}-panel`;
+  const searchId = `${tabId}-search`;
+
   return (
     <section className="screen" aria-labelledby="screen-articles-heading">
       <div className="screen-header">
         <h1 id="screen-articles-heading">Articles</h1>
         <SelectedRepositoryLabel />
+        {repositoryStatus === "ready" && selected !== null && (
+          <div className="article-search">
+            <label htmlFor={searchId}>Search</label>
+            <input
+              id={searchId}
+              className="article-search-input"
+              type="search"
+              placeholder="Search titles and descriptions"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              autoComplete="off"
+            />
+            {query !== "" && (
+              <button
+                type="button"
+                className="article-search-clear"
+                onClick={() => setQuery("")}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {repositoryStatus === "loading" && (
@@ -263,31 +384,98 @@ export function ArticleList({ client }: ArticleListProps) {
             </div>
           )}
 
-          {state.kind === "ready" && !stateStale && sortedRows.length === 0 && (
-            <p className="article-empty">
-              No articles were found in {selected.owner}/{selected.name}.
-            </p>
-          )}
-
-          {state.kind === "ready" && !stateStale && sortedRows.length > 0 && (
+          {state.kind === "ready" && !stateStale && (
             <>
-              <label className="article-sort">
-                Sort by
-                <select
-                  value={sortOrder}
-                  onChange={(event) =>
-                    setSortOrder(event.target.value as ArticleSortOrder)
-                  }
+              <div className="article-toolbar">
+                <div
+                  className="article-filter-tabs"
+                  role="tablist"
+                  aria-label="Article status filters"
+                  onKeyDown={onFilterTabKeyDown}
                 >
-                  <option value="newest">Newest first</option>
-                  <option value="oldest">Oldest first</option>
-                </select>
-              </label>
-              <ul className="article-list">
-                {sortedRows.map((row) => (
-                  <ArticleRowView key={row.path} row={row} />
-                ))}
-              </ul>
+                  {FILTER_TABS.map((tab, index) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      id={`${tabId}-tab-${tab.id}`}
+                      ref={(element) => {
+                        tabRefs.current[index] = element;
+                      }}
+                      className="article-filter-tab"
+                      aria-selected={filter === tab.id}
+                      aria-controls={panelId}
+                      tabIndex={filter === tab.id ? 0 : -1}
+                      onClick={() => setFilter(tab.id)}
+                    >
+                      {tab.label}
+                      {" "}
+                      <span className="article-filter-count">
+                        {tabCounts[tab.countKey]}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <label className="article-sort">
+                  Sort by
+                  <select
+                    value={sortOrder}
+                    onChange={(event) =>
+                      setSortOrder(event.target.value as ArticleSortOrder)
+                    }
+                  >
+                    <option value="newest">Newest first</option>
+                    <option value="oldest">Oldest first</option>
+                  </select>
+                </label>
+              </div>
+
+              <div
+                id={panelId}
+                className="article-filter-panel"
+                role="tabpanel"
+                aria-labelledby={activeTabId}
+              >
+                {sortedRows.length === 0 ? (
+                  trimmedQuery !== "" ? (
+                    // Query matched nothing: "No articles match '…'" state
+                    // (task 3.2). Distinct from an empty filter and from an
+                    // empty repository. The query renders as text (React
+                    // escapes it) — never as markup.
+                    <div className="article-no-match">
+                      <p>{`No articles match '${trimmedQuery}'.`}</p>
+                      <button
+                        type="button"
+                        className="article-no-match-clear"
+                        onClick={() => setQuery("")}
+                      >
+                        Clear search
+                      </button>
+                    </div>
+                  ) : state.rows.length === 0 ? (
+                    // The repository has no articles at all (3.1 state).
+                    <p className="article-empty">
+                      No articles were found in {selected.owner}/{selected.name}.
+                    </p>
+                  ) : filter === "draft" ? (
+                    // Loaded rows exist but none are drafts.
+                    <p className="article-empty">
+                      No draft articles were found in {selected.owner}/{selected.name}.
+                    </p>
+                  ) : (
+                    // Loaded rows exist but none are published.
+                    <p className="article-empty">
+                      No published articles were found in {selected.owner}/{selected.name}.
+                    </p>
+                  )
+                ) : (
+                  <ul className="article-list">
+                    {sortedRows.map((row) => (
+                      <ArticleRowView key={row.path} row={row} />
+                    ))}
+                  </ul>
+                )}
+              </div>
             </>
           )}
         </>

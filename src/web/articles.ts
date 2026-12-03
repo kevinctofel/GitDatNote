@@ -38,6 +38,9 @@ export const ARTICLE_STATUS_LABEL: Record<PostStatus, string> = {
 
 export type ArticleSortOrder = "newest" | "oldest";
 
+/** Status filter for the Articles screen's filter tabs (task 3.2). */
+export type ArticleFilter = "all" | "draft" | "published";
+
 /**
  * A Markdown file whose front matter is missing, malformed, or carries an
  * invalid `draft`/`date` value. The message names only the file path and a
@@ -216,6 +219,40 @@ export function sortArticleRows(
     if (a.date !== null) return -1; // dated before undated in both orders
     if (b.date !== null) return 1;
     return a.title.localeCompare(b.title); // stable, deterministic tie-break
+  });
+}
+
+/**
+ * The visible text of a row: title plus the displayed description (or the
+ * safe excerpt fallback when there is no description). Client-side search
+ * (task 3.2) runs only against text the user can actually see.
+ */
+function visibleRowText(row: ArticleRow): string {
+  return `${row.title} ${row.description ?? row.excerpt}`;
+}
+
+/**
+ * Apply the Articles screen's filter tab and search query to already-loaded
+ * rows (task 3.2, design §5.2).
+ *
+ * Pure and client-side only — never touches the network. The filter keeps
+ * rows matching the tab's status, then the (trimmed, case-insensitive)
+ * query is matched as a substring against the row's visible text (title +
+ * description/excerpt). A whitespace-only query matches everything.
+ */
+export function filterArticleRows(
+  rows: ArticleRow[],
+  filter: ArticleFilter,
+  query: string,
+): ArticleRow[] {
+  const needle = query.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (filter === "draft" && row.status !== "draft") return false;
+    if (filter === "published" && row.status !== "published") return false;
+    if (needle !== "" && !visibleRowText(row).toLowerCase().includes(needle)) {
+      return false;
+    }
+    return true;
   });
 }
 

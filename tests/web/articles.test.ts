@@ -13,6 +13,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  filterArticleRows,
   formatArticleDate,
   InvalidFrontMatterError,
   parseArticleRow,
@@ -111,5 +112,85 @@ describe("sortArticleRows — dated before undated in both orders", () => {
       "a.md",
       "b.md",
     ]);
+  });
+});
+
+/**
+ * Client-side filter + search domain tests (task 3.2, design §5.2).
+ *
+ * The fixture mixes draft and published rows: one published row carries no
+ * description, so search must fall back to the safe excerpt text.
+ */
+describe("filterArticleRows — task 3.2 client-side filter + search", () => {
+  const draftA = parseArticleRow(
+    "alpha.md",
+    "---\ntitle: \"Alpha: First Post\"\ndescription: \"The very first article.\"\ndate: \"2026-01-05\"\ndraft: true\n---\n\nBody A.",
+  );
+  const publishedB = parseArticleRow(
+    "beta.md",
+    "---\ntitle: \"Beta: Second Post\"\ndate: \"2026-02-10\"\n---\n\nBeta body with bold text.",
+  );
+  const draftG = parseArticleRow(
+    "gamma-draft.md",
+    "---\ntitle: \"Gamma: Draft Notes\"\ndescription: \"Draft notes about gamma.\"\ndate: \"2026-03-01\"\ndraft: true\n---\n\nBody G.",
+  );
+  const rows = [draftA, publishedB, draftG];
+
+  it("the all filter keeps every row", () => {
+    expect(filterArticleRows(rows, "all", "").map((r) => r.path)).toEqual([
+      "alpha.md",
+      "beta.md",
+      "gamma-draft.md",
+    ]);
+  });
+
+  it("the draft filter keeps only draft rows", () => {
+    expect(filterArticleRows(rows, "draft", "").map((r) => r.path)).toEqual([
+      "alpha.md",
+      "gamma-draft.md",
+    ]);
+  });
+
+  it("the published filter keeps only published rows", () => {
+    expect(filterArticleRows(rows, "published", "").map((r) => r.path)).toEqual([
+      "beta.md",
+    ]);
+  });
+
+  it("search matches titles case-insensitively", () => {
+    expect(filterArticleRows(rows, "all", "GAMMA").map((r) => r.path)).toEqual([
+      "gamma-draft.md",
+    ]);
+  });
+
+  it("search matches descriptions", () => {
+    expect(filterArticleRows(rows, "all", "the very first").map((r) => r.path)).toEqual([
+      "alpha.md",
+    ]);
+  });
+
+  it("search falls back to the excerpt when there is no description", () => {
+    expect(filterArticleRows(rows, "all", "bold").map((r) => r.path)).toEqual([
+      "beta.md",
+    ]);
+  });
+
+  it("filter and search combine (intersection)", () => {
+    expect(filterArticleRows(rows, "draft", "gamma").map((r) => r.path)).toEqual([
+      "gamma-draft.md",
+    ]);
+    expect(filterArticleRows(rows, "published", "gamma")).toEqual([]);
+    expect(filterArticleRows(rows, "draft", "beta")).toEqual([]);
+  });
+
+  it("a whitespace-only query matches everything", () => {
+    expect(filterArticleRows(rows, "draft", "   ").map((r) => r.path)).toEqual([
+      "alpha.md",
+      "gamma-draft.md",
+    ]);
+  });
+
+  it("returns no rows when nothing matches", () => {
+    expect(filterArticleRows(rows, "all", "zzz")).toEqual([]);
   });
 });
