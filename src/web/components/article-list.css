@@ -414,7 +414,8 @@
 }
 
 /* ============================================================
- * Task 3.3 — New Article create flow and minimal editor entry
+ * Task 3.3 — New Article create flow
+ * (Task 4.1 editor layout styles live in the section below.)
  * ============================================================ */
 
 /* Prominent New Article action in the screen header. */
@@ -600,76 +601,398 @@
   font-size: var(--text-sm);
 }
 
-/* Minimal editor entry (task 3.3, boundary 5): shows the real loaded
- * content and its blob SHA; no Save/Publish controls exist here. */
+/* ============================================================
+ * Task 4.1 — editor layout (layout stage: read-only, truthful)
+ * ============================================================ */
+
+/* The editor is the main content experience inside the app shell. */
 .article-editor {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-4);
+  min-height: 0;
 }
 
-.article-editor-bar {
+.article-editor-header {
   display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
 }
 
 .article-editor-back {
-  align-self: flex-start;
-  height: var(--touch-target-min);
+  height: var(--touch-target-primary);
   padding: 0 var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: none;
   color: var(--text-secondary);
   font-size: var(--text-sm);
+  font-weight: 600;
   cursor: pointer;
 }
 
 .article-editor-back:hover,
 .article-editor-back:focus-visible {
   background: var(--surface-sunken);
+  color: var(--text-primary);
   outline: none;
   box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
-.article-editor-note {
+.article-editor-crumbs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  font-size: var(--text-sm);
+  color: var(--text-tertiary);
+}
+
+.article-editor-crumb-title {
   margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.article-editor-crumb-sep {
+  color: var(--text-tertiary);
+}
+
+/* Truthful status pill: only rendered when the file has a readable
+ * status. Draft = neutral, Published = success tint. */
+.article-editor-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--space-2);
+  border-radius: 999px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.article-editor-status-pill--draft {
+  background: var(--surface-sunken);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+.article-editor-status-pill--published {
+  background: var(--success-soft);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+}
+
+/* Honest save-status line: nothing has been saved yet — task 4.3
+ * provides saving/publishing. */
+.article-editor-save-status {
+  margin: 0;
+  flex-basis: 100%;
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
-.article-editor-note code {
-  font-size: var(--text-xs);
+.article-editor-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+/* Preview and Publish are visible but unavailable until their tasks. */
+.article-editor-preview,
+.article-editor-publish-primary,
+.article-editor-publish-caret {
+  height: var(--touch-target-primary);
+  border: 1px solid var(--border);
   background: var(--surface-sunken);
-  padding: 0 var(--space-1);
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: not-allowed;
+}
+
+.article-editor-preview {
+  padding: 0 var(--space-3);
   border-radius: var(--radius-sm);
 }
 
-.article-editor-doc {
-  margin: 0;
-  padding: var(--space-4);
+.article-editor-publish-split {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.article-editor-publish-primary {
+  border-right: none;
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+  padding: 0 var(--space-3);
+}
+
+.article-editor-publish-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--space-2);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+
+.article-editor-inspector-toggle {
+  height: var(--touch-target-primary);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.article-editor-inspector-toggle:hover,
+.article-editor-inspector-toggle:focus-visible {
+  background: var(--surface-sunken);
+  color: var(--text-primary);
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+/* Two-column body on desktop; the writing column dominates. Collapsing
+ * the inspector widens the writing column. */
+.article-editor-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 320px);
+  gap: var(--space-5);
+  align-items: start;
+  min-height: 0;
+}
+
+.article-editor-grid--collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.article-editor-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.article-editor-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.article-editor-title-label {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+}
+
+/* Read-only during the layout stage (task 4.5 makes it editable). */
+.article-editor-title-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: var(--touch-target-primary);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  font-size: var(--text-lg);
+  line-height: var(--text-lg-line-height);
+  font-weight: 600;
+}
+
+.article-editor-title-input[readonly] {
+  cursor: default;
+}
+
+/* Approved initial toolbar: Bold, Italic, Insert Link, Insert Image —
+ * all visibly unavailable until editing arrives. */
+.article-editor-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+
+.article-editor-tool {
+  height: var(--touch-target-primary);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-panel);
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: not-allowed;
+}
+
+/* The dominant writing canvas: centered, 70ch, mono 17px / 1.75,
+ * generous padding. Read-only until tasks 4.4/4.5 enable editing. */
+.article-editor-canvas {
+  width: 100%;
+  max-width: 70ch;
+  margin-inline: auto;
+  box-sizing: border-box;
+  min-height: 420px;
+  padding: var(--space-5) var(--space-6);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface-panel);
   color: var(--text-primary);
-  font-size: var(--text-sm);
-  font-family: var(--font-mono, monospace);
+  font-family: var(--font-mono);
+  font-size: 17px;
+  line-height: 1.75;
+  resize: vertical;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: break-word;
 }
 
-.article-editor-sha {
+.article-editor-canvas[readonly] {
+  cursor: default;
+}
+
+.article-editor-parse-note {
   margin: 0;
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
-.article-editor-sha code {
-  font-size: var(--text-xs);
-  background: var(--surface-sunken);
-  padding: 0 var(--space-1);
+/* Inspector: inline column on desktop. */
+.article-editor-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-panel);
+  padding: var(--space-4);
+}
+
+.article-editor-inspector[hidden] {
+  display: none;
+}
+
+.article-editor-inspector-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.article-editor-inspector-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.article-editor-inspector-close {
+  height: var(--touch-target-min);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.article-editor-inspector-close:hover,
+.article-editor-inspector-close:focus-visible {
+  background: var(--surface-sunken);
+  color: var(--text-primary);
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.article-editor-inspector-tabs {
+  display: flex;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--border);
+}
+
+.article-editor-inspector-tabs [role="tab"] {
+  flex: 1;
+  height: var(--touch-target-min);
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.article-editor-inspector-tabs [role="tab"]:hover,
+.article-editor-inspector-tabs [role="tab"]:focus-visible {
+  color: var(--text-primary);
+  outline: none;
+  box-shadow: inset 0 -2px 0 var(--focus-ring);
+}
+
+.article-editor-inspector-tabs [role="tab"][aria-selected="true"] {
+  color: var(--text-primary);
+  border-bottom-color: var(--accent);
+}
+
+.article-editor-inspector-placeholder {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+/* Below 1024px the inspector becomes a full-height overlay from the
+ * header. The hidden state is display:none, so its controls leave the
+ * tab order automatically. */
+@media (max-width: 1023px) {
+  .article-editor-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .article-editor-grid--collapsed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .article-editor-inspector {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(420px, 92vw);
+    max-width: 100vw;
+    box-sizing: border-box;
+    z-index: 100;
+    border: 1px solid var(--border);
+    border-top: none;
+    border-right: none;
+    border-radius: var(--radius-md) 0 0 var(--radius-md);
+    background: var(--surface-app);
+    box-shadow: -8px 0 32px rgba(0, 0, 0, 0.28);
+    overflow-y: auto;
+  }
+}
+
+/* Retained blob SHA (design §5.3 handoff) — informational only. */
+.article-editor-sha {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  word-break: break-all;
 }
 
 /* ============================================================

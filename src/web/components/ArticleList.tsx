@@ -22,7 +22,12 @@ import {
 } from "../articles";
 import { useRepository } from "../repo-context";
 import type { ErrorDetail } from "../../shared/types";
-import { buildFrontMatter } from "../../shared/frontMatter";
+import {
+  buildFrontMatter,
+  getPostStatus,
+  parseFrontMatter,
+} from "../../shared/frontMatter";
+import { useShellLayout } from "../shell-layout";
 import { generateSlug } from "../../shared/slug";
 import { validateContentPath } from "../../shared/validate";
 import type { SessionState } from "../types";
@@ -82,25 +87,33 @@ import { SelectedRepositoryLabel } from "./RepositoryArea";
  *   cannot be canceled once sent).
  * - **Per-article ⋯ menu** (keyboard-operable, Edit only — no Delete):
  *   reads that row's file for the currently selected repository and hands
- *   its content and the server-returned blob SHA to the minimal editor
- *   entry. A generation guard plus the current selection key make stale
+ *   its content and the server-returned blob SHA to the editor. A
+ *   generation guard plus the current selection key make stale
  *   responses (a newer selection, a repository switch, or session loss)
  *   impossible to display.
  *
- * Scope honesty (task 3.3, boundary 5): the editor view is the smallest
- * honest handoff — it shows the real loaded draft/article and its blob SHA
- * (retained for the phase-4 save work) and says plainly that saving and
- * publishing are not here yet. There are intentionally NO Save/Publish
- * controls, functional or fake.
+ * Scope honesty (task 4.1): the editor view is the task-4.1 layout — it
+ * shows the real loaded file (the body with front matter parsed away), a
+ * truthful status pill, and the server-returned blob SHA (retained for
+ * the phase-4 save work). Preview, Publish, the toolbar, and image
+ * insertion are visible but disabled with concise reasons: those
+ * capabilities arrive in tasks 4.2–4.5 and phase 6, and the title and
+ * source stay read-only until editing arrives.
  */
 /**
- * The minimal editor handoff (task 3.3 boundary 5; focus handoff task 3.5).
+ * The editor handoff (task 3.3 boundary 5; focus handoff task 3.5).
  */
 interface EditorDraft {
   path: string;
   content: string;
   /** Exact SHA of the file as read (design §5.3). */
   sha: string;
+  /**
+   * Title shown by the dashboard row (or used for the created draft) —
+   * fallback for the editor's title input when the file has no usable
+   * front-matter title.
+   */
+  title: string;
   /**
    * Path of the row this draft was opened from (the created file for the
    * New Article flow), or null. "Back to articles" restores focus to that
@@ -329,31 +342,175 @@ function todayIso(): string {
 }
 
 /**
- * The minimal editor entry (task 3.3, boundary 5): shows the real loaded
- * draft/article content and the server-returned blob SHA, and states
- * plainly that saving and publishing arrive later (phase 4). There are no
- * Save/Publish controls here — none functional, none fake.
+ * Task 4.1 (layout stage): derive the editor's view state from the Task 3.3
+ * handoff content. The shared front-matter parser splits the file into
+ * metadata and body, so the canvas shows the article body and the
+ * title/status reflect the actual file. A file that cannot be parsed
+ * (unreachable through the list, which parses every row) is still
+ * rendered honestly: no status claim, and the canvas shows the file
+ * exactly as stored. The original content and SHA stay untouched in the
+ * EditorDraft — this stage reads them, it never reconstructs the handoff.
+ */
+interface ParsedEditorSource {
+  status: "draft" | "published" | null;
+  title: string;
+  body: string;
+  parseFailed: boolean;
+}
+
+function parseEditorSource(content: string): ParsedEditorSource {
+  try {
+    const post = parseFrontMatter(content);
+    const titleField = post.fields.find((f) => f.key === "title");
+    const title =
+      titleField !== undefined && typeof titleField.value === "string"
+        ? titleField.value
+        : "";
+    return {
+      status: getPostStatus(post),
+      title,
+      body: post.body,
+      parseFailed: false,
+    };
+  } catch {
+    return { status: null, title: "", body: content, parseFailed: true };
+  }
+}
+
+/**
+ * Remembered inspector visibility (task 4.1). Desktop starts open,
+ * sub-desktop starts closed; a choice the user explicitly made last wins
+ * in both. Storage failures degrade gracefully to the viewport default
+ * (the write is simply skipped).
+ */
+const INSPECTOR_STORAGE_KEY = "gitdatnote.editor.inspector.v1";
+
+function readInspectorSetting(): boolean | null {
+  try {
+    const raw = window.localStorage.getItem(INSPECTOR_STORAGE_KEY);
+    if (raw === "open" || raw === "closed") return raw === "open";
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeInspectorSetting(open: boolean): void {
+  try {
+    window.localStorage.setItem(INSPECTOR_STORAGE_KEY, open ? "open" : "closed");
+  } catch {
+    // Storage unavailable: the choice still applies for this session.
+  }
+}
+
+function inspectorFocusables(root: HTMLElement): HTMLElement[] {
+  return Array.from(
+    root.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((el) => !el.hasAttribute("hidden"));
+}
+
+/**
+ * The Task 4.1 editor layout: the article is the main content experience
+ * inside the existing app shell. The header carries Back (task 3.5 focus
+ * return preserved), breadcrumb, truthful status pill, the honest
+ * save-status line, and the Preview / split-Publish controls — all of
+ * which are visibly unavailable until their later tasks land. The body
+ * is a prominent labeled title input plus the dominant centered 70ch
+ * mono writing canvas; the approved initial toolbar (Bold, Italic,
+ * Insert Link, Insert Image) is disabled until editing exists; and the
+ * collapsible Details/SEO/Options inspector is an inline column on
+ * desktop (>=1024px) and a full-height, focus-trapped overlay below it.
  */
 function EditorView({
   path,
   content,
   sha,
   repoName,
+  fallbackTitle,
   onBack,
 }: {
   path: string;
   content: string;
   sha: string;
   repoName: string;
+  /** Title shown by the dashboard row — used when the file has none. */
+  fallbackTitle: string;
   onBack: () => void;
 }) {
+  const layout = useShellLayout();
+  const isOverlay = layout !== "desktop";
+  const source = useMemo(() => parseEditorSource(content), [content]);
+  const displayTitle =
+    source.title.trim() !== "" ? source.title : fallbackTitle;
+
   const backRef = useRef<HTMLButtonElement>(null);
+  const inspectorToggleRef = useRef<HTMLButtonElement>(null);
+  const inspectorRef = useRef<HTMLElement>(null);
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => {
+    const remembered = readInspectorSetting();
+    return remembered !== null ? remembered : window.innerWidth >= 1024;
+  });
+  const [inspectorTab, setInspectorTab] = useState<"details" | "seo" | "options">(
+    "details",
+  );
+  const titleId = useId();
+  const inspectorId = useId();
+  const detailsPanelId = useId();
+  const seoPanelId = useId();
+  const optionsPanelId = useId();
+
+  // Opening the article places focus on Back (task 3.5 contract).
   useEffect(() => {
     backRef.current?.focus();
   }, []);
+
+  const setInspector = useCallback(
+    (open: boolean, focusTrigger: boolean) => {
+      setInspectorOpen(open);
+      writeInspectorSetting(open);
+      if (!open && focusTrigger) inspectorToggleRef.current?.focus();
+    },
+    [],
+  );
+
+  // Overlay mode (sub-desktop): when the inspector opens, move focus
+  // inside it so the dialog is entered, not just shown.
+  useEffect(() => {
+    if (!inspectorOpen || !isOverlay) return;
+    const root = inspectorRef.current;
+    if (root === null) return;
+    const focusables = inspectorFocusables(root);
+    (focusables[0] ?? root).focus();
+  }, [inspectorOpen, isOverlay]);
+
+  const onInspectorKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (!isOverlay || !inspectorOpen) return;
+    const root = inspectorRef.current;
+    if (root === null) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setInspector(false, true);
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusables = inspectorFocusables(root);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
   return (
     <div className="article-editor">
-      <div className="article-editor-bar">
+      <header className="article-editor-header">
         <button
           type="button"
           className="article-editor-back"
@@ -362,17 +519,246 @@ function EditorView({
         >
           ← Back to articles
         </button>
-        <p className="article-editor-note">
-          Draft view only — saving and publishing arrive in a later update.
-          Showing <code>{path}</code> exactly as loaded from {repoName}.
+        <nav className="article-editor-crumbs" aria-label="Breadcrumb">
+          <span className="article-editor-crumb">Articles</span>
+          <span className="article-editor-crumb-sep" aria-hidden="true">
+            /
+          </span>
+          <h1 className="article-editor-crumb-title" title={displayTitle}>
+            {displayTitle}
+          </h1>
+        </nav>
+        {source.status !== null && (
+          <span
+            className={`article-editor-status-pill article-editor-status-pill--${source.status}`}
+          >
+            {source.status === "draft" ? "Draft" : "Published"}
+          </span>
+        )}
+        <p className="article-editor-save-status" role="status">
+          Read-only — preview, saving, and publishing arrive in a later
+          update.
         </p>
+        <div className="article-editor-header-actions">
+          <button
+            type="button"
+            className="article-editor-preview"
+            disabled
+            title="Preview arrives in a later update."
+          >
+            Preview
+          </button>
+          <span className="article-editor-publish-split">
+            <button
+              type="button"
+              className="article-editor-publish-primary"
+              disabled
+              title="Publishing arrives in a later update."
+            >
+              Publish
+            </button>
+            <button
+              type="button"
+              className="article-editor-publish-caret"
+              disabled
+              aria-label="More publishing options (arrive in a later update)"
+              title="Publishing options arrive in a later update."
+            >
+              <svg
+                viewBox="0 0 16 16"
+                width="14"
+                height="14"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                aria-hidden="true"
+                focusable="false"
+              >
+                <path d="M4 6l4 4 4-4" />
+              </svg>
+            </button>
+          </span>
+          <button
+            type="button"
+            className="article-editor-inspector-toggle"
+            ref={inspectorToggleRef}
+            aria-expanded={inspectorOpen}
+            aria-controls={inspectorId}
+            onClick={() => setInspector(!inspectorOpen, false)}
+          >
+            {inspectorOpen ? "Hide inspector" : "Show inspector"}
+          </button>
+        </div>
+      </header>
+
+      <div
+        className={`article-editor-grid${
+          inspectorOpen ? "" : " article-editor-grid--collapsed"
+        }`}
+      >
+        <div className="article-editor-main">
+          <div className="article-editor-title-block">
+            <label className="article-editor-title-label" htmlFor={titleId}>
+              Title
+            </label>
+            <input
+              id={titleId}
+              className="article-editor-title-input"
+              type="text"
+              value={displayTitle}
+              placeholder="Untitled"
+              readOnly
+            />
+          </div>
+          <div
+            className="article-editor-toolbar"
+            role="toolbar"
+            aria-label="Formatting (available once editing arrives)"
+          >
+            <button
+              type="button"
+              className="article-editor-tool"
+              disabled
+              title="Editing arrives in a later update."
+            >
+              Bold
+            </button>
+            <button
+              type="button"
+              className="article-editor-tool"
+              disabled
+              title="Editing arrives in a later update."
+            >
+              Italic
+            </button>
+            <button
+              type="button"
+              className="article-editor-tool"
+              disabled
+              title="Editing arrives in a later update."
+            >
+              Insert Link
+            </button>
+            <button
+              type="button"
+              className="article-editor-tool"
+              disabled
+              title="Image upload arrives in a later phase."
+            >
+              Insert Image
+            </button>
+          </div>
+          <textarea
+            className="article-editor-canvas"
+            value={source.body}
+            readOnly
+            rows={18}
+            aria-label={`Markdown source for ${path} in ${repoName}`}
+          />
+          {source.parseFailed && (
+            <p className="article-editor-parse-note">
+              Its front matter could not be read — the canvas shows the file
+              exactly as stored.
+            </p>
+          )}
+        </div>
+
+        <section
+          id={inspectorId}
+          ref={inspectorRef}
+          className="article-editor-inspector"
+          role={isOverlay ? "dialog" : "complementary"}
+          aria-label="Article inspector"
+          aria-modal={isOverlay ? true : undefined}
+          hidden={!inspectorOpen}
+          onKeyDown={onInspectorKeyDown}
+        >
+          <div className="article-editor-inspector-top">
+            <h2 className="article-editor-inspector-title">Inspector</h2>
+            <button
+              type="button"
+              className="article-editor-inspector-close"
+              onClick={() => setInspector(false, true)}
+            >
+              Close
+            </button>
+          </div>
+          <div
+            className="article-editor-inspector-tabs"
+            role="tablist"
+            aria-label="Inspector sections"
+          >
+            <button
+              type="button"
+              role="tab"
+              id={`${detailsPanelId}-tab`}
+              aria-selected={inspectorTab === "details"}
+              aria-controls={detailsPanelId}
+              onClick={() => setInspectorTab("details")}
+            >
+              Details
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id={`${seoPanelId}-tab`}
+              aria-selected={inspectorTab === "seo"}
+              aria-controls={seoPanelId}
+              onClick={() => setInspectorTab("seo")}
+            >
+              SEO
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id={`${optionsPanelId}-tab`}
+              aria-selected={inspectorTab === "options"}
+              aria-controls={optionsPanelId}
+              onClick={() => setInspectorTab("options")}
+            >
+              Options
+            </button>
+          </div>
+          <div
+            role="tabpanel"
+            id={detailsPanelId}
+            aria-label="Details"
+            aria-labelledby={`${detailsPanelId}-tab`}
+            hidden={inspectorTab !== "details"}
+          >
+            <p className="article-editor-inspector-placeholder">
+              Detailed fields — description, date, slug, tags, and featured
+              image — arrive in a later update.
+            </p>
+          </div>
+          <div
+            role="tabpanel"
+            id={seoPanelId}
+            aria-label="SEO"
+            aria-labelledby={`${seoPanelId}-tab`}
+            hidden={inspectorTab !== "seo"}
+          >
+            <p className="article-editor-inspector-placeholder">
+              SEO fields arrive in a later update.
+            </p>
+          </div>
+          <div
+            role="tabpanel"
+            id={optionsPanelId}
+            aria-label="Options"
+            aria-labelledby={`${optionsPanelId}-tab`}
+            hidden={inspectorTab !== "options"}
+          >
+            <p className="article-editor-inspector-placeholder">
+              Options arrive in a later update.
+            </p>
+          </div>
+        </section>
       </div>
-      <pre className="article-editor-doc" aria-label={`Loaded contents of ${path}`}>
-        {content}
-      </pre>
-      <p className="article-editor-sha">
-        Blob SHA <code>{sha}</code> — retained for the follow-up save work.
-      </p>
+
+      <span className="article-editor-sha">
+        Blob SHA {sha} — retained for the follow-up save work.
+      </span>
     </div>
   );
 }
@@ -417,7 +803,8 @@ export function ArticleList({ client, session }: ArticleListProps) {
   const createGenRef = useRef(0);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
-  // Task 3.3: Edit flow and the minimal editor entry.
+  // Task 3.3: edit flow. Task 4.1: editor layout (replaces the minimal
+  // editor entry).
   const [editor, setEditor] = useState<EditorDraft | null>(null);
   const [editBusyFor, setEditBusyFor] = useState<string | null>(null);
   const [editNotice, setEditNotice] = useState<string | null>(null);
@@ -665,6 +1052,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
             path: created.path,
             content,
             sha: created.sha,
+            title,
             originPath: created.path,
           });
           load();
@@ -713,10 +1101,12 @@ export function ArticleList({ client, session }: ArticleListProps) {
           if (result.type === "file") {
             // Hand the real content AND the actual blob SHA to the editor
             // entry (the SHA is retained in state for the phase-4 save).
+            setCreateFormOpen(false);
             setEditor({
               path: row.path,
               content: result.content,
               sha: result.sha,
+              title: row.title,
               originPath: row.path,
             });
           } else {
@@ -851,59 +1241,61 @@ export function ArticleList({ client, session }: ArticleListProps) {
       aria-labelledby="screen-articles-heading"
       aria-busy={showingSkeleton}
     >
-      <div className="screen-header">
-        <h1 id="screen-articles-heading">Articles</h1>
-        <SelectedRepositoryLabel />
-        <div className="article-new">
-          <button
-            type="button"
-            id={newArticleId}
-            className="article-new-toggle"
-            aria-expanded={createFormOpen}
-            aria-controls={createFormOpen ? `${tabId}-new-article-form` : undefined}
-            aria-describedby={
-              createDeniedReason !== null ? newArticleReasonId : undefined
-            }
-            disabled={!canCreate || createFormBusy}
-            onClick={() => setCreateFormOpen((value) => !value)}
-          >
-            {createFormOpen ? "Close" : "New Article"}
-          </button>
-          {createDeniedReason !== null && (
-            <span
-              className="article-new-reason"
-              id={newArticleReasonId}
-              role="note"
+      {editor === null && (
+        <div className="screen-header">
+          <h1 id="screen-articles-heading">Articles</h1>
+          <SelectedRepositoryLabel />
+          <div className="article-new">
+            <button
+              type="button"
+              id={newArticleId}
+              className="article-new-toggle"
+              aria-expanded={createFormOpen}
+              aria-controls={createFormOpen ? `${tabId}-new-article-form` : undefined}
+              aria-describedby={
+                createDeniedReason !== null ? newArticleReasonId : undefined
+              }
+              disabled={!canCreate || createFormBusy}
+              onClick={() => setCreateFormOpen((value) => !value)}
             >
-              {createDeniedReason}
-            </span>
-          )}
-        </div>
-        {repositoryStatus === "ready" && selected !== null && (
-          <div className="article-search">
-            <label htmlFor={searchId}>Search</label>
-            <input
-              type="search"
-              className="article-search-input"
-              id={searchId}
-              ref={searchInputRef}
-              placeholder="Search titles and descriptions"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              autoComplete="off"
-            />
-            {query !== "" && (
-              <button
-                type="button"
-                className="article-search-clear"
-                onClick={() => setQuery("")}
+              {createFormOpen ? "Close" : "New Article"}
+            </button>
+            {createDeniedReason !== null && (
+              <span
+                className="article-new-reason"
+                id={newArticleReasonId}
+                role="note"
               >
-                Clear
-              </button>
+                {createDeniedReason}
+              </span>
             )}
           </div>
-        )}
-      </div>
+          {repositoryStatus === "ready" && selected !== null && (
+            <div className="article-search">
+              <label htmlFor={searchId}>Search</label>
+              <input
+                type="search"
+                className="article-search-input"
+                id={searchId}
+                ref={searchInputRef}
+                placeholder="Search titles and descriptions"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                autoComplete="off"
+              />
+              {query !== "" && (
+                <button
+                  type="button"
+                  className="article-search-clear"
+                  onClick={() => setQuery("")}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {createFormOpen && canCreate && selected !== null && (
         <form
@@ -1049,6 +1441,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
             content={editor.content}
             sha={editor.sha}
             repoName={selected.name}
+            fallbackTitle={editor.title}
             onBack={handleBack}
           />
         ) : (

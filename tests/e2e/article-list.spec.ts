@@ -268,20 +268,24 @@ test.describe("article list", () => {
     expect(await menu.textContent()).not.toContain("Delete");
 
     // Edit loads that row's file and hands the content plus the
-    // server-returned blob SHA to the minimal editor entry.
+    // server-returned blob SHA to the Task 4.1 editor layout.
     await items.first().click();
     const editor = page.locator(".article-editor");
     await expect(editor).toBeVisible();
-    await expect(editor.locator(".article-editor-doc")).toContainText("# Alpha");
+    // The canvas shows the real body and the title the front-matter title.
+    await expect(editor.locator(".article-editor-canvas")).toHaveValue(
+      /# Alpha/,
+    );
+    await expect(editor.locator(".article-editor-title-input")).toHaveValue(
+      "Alpha: First Post",
+    );
     await expect(editor.locator(".article-editor-sha")).toContainText("sha-x");
-    await expect(editor.locator(".article-editor-note")).toContainText(
-      "Draft view only",
-    );
-    // The minimal entry has exactly one control: Back (no Save/Publish).
-    expect(await editor.locator("button").count()).toBe(1);
-    await expect(editor.locator(".article-editor-back")).toHaveText(
-      /back to articles/i,
-    );
+    // The dashboard screen header (New Article, search) is gone while the
+    // editor is open — the editor IS the content area.
+    expect(await page.locator(".article-new-toggle").count()).toBe(0);
+    // Preview and Publish are visibly unavailable until their phase-4 tasks.
+    await expect(editor.locator(".article-editor-preview")).toBeDisabled();
+    await expect(editor.locator(".article-editor-publish-primary")).toBeDisabled();
     // Back returns to the list.
     await editor.locator(".article-editor-back").click();
     await expect(page.locator(".article-editor")).toHaveCount(0);

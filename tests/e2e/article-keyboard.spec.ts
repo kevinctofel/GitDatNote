@@ -265,7 +265,9 @@ test.describe("article row keyboard contract (task 3.5)", () => {
     // and places focus on the Back control.
     await openEditorViaKeyboard(page, "Space");
     const editor = page.locator(".article-editor");
-    await expect(editor.locator(".article-editor-doc")).toContainText("Beta body text.");
+    await expect(editor.locator(".article-editor-canvas")).toHaveValue(
+      /Beta body text\./,
+    );
     await expect(editor.locator(".article-editor-sha")).toContainText("sha-x");
     await expectFocusOnEditorBack(page);
 
@@ -277,7 +279,9 @@ test.describe("article row keyboard contract (task 3.5)", () => {
 
     // Enter on the primary action opens the article too.
     await openEditorViaKeyboard(page, "Enter");
-    await expect(page.locator(".article-editor-doc")).toContainText("Beta body text.");
+    await expect(page.locator(".article-editor-canvas")).toHaveValue(
+      /Beta body text\./,
+    );
     await expect(page.locator(".article-editor-sha")).toContainText("sha-x");
     await expectFocusOnEditorBack(page);
     await page.keyboard.press("Enter"); // Back
@@ -304,7 +308,9 @@ test.describe("article row keyboard contract (task 3.5)", () => {
     // Enter on the item opens the article through the same handoff.
     await page.keyboard.press("Enter");
     await expect(page.locator(".article-editor")).toBeVisible();
-    await expect(page.locator(".article-editor-doc")).toContainText("Beta body text.");
+    await expect(page.locator(".article-editor-canvas")).toHaveValue(
+      /Beta body text\./,
+    );
     await expect(page.locator(".article-editor-sha")).toContainText("sha-x");
     await expectFocusOnEditorBack(page);
     await page.keyboard.press("Enter"); // Back
@@ -386,7 +392,9 @@ test.describe("article row keyboard contract (task 3.5)", () => {
     // Enter opens the article; focus lands on Back; Enter returns focus to
     // the originating row.
     await openEditorViaKeyboard(page, "Enter");
-    await expect(page.locator(".article-editor-doc")).toContainText("Beta body text.");
+    await expect(page.locator(".article-editor-canvas")).toHaveValue(
+      /Beta body text\./,
+    );
     await expect(page.locator(".article-editor-sha")).toContainText("sha-x");
     await expectFocusOnEditorBack(page);
     await page.keyboard.press("Enter");
@@ -406,7 +414,9 @@ test.describe("article row keyboard contract (task 3.5)", () => {
       .toBe(true);
     await page.keyboard.press("Enter");
     await expect(page.locator(".article-editor")).toBeVisible();
-    await expect(page.locator(".article-editor-doc")).toContainText("Beta body text.");
+    await expect(page.locator(".article-editor-canvas")).toHaveValue(
+      /Beta body text\./,
+    );
     await expectFocusOnEditorBack(page);
     await page.keyboard.press("Enter");
     await expect(page.locator(".article-editor")).toHaveCount(0);

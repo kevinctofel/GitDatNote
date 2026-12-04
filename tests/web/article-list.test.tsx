@@ -17,7 +17,7 @@
  *   containing Edit only (no Delete), enabled whenever a readable
  *   repository is selected (editing is a read, so it needs no CSRF
  *   token); Edit hands the real file content plus the server-returned
- *   blob SHA to the minimal editor entry;
+ *   blob SHA to the editor;
  * - the prominent New Article control (task 3.3) is disabled, with an
  *   accessible reason, unless the session is connected with write
  *   access AND carries a usable CSRF token; a 409 FILE_EXISTS is a
@@ -40,7 +40,7 @@
  * All API data is mocked/local — no network, no SecondBrain.
  */
 import { act } from "react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ApiError } from "../../src/web/api";
 import type { ApiClient, SessionOutcome } from "../../src/web/api";
 import { formatArticleDate } from "../../src/web/articles";
@@ -1385,25 +1385,33 @@ describe("article list — New Article (task 3.3)", () => {
       // The token never appears in the rendered DOM.
       expect(mounted.host.innerHTML).not.toContain(TEST_CSRF);
 
-      // A successful create opens the honest editor on the new file with
-      // the real draft content and the server-returned SHA.
+      // A successful create opens the Task 4.1 editor on the new file:
+      // the canvas shows the body, the title reflects the file, the
+      // status pill is truthful, and nothing claims content is saved.
       const editor = mounted.host.querySelector(".article-editor");
       expect(editor).not.toBeNull();
       expect(
-        editor!.querySelector(".article-editor-doc")?.textContent,
-      ).toBe(expectedContent);
+        editor!.querySelector("textarea.article-editor-canvas")!.value,
+      ).toBe("\n# Fresh Ideas\n");
       expect(
-        editor!.querySelector(".article-editor-sha")?.textContent,
+        editor!.querySelector(".article-editor-title-input")!.value,
+      ).toBe("Fresh Ideas");
+      expect(
+        editor!.querySelector(".article-editor-status-pill")!.textContent,
+      ).toBe("Draft");
+      expect(
+        editor!.querySelector(".article-editor-sha")!.textContent,
       ).toContain("sha-created");
       expect(
-        editor!.querySelector(".article-editor-note")?.textContent,
-      ).toContain("Draft view only");
-      // The form closes and is cleared after success.
+        editor!.querySelector(".article-editor-save-status")!.textContent,
+      ).toContain("Read-only");
+      // The form closes and is cleared after success, and the Task 4.1
+      // layout makes the editor the whole content area: the dashboard
+      // screen header (New Article control and search) is gone while the
+      // editor is open.
       expect(mounted.host.querySelector(".article-new-form")).toBeNull();
-      const newToggle = mounted.host.querySelector(
-        ".article-new-toggle",
-      ) as HTMLButtonElement;
-      expect(newToggle.textContent).toBe("New Article");
+      expect(mounted.host.querySelector(".article-new-toggle")).toBeNull();
+      expect(mounted.host.querySelector(".article-search-input")).toBeNull();
     } finally {
       mounted.unmount();
     }
@@ -1567,7 +1575,9 @@ describe("article list — New Article (task 3.3)", () => {
       const editor = mounted.host.querySelector(".article-editor");
       expect(editor).not.toBeNull();
       expect(
-        editor!.querySelector(".article-editor-note")?.textContent,
+        editor!
+          .querySelector("textarea.article-editor-canvas")!
+          .getAttribute("aria-label"),
       ).toContain("fresh-ideas.md");
     } finally {
       mounted.unmount();
@@ -1773,7 +1783,7 @@ describe("article list — New Article (task 3.3)", () => {
  * Per-article ⋯ menu and Edit (task 3.3, design §5.2, boundaries 4–5).
  *
  * Edit is a read (no CSRF token required) and hands the real file content
- * plus the server-returned blob SHA to the minimal editor entry. Stale
+ * plus the server-returned blob SHA to the editor. Stale
  * responses (a newer selection, a repository switch, or session loss) are
  * never displayed.
  */
@@ -1861,23 +1871,35 @@ describe("article list — per-article menu and Edit (task 3.3)", () => {
       const lastRead = made.calls[made.calls.length - 1];
       expect(lastRead).toEqual({ owner: "octo", repo: "blog", path: "alpha.md" });
 
-      // The editor shows the real loaded content and the server-returned
-      // blob SHA, retained for phase 4.
+      // The editor shows the real loaded content (the body with front
+      // matter parsed away) and the server-returned blob SHA, retained
+      // for phase 4. Preview, Publish, and the toolbar are visible but
+      // truthfully disabled.
       const editor = mounted.host.querySelector(".article-editor");
       expect(editor).not.toBeNull();
       expect(
-        editor!.querySelector(".article-editor-doc")?.textContent,
-      ).toBe(BLOG_FILES["octo/blog/alpha.md"]);
+        editor!.querySelector("textarea.article-editor-canvas")!.value,
+      ).toBe("# Alpha\n\nAlpha body text for excerpt.\n");
       expect(
-        editor!.querySelector(".article-editor-sha")?.textContent,
+        editor!.querySelector(".article-editor-title-input")!.value,
+      ).toBe("Alpha: First Post");
+      expect(
+        editor!.querySelector(".article-editor-status-pill")!.textContent,
+      ).toBe("Draft");
+      expect(
+        editor!.querySelector(".article-editor-sha")!.textContent,
       ).toContain("sha-x");
-      // No Save or Publish control exists in this minimal entry; the note
-      // says exactly that.
-      const note = editor!.querySelector(".article-editor-note");
-      expect(note?.textContent).toContain("Draft view only");
       expect(
-        note?.textContent,
-      ).toContain("saving and publishing arrive in a later update");
+        editor!.querySelector(".article-editor-preview")!.disabled,
+      ).toBe(true);
+      expect(
+        editor!.querySelector(".article-editor-publish-primary")!.disabled,
+      ).toBe(true);
+      expect(
+        Array.from(editor!.querySelectorAll(".article-editor-tool")).every(
+          (button) => (button as HTMLButtonElement).disabled,
+        ),
+      ).toBe(true);
       // Back returns to the list.
       const back = editor!.querySelector<HTMLButtonElement>(
         ".article-editor-back",
@@ -2757,9 +2779,9 @@ describe("article rows — primary action and keyboard contract (task 3.5)", () 
 
       const editor = mounted.host.querySelector(".article-editor");
       expect(editor).not.toBeNull();
-      expect(editor!.querySelector(".article-editor-doc")?.textContent).toBe(
-        BLOG_FILES["octo/blog/alpha.md"],
-      );
+      expect(
+        editor!.querySelector("textarea.article-editor-canvas")!.value,
+      ).toBe("# Alpha\n\nAlpha body text for excerpt.\n");
       expect(editor!.querySelector(".article-editor-sha")?.textContent).toContain("sha-x");
       expect(countCalls(made.calls, "alpha.md")).toBe(alphaReadsBefore + 1);
       // Opening the editor places focus sensibly: on the Back control.
@@ -2781,8 +2803,10 @@ describe("article rows — primary action and keyboard contract (task 3.5)", () 
       await flush();
       const editor2 = mounted.host.querySelector(".article-editor");
       expect(editor2).not.toBeNull();
-      expect(editor2!.querySelector(".article-editor-doc")?.textContent).toBe(
-        BLOG_FILES["octo/blog/beta.md"],
+      expect(
+        editor2!.querySelector("textarea.article-editor-canvas")!.value,
+      ).toBe(
+        "Beta body with **bold** and a [link](https://example.com/a) plus ![image](https://example.com/i.png) text.\n",
       );
       expect(countCalls(made.calls, "beta.md")).toBe(betaReadsBefore + 1);
     } finally {
@@ -2946,9 +2970,9 @@ describe("article rows — primary action and keyboard contract (task 3.5)", () 
       await flush();
       const editor = mounted.host.querySelector(".article-editor");
       expect(editor).not.toBeNull();
-      expect(editor!.querySelector(".article-editor-doc")?.textContent).toBe(
-        READONLY_FILES["octo/readonly/alpha.md"],
-      );
+      expect(
+        editor!.querySelector("textarea.article-editor-canvas")!.value,
+      ).toBe("# Alpha\n\nAlpha body text for excerpt.\n");
       expect(editor!.querySelector(".article-editor-sha")?.textContent).toContain("sha-x");
     } finally {
       mounted.unmount();
@@ -2976,6 +3000,548 @@ describe("article rows — primary action and keyboard contract (task 3.5)", () 
         document.activeElement?.classList.contains("article-row-action"),
       ).toBe(false);
       expect(mounted.host.querySelector(".article-menu")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+/**
+ * Article editor — Task 4.1 layout (design §5.4).
+ *
+ * The editor is the main content experience inside the shell: real file
+ * content and blob SHA handed off by the dashboard, front matter parsed by
+ * the shared module, an honest header (Preview/Publish visibly unavailable
+ * until their tasks land), the approved initial toolbar, and a collapsible
+ * Details/SEO/Options inspector — inline column on desktop, focus-trapped
+ * overlay below 1024px. Layout overflow and theme contrast are asserted in
+ * Playwright against the real styles; these tests pin the DOM contract.
+ */
+describe("article editor — Task 4.1 layout, inspector, and honest controls", () => {
+  // This happy-dom environment exposes no window.localStorage; the component
+  // degrades to viewport defaults without it, so persistence could never be
+  // exercised. Install an in-memory stand-in that the component's
+  // window.localStorage lookups resolve against for the duration of a test.
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() {
+        return store.size;
+      },
+    };
+    Object.defineProperty(window, "localStorage", {
+      value: storage,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  async function focusElement(element: HTMLElement): Promise<void> {
+    await act(async () => {
+      element.focus();
+    });
+  }
+
+  async function pressKey(
+    element: HTMLElement,
+    key: string,
+    shiftKey = false,
+  ): Promise<void> {
+    await act(async () => {
+      element.dispatchEvent(
+        new KeyboardEvent("keydown", { key, shiftKey, bubbles: true }),
+      );
+    });
+    await flush();
+  }
+
+  async function openLoadedBlog(mounted: { host: HTMLElement }): Promise<void> {
+    await openArticles(mounted.host);
+    await selectRepo(mounted.host, "octo", "blog");
+  }
+
+  async function openEditor(host: HTMLElement, title: string): Promise<HTMLElement> {
+    const row = rowFor(host, title);
+    if (row === null) throw new Error(`no row titled ${title}`);
+    const primary = row.querySelector<HTMLButtonElement>(".article-row-action");
+    if (primary === null) throw new Error("row has no primary action");
+    await act(async () => {
+      primary.click();
+    });
+    await flush();
+    const editor = host.querySelector<HTMLElement>(".article-editor");
+    if (editor === null) throw new Error("editor did not render");
+    return editor;
+  }
+
+  function inspectorOf(editor: HTMLElement): HTMLElement {
+    const inspector = editor.querySelector<HTMLElement>(".article-editor-inspector");
+    if (inspector === null) throw new Error("no inspector rendered");
+    return inspector;
+  }
+
+  function inspectorToggle(editor: HTMLElement): HTMLButtonElement {
+    const toggle = editor.querySelector<HTMLButtonElement>(".article-editor-inspector-toggle");
+    if (toggle === null) throw new Error("no inspector toggle rendered");
+    return toggle;
+  }
+
+  function tabOf(editor: HTMLElement, label: string): HTMLButtonElement {
+    const tab = Array.from(editor.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+      (t) => t.textContent?.trim() === label,
+    );
+    if (tab === undefined) throw new Error(`no ${label} tab`);
+    return tab;
+  }
+
+  function panelOf(editor: HTMLElement, label: string): HTMLElement {
+    const panel = Array.from(editor.querySelectorAll<HTMLElement>('[role="tabpanel"]')).find(
+      (p) => p.getAttribute("aria-label") === label,
+    );
+    if (panel === undefined) throw new Error(`no ${label} panel`);
+    return panel;
+  }
+
+  function editorGrid(editor: HTMLElement): HTMLElement {
+    const grid = editor.querySelector<HTMLElement>(".article-editor-grid");
+    if (grid === null) throw new Error("no editor grid rendered");
+    return grid;
+  }
+
+  it("renders a published file with real data and the honest header (desktop)", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+
+      // Task 3.5 focus contract: focus lands on Back when the editor opens.
+      const back = editor.querySelector<HTMLButtonElement>(".article-editor-back");
+      expect(back).not.toBeNull();
+      expect(document.activeElement).toBe(back);
+
+      // Breadcrumb: Articles / title.
+      const crumbs = Array.from(
+        editor.querySelectorAll<HTMLElement>(
+          ".article-editor-crumb, .article-editor-crumb-title",
+        ),
+      ).map((c) => c.textContent ?? "");
+      expect(crumbs).toEqual(["Articles", "Beta: Second Post"]);
+
+      // Truthful status pill from the front matter.
+      const pill = editor.querySelector<HTMLElement>(".article-editor-status-pill");
+      expect(pill).not.toBeNull();
+      expect(pill!.textContent).toBe("Published");
+      expect(pill!.className).toContain("article-editor-status-pill--published");
+
+      // Save-status area is honest: read-only until the save tasks land.
+      const saveStatus = editor.querySelector<HTMLElement>(".article-editor-save-status");
+      expect(saveStatus).not.toBeNull();
+      expect(saveStatus!.getAttribute("role")).toBe("status");
+      expect(saveStatus!.textContent).toContain("Read-only");
+
+      // Title input: labeled, prominent, real value, read-only at this stage.
+      const title = editor.querySelector<HTMLInputElement>(".article-editor-title-input");
+      expect(title).not.toBeNull();
+      expect(title!.value).toBe("Beta: Second Post");
+      expect(title!.readOnly).toBe(true);
+      const label = editor.querySelector<HTMLLabelElement>(`.article-editor-title-label`);
+      expect(label).not.toBeNull();
+      expect(label!.getAttribute("for")).toBe(title!.id);
+
+      // Canvas: the actual file body (front matter stripped), read-only.
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      expect(canvas).not.toBeNull();
+      expect(canvas!.value).toBe(
+        "Beta body with **bold** and a [link](https://example.com/a) plus ![image](https://example.com/i.png) text.\n",
+      );
+      expect(canvas!.readOnly).toBe(true);
+      expect(canvas!.getAttribute("aria-label")).toContain("beta.md");
+
+      // The blob SHA is retained and displayed for the later save work.
+      const sha = editor.querySelector<HTMLElement>(".article-editor-sha");
+      expect(sha).not.toBeNull();
+      expect(sha!.textContent).toContain("sha-x");
+      expect(sha!.textContent).toContain("retained");
+
+      // Dashboard chrome is gone: the editor is the main content experience.
+      expect(mounted.host.querySelector(".article-search-input")).toBeNull();
+      expect(mounted.host.querySelector(".article-menu-toggle")).toBeNull();
+      expect(mounted.host.querySelector(".article-row")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a draft file shows the Draft pill, and the canvas holds the body from the shared front-matter parse", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+
+      const pill = editor.querySelector<HTMLElement>(".article-editor-status-pill");
+      expect(pill).not.toBeNull();
+      expect(pill!.textContent).toBe("Draft");
+      expect(pill!.className).toContain("article-editor-status-pill--draft");
+
+      const title = editor.querySelector<HTMLInputElement>(".article-editor-title-input");
+      expect(title!.value).toBe("Alpha: First Post");
+
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      expect(canvas!.value).toBe("# Alpha\n\nAlpha body text for excerpt.\n");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a file without a title falls back to the file name in the breadcrumb and title input", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "no-title");
+
+      const crumbTitle = editor.querySelector<HTMLElement>(".article-editor-crumb-title");
+      expect(crumbTitle).not.toBeNull();
+      expect(crumbTitle!.textContent).toBe("no-title");
+
+      const title = editor.querySelector<HTMLInputElement>(".article-editor-title-input");
+      expect(title!.value).toBe("no-title");
+
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      expect(canvas!.value).toBe("Body of a post with no front-matter title.\n");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Preview, split Publish, and the initial four-tool toolbar are visibly unavailable with user-facing explanations", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+
+      // Preview (task 4.2) is a real, disabled control with an explanation.
+      const preview = editor.querySelector<HTMLButtonElement>(".article-editor-preview");
+      expect(preview).not.toBeNull();
+      expect(preview!.disabled).toBe(true);
+      expect(preview!.getAttribute("title")).toBe("Preview arrives in a later update.");
+
+      // Split Publish: primary + chevron, both disabled with explanations.
+      const publish = editor.querySelector<HTMLButtonElement>(".article-editor-publish-primary");
+      const caret = editor.querySelector<HTMLButtonElement>(".article-editor-publish-caret");
+      expect(publish).not.toBeNull();
+      expect(caret).not.toBeNull();
+      expect(publish!.disabled).toBe(true);
+      expect(caret!.disabled).toBe(true);
+      expect(publish!.getAttribute("title")).toContain("later update");
+      expect(caret!.getAttribute("title")).toContain("later update");
+      expect(caret!.getAttribute("aria-label")).not.toBeNull();
+
+      // Exactly the approved initial toolbar: Bold, Italic, Insert Link,
+      // Insert Image — all visibly unavailable (no deferred full toolbar).
+      const toolbar = editor.querySelector<HTMLElement>(".article-editor-toolbar");
+      expect(toolbar).not.toBeNull();
+      expect(toolbar!.getAttribute("role")).toBe("toolbar");
+      const tools = Array.from(toolbar!.querySelectorAll<HTMLButtonElement>("button"));
+      expect(tools.map((t) => t.textContent?.trim())).toEqual([
+        "Bold",
+        "Italic",
+        "Insert Link",
+        "Insert Image",
+      ]);
+      for (const tool of tools) {
+        expect(tool.disabled).toBe(true);
+        expect(tool.getAttribute("title")).not.toBeNull();
+      }
+      expect(
+        tools[3].getAttribute("title"),
+      ).toContain("later phase"); // image insertion depends on Phase 6
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("inspector tabs switch Details/SEO/Options, and only the active panel is visible", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+      const inspector = inspectorOf(editor);
+
+      // The inspector is a labeled region on desktop.
+      expect(inspector.getAttribute("role")).toBe("complementary");
+      expect(inspector.getAttribute("aria-label")).toBe("Article inspector");
+      expect(inspector.hasAttribute("hidden")).toBe(false);
+
+      // Details is selected by default; SEO/Options panels are hidden.
+      expect(tabOf(editor, "Details").getAttribute("aria-selected")).toBe("true");
+      expect(tabOf(editor, "SEO").getAttribute("aria-selected")).toBe("false");
+      expect(tabOf(editor, "Options").getAttribute("aria-selected")).toBe("false");
+      expect(panelOf(editor, "Details").hasAttribute("hidden")).toBe(false);
+      expect(panelOf(editor, "SEO").hasAttribute("hidden")).toBe(true);
+      expect(panelOf(editor, "Options").hasAttribute("hidden")).toBe(true);
+
+      // Each placeholder is clearly labeled structural.
+      expect(panelOf(editor, "Details").textContent).toContain("later update");
+      expect(panelOf(editor, "SEO").textContent).toContain("later update");
+      expect(panelOf(editor, "Options").textContent).toContain("later update");
+
+      // Tabs are wired to their panels and switching is truthful.
+      expect(tabOf(editor, "SEO").getAttribute("aria-controls")).toBe(
+        panelOf(editor, "SEO").id,
+      );
+      await act(async () => {
+        tabOf(editor, "SEO").click();
+      });
+      await flush();
+      expect(tabOf(editor, "SEO").getAttribute("aria-selected")).toBe("true");
+      expect(tabOf(editor, "Details").getAttribute("aria-selected")).toBe("false");
+      expect(panelOf(editor, "SEO").hasAttribute("hidden")).toBe(false);
+      expect(panelOf(editor, "Details").hasAttribute("hidden")).toBe(true);
+
+      await act(async () => {
+        tabOf(editor, "Options").click();
+      });
+      await flush();
+      expect(panelOf(editor, "Options").hasAttribute("hidden")).toBe(false);
+      expect(panelOf(editor, "SEO").hasAttribute("hidden")).toBe(true);
+
+      await act(async () => {
+        tabOf(editor, "Details").click();
+      });
+      await flush();
+      expect(panelOf(editor, "Details").hasAttribute("hidden")).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("on desktop, collapsing the inspector expands the writing area and the choice is remembered", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+      const inspector = inspectorOf(editor);
+      const toggle = inspectorToggle(editor);
+      const grid = editorGrid(editor);
+
+      // Desktop starts open; the writing grid is the uncollapsed variant.
+      expect(inspector.hasAttribute("hidden")).toBe(false);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(toggle.textContent).toBe("Hide inspector");
+      expect(toggle.getAttribute("aria-controls")).toBe(inspector.id);
+      expect(grid.className).toBe("article-editor-grid");
+
+      // Collapse: the grid collapses and the inspector leaves the tab order.
+      await act(async () => {
+        toggle.click();
+      });
+      await flush();
+      expect(grid.className).toBe("article-editor-grid article-editor-grid--collapsed");
+      expect(inspector.hasAttribute("hidden")).toBe(true);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(toggle.textContent).toBe("Show inspector");
+      expect(window.localStorage.getItem("gitdatnote.editor.inspector.v1")).toBe("closed");
+
+      // The remembered closed state wins on the next editor open (desktop).
+    } finally {
+      mounted.unmount();
+    }
+
+    const fresh = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted2 = await renderApp(fresh.client);
+    try {
+      await openLoadedBlog(mounted2);
+      const editor = await openEditor(mounted2.host, "Alpha: First Post");
+      const inspector = inspectorOf(editor);
+      const toggle = inspectorToggle(editor);
+      expect(inspector.hasAttribute("hidden")).toBe(true);
+      expect(toggle.textContent).toBe("Show inspector");
+      expect(editorGrid(editor).className).toBe(
+        "article-editor-grid article-editor-grid--collapsed",
+      );
+    } finally {
+      mounted2.unmount();
+    }
+  });
+
+  it("below 1024px the inspector is a focus-trapped overlay with Escape/Close dismissal and focus return", async () => {
+    // Select the repository at desktop width (the repository select lives in
+    // the drawer below 1024px), open the editor, then cross the breakpoint:
+    // the open inspector must re-render as a modal overlay with focus inside.
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+      const inspector = inspectorOf(editor);
+      const toggle = inspectorToggle(editor);
+      const close = inspector.querySelector<HTMLButtonElement>(
+        ".article-editor-inspector-close",
+      );
+      const optionsTab = tabOf(editor, "Options");
+      if (close === null) throw new Error("no Close control");
+
+      // Desktop: inline inspector, open.
+      expect(inspector.hasAttribute("hidden")).toBe(false);
+      expect(inspector.getAttribute("role")).toBe("complementary");
+
+      // Cross the breakpoint: the inspector becomes a modal overlay and
+      // focus moves inside it (first focusable: Close).
+      await act(async () => {
+        window.innerWidth = 768;
+        window.dispatchEvent(new Event("resize"));
+      });
+      await flush();
+      expect(inspector.hasAttribute("hidden")).toBe(false);
+      expect(inspector.getAttribute("role")).toBe("dialog");
+      expect(inspector.getAttribute("aria-modal")).toBe("true");
+      expect(document.activeElement).toBe(close);
+
+      // Tab containment: Tab on the last focusable wraps to the first.
+      await focusElement(optionsTab);
+      await pressKey(optionsTab, "Tab");
+      expect(document.activeElement).toBe(close);
+
+      // Shift+Tab on the first focusable wraps to the last.
+      await pressKey(close, "Tab", true);
+      expect(document.activeElement).toBe(optionsTab);
+
+      // Escape dismisses and returns focus to the trigger.
+      await pressKey(close, "Escape");
+      expect(inspector.hasAttribute("hidden")).toBe(true);
+      expect(document.activeElement).toBe(toggle);
+      expect(window.localStorage.getItem("gitdatnote.editor.inspector.v1")).toBe("closed");
+
+      // The Close control dismisses and returns focus the same way.
+      await act(async () => {
+        toggle.click();
+      });
+      await flush();
+      expect(inspector.hasAttribute("hidden")).toBe(false);
+      await act(async () => {
+        close.click();
+      });
+      await flush();
+      expect(inspector.hasAttribute("hidden")).toBe(true);
+      expect(document.activeElement).toBe(toggle);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a closed inspector keeps its controls out of the tab order at every width", async () => {
+    // Close the inspector at desktop, then verify the closed state holds on
+    // mobile (where the repository select would otherwise be drawer-only):
+    // the hidden region removes every inspector control from the tab order.
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+      const inspector = inspectorOf(editor);
+      const toggle = inspectorToggle(editor);
+
+      await act(async () => {
+        toggle.click();
+      });
+      await flush();
+      expect(inspector.hasAttribute("hidden")).toBe(true);
+
+      await act(async () => {
+        window.innerWidth = 320;
+        window.dispatchEvent(new Event("resize"));
+      });
+      await flush();
+      // Mobile: still closed, grid collapsed, focus outside the inspector.
+      expect(inspector.hasAttribute("hidden")).toBe(true);
+      expect(inspector.contains(document.activeElement)).toBe(false);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(editorGrid(editor).className).toBe(
+        "article-editor-grid article-editor-grid--collapsed",
+      );
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("switching repositories while the editor is open drops the old content and shows the new repository", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG, JOURNAL], files: { ...BLOG_FILES, ...JOURNAL_FILES } });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      await openEditor(mounted.host, "Beta: Second Post");
+
+      // Switching repositories must never keep showing the old file: the
+      // handoff article no longer matches the selected repository, so the
+      // dashboard returns (loading, then the new repository's rows).
+      await selectRepo(mounted.host, "octo", "journal");
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      for (let i = 0; i < 20; i += 1) {
+        if (mounted.host.querySelectorAll(".article-row").length > 0) break;
+        await flush();
+      }
+      expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+
+      // Opening the new repository's file hands off its own content and SHA.
+      const editor = await openEditor(mounted.host, "Journal One");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      expect(canvas!.value).toBe("Journal one body.\n");
+      const crumbs = Array.from(
+        editor.querySelectorAll<HTMLElement>(
+          ".article-editor-crumb, .article-editor-crumb-title",
+        ),
+      ).map((c) => c.textContent ?? "");
+      expect(crumbs).toEqual(["Articles", "Journal One"]);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Back from the Task 4.1 editor restores the list and the originating row focus", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+      const back = editor.querySelector<HTMLButtonElement>(".article-editor-back");
+      expect(back).not.toBeNull();
+
+      await act(async () => {
+        back!.click();
+      });
+      await flush();
+
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(rowTitles(mounted.host)).toHaveLength(4);
+      const row = rowFor(mounted.host, "Beta: Second Post");
+      if (row === null) throw new Error("beta row missing after Back");
+      const primary = row.querySelector<HTMLButtonElement>(".article-row-action");
+      expect(document.activeElement).toBe(primary);
     } finally {
       mounted.unmount();
     }

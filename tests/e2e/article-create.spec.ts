@@ -230,14 +230,19 @@ draft: true
     const dateValue = await form.locator('input[type="date"]').inputValue();
     await form.locator(".article-new-form-submit").click();
 
-    // The minimal editor entry opens on the new file (only a 201 gets here).
+    // The Task 4.1 editor opens on the new file (only a 201 gets here).
     const editor = page.locator(".article-editor");
     await expect(editor).toBeVisible();
-    await expect(editor.locator(".article-editor-doc")).toContainText("# Fresh Ideas");
+    // The canvas shows the real body of the freshly created file.
+    await expect(editor.locator(".article-editor-canvas")).toHaveValue(
+      /# Fresh Ideas/,
+    );
     // The server-returned blob SHA is handed to (and retained by) the editor.
     await expect(editor.locator(".article-editor-sha")).toContainText(NEW_SHA);
-    // The form is closed after success.
+    // The form is closed after success and the dashboard screen header is
+    // hidden while the editor is open.
     await expect(page.locator(".article-new-form")).toHaveCount(0);
+    expect(await page.locator(".article-new-toggle").count()).toBe(0);
 
     // Exactly one POST, to the exact server path, with the CSRF header and
     // never the token in the URL.
