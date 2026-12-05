@@ -524,7 +524,11 @@ function EditorView({
           <span className="article-editor-crumb-sep" aria-hidden="true">
             /
           </span>
-          <h1 className="article-editor-crumb-title" title={displayTitle}>
+          <h1
+            id="article-editor-heading"
+            className="article-editor-crumb-title"
+            title={displayTitle}
+          >
             {displayTitle}
           </h1>
         </nav>
@@ -1238,7 +1242,13 @@ export function ArticleList({ client, session }: ArticleListProps) {
   return (
     <section
       className="screen"
-      aria-labelledby="screen-articles-heading"
+      aria-labelledby={
+        // The region's labelled heading must be one that is rendered: while
+        // the editor is open the dashboard header (and its Articles h1) is
+        // not rendered at all, so the region points at the editor's visible
+        // h1 instead — it always references a heading that exists.
+        editor === null ? "screen-articles-heading" : "article-editor-heading"
+      }
       aria-busy={showingSkeleton}
     >
       {editor === null && (

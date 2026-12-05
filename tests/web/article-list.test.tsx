@@ -3546,4 +3546,57 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
       mounted.unmount();
     }
   });
+
+  it("keeps the Articles region labelled by a heading that exists: dashboard, editor open, and after Back", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      const region = () => mounted.host.querySelector(".screen");
+      await openLoadedBlog(mounted);
+
+      // Dashboard: the region is labelled by the visible Articles h1.
+      expect(region()?.getAttribute("aria-labelledby")).toBe(
+        "screen-articles-heading",
+      );
+      const dashboardHeading = document.getElementById(
+        "screen-articles-heading",
+      );
+      expect(dashboardHeading).not.toBeNull();
+      expect(dashboardHeading!.tagName).toBe("H1");
+      expect(dashboardHeading!.textContent).toBe("Articles");
+
+      // Editor open: the dashboard header (and its Articles h1) is no
+      // longer rendered, so the region must point at the editor's visible
+      // h1 — a heading that exists in the rendered editor.
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+      expect(region()?.getAttribute("aria-labelledby")).toBe(
+        "article-editor-heading",
+      );
+      expect(document.getElementById("screen-articles-heading")).toBeNull();
+      const editorHeading = document.getElementById("article-editor-heading");
+      expect(editorHeading).not.toBeNull();
+      expect(editorHeading!.tagName).toBe("H1");
+      expect(editorHeading!.textContent).toBe("Beta: Second Post");
+      expect(editor.contains(editorHeading!)).toBe(true);
+
+      // Back: the region returns to the dashboard Articles h1.
+      const back = editor.querySelector<HTMLButtonElement>(
+        ".article-editor-back",
+      );
+      expect(back).not.toBeNull();
+      await act(async () => {
+        back!.click();
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(region()?.getAttribute("aria-labelledby")).toBe(
+        "screen-articles-heading",
+      );
+      expect(document.getElementById("screen-articles-heading")).not.toBeNull();
+      expect(document.getElementById("article-editor-heading")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
 });

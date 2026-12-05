@@ -646,7 +646,7 @@
   gap: var(--space-1);
   min-width: 0;
   font-size: var(--text-sm);
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
 }
 
 .article-editor-crumb-title {
@@ -792,7 +792,7 @@
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
 }
 
 /* Read-only during the layout stage (task 4.5 makes it editable). */
@@ -990,7 +990,7 @@
 .article-editor-sha {
   margin: 0;
   font-size: var(--text-xs);
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-family: var(--font-mono);
   word-break: break-all;
 }

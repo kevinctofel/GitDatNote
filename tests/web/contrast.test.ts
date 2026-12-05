@@ -820,3 +820,96 @@ describe("New Article / Create draft button pairings (task 3.3 regression)", () 
     },
   );
 });
+
+/**
+ * Review/task-4.1 regression guard — editor visible text pairings.
+ *
+ * The review found the editor's breadcrumb text, Title field label, and
+ * blob-SHA text declared with `--text-tertiary`. None of those elements
+ * paints a local background — the editor header, the writing column, and
+ * the status line all sit on the app surface the body rule in index.css
+ * paints (`--surface-app`). On that surface `--text-tertiary` measures
+ * below 4.5:1 in light mode, so the declarations move to the approved
+ * `--text-secondary` body-text token, which clears 4.5:1 on `--surface-app`
+ * in every palette × mode combination.
+ *
+ * This guard parses the ACTUAL article-list.css declarations (not token
+ * values in isolation) and verifies, in every palette × mode:
+ *  - breadcrumb text, Title label, and blob-SHA text: declared
+ *    `--text-secondary`, no local background, and >= 4.5:1 resolved
+ *    against `--surface-app`;
+ *  - the truthful disabled-control styling is unchanged: Preview and
+ *    Publish stay muted `--text-tertiary` on `--surface-sunken` with
+ *    `cursor: not-allowed` (disabled text is exempt from the normal-text
+ *    floor and must keep reading as unavailable), and the Details
+ *    inspector toggle stays an ENABLED control (`--text-secondary`,
+ *    `cursor: pointer`).
+ *
+ * The computed pairings in a real (mocked) browser are additionally
+ * verified by the Playwright flow in tests/e2e/article-list.spec.ts
+ * ("editor visible text computed pairings (review/task-4.1)").
+ */
+describe("Editor visible text pairings (review/task-4.1 regression)", () => {
+  const CRUMBS_RULE = articleRule("\\.article-editor-crumbs");
+  const TITLE_LABEL_RULE = articleRule("\\.article-editor-title-label");
+  const SHA_RULE = articleRule("\\.article-editor-sha");
+  const PREVIEW_PUBLISH_RULE = articleRule(
+    "\\.article-editor-preview,\\s*\\.article-editor-publish-primary,\\s*\\.article-editor-publish-caret",
+  );
+  const INSPECTOR_TOGGLE_RULE = articleRule(
+    "\\.article-editor-inspector-toggle",
+  );
+
+  const VISIBLE_TEXT_RULES = [
+    ["breadcrumb text", CRUMBS_RULE],
+    ["Title label", TITLE_LABEL_RULE],
+    ["blob-SHA text", SHA_RULE],
+  ] as const;
+
+  it("visible editor text declares --text-secondary and paints no local background", () => {
+    for (const [name, rule] of VISIBLE_TEXT_RULES) {
+      expect(requireDecl(rule, "color"), `${name} color`).toBe(
+        "var(--text-secondary)",
+      );
+      expect(
+        "background" in rule,
+        `${name} must sit on the app surface, not a local background`,
+      ).toBe(false);
+    }
+  });
+
+  it("disabled controls keep the truthful muted --text-tertiary styling; the inspector toggle stays enabled", () => {
+    // Preview and Publish are unavailable until their tasks: muted label
+    // on a muted fill with not-allowed — never styled like an active
+    // button, never brightened into a claim of availability.
+    expect(requireDecl(PREVIEW_PUBLISH_RULE, "color")).toBe(
+      "var(--text-tertiary)",
+    );
+    expect(requireDecl(PREVIEW_PUBLISH_RULE, "background")).toBe(
+      "var(--surface-sunken)",
+    );
+    expect(requireDecl(PREVIEW_PUBLISH_RULE, "cursor")).toBe("not-allowed");
+    // The Details inspector toggle is a working control and keeps its
+    // enabled styling (no local surface — it sits on the panel/app surface).
+    expect(requireDecl(INSPECTOR_TOGGLE_RULE, "color")).toBe(
+      "var(--text-secondary)",
+    );
+    expect(requireDecl(INSPECTOR_TOGGLE_RULE, "background")).toBe("none");
+    expect(requireDecl(INSPECTOR_TOGGLE_RULE, "cursor")).toBe("pointer");
+  });
+
+  it.each(PALETTES.flatMap((palette) => MODES.map((mode) => ({ palette, mode }))))(
+    "visible editor text on --surface-app clears 4.5:1 for $palette/$mode",
+    ({ palette, mode }) => {
+      const tokens = tokenMapFor(palette, mode);
+      const surfaceApp = resolveColor("--surface-app", tokens);
+      for (const [name, rule] of VISIBLE_TEXT_RULES) {
+        const fg = resolveColor(tokenOf(requireDecl(rule, "color")), tokens);
+        expect(
+          contrastRatio(fg, surfaceApp),
+          `${palette}/${mode}: ${name} ${fg} on app surface ${surfaceApp}`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    },
+  );
+});

@@ -371,4 +371,110 @@ test.describe("article list", () => {
     expect(await page.locator(".article-row").count()).toBe(0);
     expect(contentRequests).toEqual([]);
   });
+
+  test("editor visible text computed pairings (review/task-4.1)", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await routeConnectedFixtures(page);
+    await openArticlesAndSelectBlog(page);
+
+    // Open the editor on the default (newest) row so the breadcrumb,
+    // Title label, and blob-SHA text are all rendered.
+    await page.locator(".article-menu-toggle").first().click();
+    await page.locator(".article-menu-item").first().click();
+    const editor = page.locator(".article-editor");
+    await expect(editor).toBeVisible();
+    await expect(editor.locator(".article-editor-sha")).toContainText("sha-x");
+
+    // Read the ACTUAL computed styles in this browser: each element's
+    // computed color plus the background of the first painted ancestor
+    // (these elements declare no local background, so the surface they
+    // sit on is whatever the body paints — `--surface-app`). The WCAG
+    // contrast is computed from the computed values, not from the token
+    // definitions, so a regression in either declaration fails here.
+    const readPairings = () =>
+      page.evaluate(() => {
+        const toRgba = (v: string): [number, number, number, number] => {
+          const m = v.match(/rgba?\(([^)]+)\)/);
+          if (!m) throw new Error(`unparseable color: ${v}`);
+          const parts = m[1].split(",").map((p) => p.trim());
+          return [
+            Number(parts[0]),
+            Number(parts[1]),
+            Number(parts[2]),
+            parts.length > 3 ? Number(parts[3]) : 1,
+          ];
+        };
+        const relLum = ([r, g, b]: number[]) => {
+          const lin = (c: number) => {
+            const s = c / 255;
+            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        };
+        const ratio = (
+          fg: [number, number, number, number],
+          bg: [number, number, number, number],
+        ) => {
+          // Composite the foreground's single alpha over the background.
+          const a = fg[3];
+          const comp: [number, number, number] = [0, 1, 2].map((i) => {
+            return bg[i] * (1 - a) + fg[i] * a;
+          }) as [number, number, number];
+          const l1 = relLum(comp);
+          const l2 = relLum(bg);
+          const hi = Math.max(l1, l2);
+          const lo = Math.min(l1, l2);
+          return (hi + 0.05) / (lo + 0.05);
+        };
+        const paintedBg = (el: Element) => {
+          let node: Element | null = el;
+          while (node) {
+            const [r, g, b, a] = toRgba(getComputedStyle(node).backgroundColor);
+            if (a > 0) {
+              return {
+                color: `rgba(${r}, ${g}, ${b}, ${a})`,
+                rgb: [r, g, b, a] as [number, number, number, number],
+                on: node,
+              };
+            }
+            node = node.parentElement;
+          }
+          throw new Error("no painted ancestor background found");
+        };
+        const selectors = [
+          ".article-editor-crumb",
+          ".article-editor-title-label",
+          ".article-editor-sha",
+        ];
+        return selectors.map((sel) => {
+          const el = document.querySelector(sel);
+          if (!el) throw new Error(`missing element for ${sel}`);
+          const fg = toRgba(getComputedStyle(el).color);
+          const bg = paintedBg(el);
+          return {
+            sel,
+            fgCss: getComputedStyle(el).color,
+            bgCss: bg.color,
+            paintedBy: bg.on.tagName.toLowerCase(),
+            ratio: ratio(fg, bg.rgb),
+          };
+        });
+      });
+
+    // Explicit Light and explicit Dark (data-theme on :root) — the System
+    // option follows prefers-color-scheme, which the test environment
+    // does not control.
+    for (const theme of ["light", "dark"] as const) {
+      await page.evaluate(
+        (t) => document.documentElement.setAttribute("data-theme", t),
+        theme,
+      );
+      for (const p of await readPairings()) {
+        expect(
+          p.ratio,
+          `${theme}: ${p.sel} computed ${p.fgCss} on ${p.bgCss} painted by <${p.paintedBy}> (ratio ${p.ratio.toFixed(3)})`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
 });
