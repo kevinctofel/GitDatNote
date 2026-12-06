@@ -984,6 +984,18 @@
     box-shadow: -8px 0 32px rgba(0, 0, 0, 0.28);
     overflow-y: auto;
   }
+
+  /* Modal backdrop for the overlay dialog: full viewport, between the
+   * shell (z <= 50) and the panel (z 100), absorbing pointer events that
+   * would otherwise reach the editor or shell behind the dialog. The veil
+   * reuses the approved drawer-backdrop pairing (sunken surface at 60%). */
+  .article-editor-inspector-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 99;
+    background: var(--surface-sunken);
+    opacity: 0.6;
+  }
 }
 
 /* Retained blob SHA (design §5.3 handoff) — informational only. */

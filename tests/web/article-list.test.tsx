@@ -3451,6 +3451,77 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
     }
   });
 
+  it("below 1024px the open inspector is a true modal: backdrop, inert background, and full restore after dismissal", async () => {
+    window.innerWidth = 1024;
+    const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+      const inspector = inspectorOf(editor);
+      const toggle = inspectorToggle(editor);
+      const close = inspector.querySelector<HTMLButtonElement>(
+        ".article-editor-inspector-close",
+      );
+      const back = editor.querySelector<HTMLButtonElement>(".article-editor-back");
+      const header = editor.querySelector<HTMLElement>(".article-editor-header");
+      const main = editor.querySelector<HTMLElement>(".article-editor-main");
+      if (close === null || back === null || header === null || main === null) {
+        throw new Error("editor controls missing");
+      }
+
+      await act(async () => {
+        window.innerWidth = 768;
+        window.dispatchEvent(new Event("resize"));
+      });
+      await flush();
+
+      // Modal overlay: dialog semantics, focus inside, and a full-viewport
+      // backdrop rendered between the shell and the panel.
+      expect(inspector.getAttribute("role")).toBe("dialog");
+      expect(inspector.getAttribute("aria-modal")).toBe("true");
+      expect(inspector.hasAttribute("inert")).toBe(false);
+      expect(document.activeElement).toBe(close);
+      const backdrop = mounted.host.querySelector<HTMLElement>(
+        ".article-editor-inspector-backdrop",
+      );
+      expect(backdrop).not.toBeNull();
+      expect(backdrop!.getAttribute("aria-hidden")).toBe("true");
+
+      // The background is inert: the editor header and writing column, and
+      // the tablet shell rail, leave the tab order and accessibility tree
+      // while the dialog is open.
+      expect(header.hasAttribute("inert")).toBe(true);
+      expect(main.hasAttribute("inert")).toBe(true);
+      const rail = mounted.host.querySelector<HTMLElement>(".shell-rail");
+      expect(rail).not.toBeNull();
+      expect(rail!.hasAttribute("inert")).toBe(true);
+
+      // Escape dismisses; focus returns to the trigger.
+      await pressKey(close, "Escape");
+      expect(inspector.hasAttribute("hidden")).toBe(true);
+      expect(document.activeElement).toBe(toggle);
+
+      // Inertness is lifted: background controls are available again.
+      expect(header.hasAttribute("inert")).toBe(false);
+      expect(main.hasAttribute("inert")).toBe(false);
+      expect(rail!.hasAttribute("inert")).toBe(false);
+      expect(
+        mounted.host.querySelector(".article-editor-inspector-backdrop"),
+      ).toBeNull();
+
+      // Normal interaction after dismissal: Back reaches the dashboard.
+      await act(async () => {
+        back.click();
+      });
+      await flush();
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(rowTitles(mounted.host)).toHaveLength(4);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
   it("a closed inspector keeps its controls out of the tab order at every width", async () => {
     // Close the inspector at desktop, then verify the closed state holds on
     // mobile (where the repository select would otherwise be drawer-only):

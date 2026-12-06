@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 /**
  * Article list E2E (design-gitdatnote-ui task 3.1) against the real Vite dev
@@ -475,6 +475,142 @@ test.describe("article list", () => {
           `${theme}: ${p.sel} computed ${p.fgCss} on ${p.bgCss} painted by <${p.paintedBy}> (ratio ${p.ratio.toFixed(3)})`,
         ).toBeGreaterThanOrEqual(4.5);
       }
+    }
+  });
+
+  test("sub-1024px inspector overlay is a true modal: backdrop, inert background, focus return, and full restore after dismissal", async ({ page }) => {
+    const targets: Array<{ width: number; height: number; label: string }> = [
+      { width: 768, height: 1024, label: "tablet" },
+      { width: 375, height: 812, label: "mobile" },
+    ];
+    for (const { width, height, label } of targets) {
+      // Start on desktop with the inspector open, then drop below 1024: the
+      // open inline inspector becomes the modal overlay.
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await routeConnectedFixtures(page);
+      await openArticlesAndSelectBlog(page);
+      // Start each iteration from the viewport default (inspector open at
+      // ≥1024px): the remembered setting a previous iteration persisted in
+      // this same browser context must not carry over.
+      await page.evaluate(() => {
+        window.localStorage.removeItem("gitdatnote.editor.inspector.v1");
+      });
+      await page.locator(".article-menu-toggle").first().click();
+      await page.locator(".article-menu-item").first().click();
+      const editor = page.locator(".article-editor");
+      await expect(editor).toBeVisible();
+
+      await page.setViewportSize({ width, height });
+      const inspector = page.locator(".article-editor-inspector");
+      await expect(inspector).toBeVisible();
+      await expect(inspector).toHaveAttribute("role", "dialog");
+      await expect(inspector).toHaveAttribute("aria-modal", "true");
+
+      // Full-viewport backdrop between the shell and the panel.
+      const backdrop = page.locator(".article-editor-inspector-backdrop");
+      await expect(backdrop).toBeVisible();
+      expect(await backdrop.boundingBox()).toEqual({ x: 0, y: 0, width, height });
+
+      // Pointer guard: the backdrop (z 99) paints above the shell (z <= 50)
+      // and the editor, so a click anywhere outside the panel is delivered
+      // to the backdrop and cannot reach the controls behind it.
+      const panelBox = await inspector.boundingBox();
+      if (panelBox === null) throw new Error("inspector panel has no box");
+      const clickOverBackdrop = async (target: Locator) => {
+        const box = await target.boundingBox();
+        if (box === null) throw new Error(`${target} has no box`);
+        // Click the target's visible left edge: inside the target's box but
+        // clear of the panel, where the backdrop is the topmost element.
+        const x =
+          box.x + Math.min(8, Math.max(2, panelBox.x - box.x - 2));
+        const y = box.y + box.height / 2;
+        const top = await page.evaluate(([px, py]) => {
+          const el = document.elementFromPoint(px, py);
+          return el ? el.className : null;
+        }, [x, y]);
+        expect(
+          top,
+          `topmost element at the backdrop point over the target is "${top}"`,
+        ).toContain("article-editor-inspector-backdrop");
+        await page.mouse.click(x, y);
+      };
+      await clickOverBackdrop(page.locator(".article-editor-back"));
+      if (label === "tablet") {
+        await clickOverBackdrop(
+          page.locator('.shell-rail-item[aria-label="Drafts"]'),
+        );
+      } else {
+        // Mobile has no rail: the menu trigger must sit fully inside the
+        // panel's box, so no pointer event can reach the shell nav trigger
+        // at all while the dialog is open.
+        const menuBox = await page
+          .locator(".shell-topbar .shell-menu-trigger")
+          .boundingBox();
+        if (menuBox === null) throw new Error("mobile menu trigger has no box");
+        expect(
+          panelBox.x <= menuBox.x &&
+            menuBox.x + menuBox.width <=
+              panelBox.x + panelBox.width,
+          "inspector panel must fully cover the mobile menu trigger",
+        ).toBe(true);
+      }
+      // None of those clicks activated anything behind the dialog.
+      await expect(page.locator(".shell-drawer-layer")).toHaveCount(0);
+      await expect(editor).toBeVisible();
+      await expect(inspector).toBeVisible();
+      await expect(page.locator("main h1")).toHaveText("Beta: Second Post");
+
+      // Tab stays inside the dialog across more presses than focusables.
+      for (let i = 0; i < 10; i += 1) {
+        await page.keyboard.press("Tab");
+        const inside = await page.evaluate(() => {
+          const root = document.querySelector(".article-editor-inspector");
+          return root !== null && root.contains(document.activeElement);
+        });
+        expect(inside, `Tab ${i + 1} escaped the dialog`).toBe(true);
+      }
+
+      // Escape dismisses and restores focus to the trigger.
+      await page.keyboard.press("Escape");
+      await expect(inspector).toBeHidden();
+      const toggle = page.locator(".article-editor-inspector-toggle");
+      await expect(toggle).toBeFocused();
+      await expect(toggle).toHaveText("Show inspector");
+
+      // Close (via the Close control) dismisses and restores focus the
+      // same way.
+      await toggle.click();
+      await expect(inspector).toBeVisible();
+      await page.locator(".article-editor-inspector-close").click();
+      await expect(inspector).toBeHidden();
+      await expect(toggle).toBeFocused();
+
+      // After dismissal, normal shell and editor interactions work again.
+      if (label === "tablet") {
+        await page.locator('.shell-rail-item[aria-label="Drafts"]').click();
+        await expect(page.locator("main h1")).toHaveText("Drafts");
+        await page.locator('.shell-rail-item[aria-label="Articles"]').click();
+      } else {
+        await page.locator(".shell-topbar .shell-menu-trigger").click();
+        await expect(page.locator(".shell-drawer-layer")).toBeVisible();
+        await page
+          .locator(".shell-drawer .shell-nav-item", { hasText: "Drafts" })
+          .click();
+        await expect(page.locator("main h1")).toHaveText("Drafts");
+        await page.locator(".shell-topbar .shell-menu-trigger").click();
+        await page
+          .locator(".shell-drawer .shell-nav-item", { hasText: "Articles" })
+          .click();
+      }
+      await expect(page.locator(".article-title").first()).toBeVisible();
+
+      // The editor is interactive again, including its Back control.
+      await page.locator(".article-menu-toggle").first().click();
+      await page.locator(".article-menu-item").first().click();
+      await expect(editor).toBeVisible();
+      await page.locator(".article-editor-back").click();
+      await expect(editor).toHaveCount(0);
+      await expect(page.locator(".article-title").first()).toBeVisible();
     }
   });
 });

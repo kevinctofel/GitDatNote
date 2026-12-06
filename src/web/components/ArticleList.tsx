@@ -448,6 +448,10 @@ function EditorView({
   const backRef = useRef<HTMLButtonElement>(null);
   const inspectorToggleRef = useRef<HTMLButtonElement>(null);
   const inspectorRef = useRef<HTMLElement>(null);
+  // Set when the overlay is dismissed (Escape/Close): the focus return to the
+  // trigger is deferred until the background's inert attributes are removed,
+  // because .focus() calls are silently ignored while an ancestor is inert.
+  const pendingFocusRestoreRef = useRef(false);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => {
     const remembered = readInspectorSetting();
     return remembered !== null ? remembered : window.innerWidth >= 1024;
@@ -470,7 +474,7 @@ function EditorView({
     (open: boolean, focusTrigger: boolean) => {
       setInspectorOpen(open);
       writeInspectorSetting(open);
-      if (!open && focusTrigger) inspectorToggleRef.current?.focus();
+      if (!open && focusTrigger) pendingFocusRestoreRef.current = true;
     },
     [],
   );
@@ -484,6 +488,50 @@ function EditorView({
     const focusables = inspectorFocusables(root);
     (focusables[0] ?? root).focus();
   }, [inspectorOpen, isOverlay]);
+
+  // Overlay mode: while the modal dialog is open, make everything behind it
+  // inert — walking up from the dialog and inerting, at each level, the
+  // siblings that do not contain it (the editor header and writing column,
+  // and the shell rail/top bar). inert keeps those controls out of the tab
+  // order and the accessibility tree and blocks pointer activation of them.
+  // The backdrop is deliberately left non-inert: Chromium skips inert
+  // elements in hit-testing, so an inert backdrop would be transparent to
+  // clicks — it must stay hit-testable to absorb pointer events aimed at
+  // the background.
+  useEffect(() => {
+    const root = inspectorRef.current;
+    if (!inspectorOpen || !isOverlay || root === null || !root.isConnected) {
+      return;
+    }
+    const inerted: HTMLElement[] = [];
+    let level: Element | null = root.parentElement;
+    while (level !== null && level !== document.body) {
+      for (const sibling of Array.from(level.children)) {
+        if (!(sibling instanceof HTMLElement) || sibling.contains(root)) {
+          continue;
+        }
+        if (sibling.classList.contains("article-editor-inspector-backdrop")) {
+          continue;
+        }
+        sibling.setAttribute("inert", "");
+        inerted.push(sibling);
+      }
+      level = level.parentElement;
+    }
+    return () => {
+      for (const element of inerted) {
+        element.removeAttribute("inert");
+      }
+    };
+  }, [inspectorOpen, isOverlay]);
+
+  // Overlay dismissal: return focus to the trigger, running after the inert
+  // cleanup above so the trigger's ancestors are no longer inert.
+  useEffect(() => {
+    if (inspectorOpen || !pendingFocusRestoreRef.current) return;
+    pendingFocusRestoreRef.current = false;
+    inspectorToggleRef.current?.focus();
+  }, [inspectorOpen]);
 
   const onInspectorKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (!isOverlay || !inspectorOpen) return;
@@ -510,6 +558,14 @@ function EditorView({
 
   return (
     <div className="article-editor">
+      {inspectorOpen && isOverlay ? (
+        // Full-viewport modal backdrop: sits between the shell (z <= 50)
+        // and the inspector panel (z 100) and absorbs every pointer event
+        // aimed at the editor or shell behind the open dialog. Dismissal
+        // stays on Escape / Close / the trigger, matching the panel's
+        // existing controls.
+        <div className="article-editor-inspector-backdrop" aria-hidden="true" />
+      ) : null}
       <header className="article-editor-header">
         <button
           type="button"
