@@ -407,6 +407,15 @@ function rowFor(host: HTMLElement, title: string): HTMLElement | null {
   return rows.find((r) => (r.querySelector(".article-title")?.textContent ?? "") === title) ?? null;
 }
 
+/** Write/Preview segmented-control button (task 4.2) by its visible label. */
+function modeButton(scope: HTMLElement, label: string): HTMLButtonElement {
+  const button = Array.from(
+    scope.querySelectorAll<HTMLButtonElement>(".article-editor-mode-button"),
+  ).find((b) => b.textContent?.trim() === label);
+  if (button === undefined) throw new Error(`no "${label}" mode button`);
+  return button;
+}
+
 function makeDisconnectedClient(): ApiClient {
   return {
     getSession: () => Promise.resolve(DISCONNECTED),
@@ -1873,8 +1882,9 @@ describe("article list — per-article menu and Edit (task 3.3)", () => {
 
       // The editor shows the real loaded content (the body with front
       // matter parsed away) and the server-returned blob SHA, retained
-      // for phase 4. Preview, Publish, and the toolbar are visible but
-      // truthfully disabled.
+      // for phase 4. The header Preview control is the working
+      // Write/Preview toggle (task 4.2); Publish and the toolbar remain
+      // visibly disabled until their later tasks.
       const editor = mounted.host.querySelector(".article-editor");
       expect(editor).not.toBeNull();
       expect(
@@ -1889,9 +1899,11 @@ describe("article list — per-article menu and Edit (task 3.3)", () => {
       expect(
         editor!.querySelector(".article-editor-sha")!.textContent,
       ).toContain("sha-x");
-      expect(
-        editor!.querySelector(".article-editor-preview")!.disabled,
-      ).toBe(true);
+      // The header Preview control is now the working Write/Preview
+      // segmented toggle (task 4.2): enabled, with Write the initial mode.
+      expect(modeButton(editor!, "Preview").disabled).toBe(false);
+      expect(modeButton(editor!, "Preview").getAttribute("aria-pressed")).toBe("false");
+      expect(modeButton(editor!, "Write").getAttribute("aria-pressed")).toBe("true");
       expect(
         editor!.querySelector(".article-editor-publish-primary")!.disabled,
       ).toBe(true);
@@ -3011,8 +3023,9 @@ describe("article rows — primary action and keyboard contract (task 3.5)", () 
  *
  * The editor is the main content experience inside the shell: real file
  * content and blob SHA handed off by the dashboard, front matter parsed by
- * the shared module, an honest header (Preview/Publish visibly unavailable
- * until their tasks land), the approved initial toolbar, and a collapsible
+ * the shared module, an honest header (the Preview control is the working
+ * Write/Preview toggle from task 4.2; Publish is visibly disabled until its
+ * task lands), the approved initial toolbar, and a collapsible
  * Details/SEO/Options inspector — inline column on desktop, focus-trapped
  * overlay below 1024px. Layout overflow and theme contrast are asserted in
  * Playwright against the real styles; these tests pin the DOM contract.
@@ -3228,7 +3241,7 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
     }
   });
 
-  it("Preview, split Publish, and the initial four-tool toolbar are visibly unavailable with user-facing explanations", async () => {
+  it("Split Publish and the initial four-tool toolbar are visibly unavailable with user-facing explanations; Preview is the working Write/Preview toggle", async () => {
     window.innerWidth = 1024;
     const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
     const mounted = await renderApp(client);
@@ -3236,11 +3249,11 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
       await openLoadedBlog(mounted);
       const editor = await openEditor(mounted.host, "Beta: Second Post");
 
-      // Preview (task 4.2) is a real, disabled control with an explanation.
-      const preview = editor.querySelector<HTMLButtonElement>(".article-editor-preview");
-      expect(preview).not.toBeNull();
-      expect(preview!.disabled).toBe(true);
-      expect(preview!.getAttribute("title")).toBe("Preview arrives in a later update.");
+      // Preview (task 4.2) is the working Write/Preview segmented toggle:
+      // an enabled button, not a disabled placeholder.
+      expect(modeButton(editor, "Preview").disabled).toBe(false);
+      expect(modeButton(editor, "Write").disabled).toBe(false);
+      expect(modeButton(editor, "Write").getAttribute("aria-pressed")).toBe("true");
 
       // Split Publish: primary + chevron, both disabled with explanations.
       const publish = editor.querySelector<HTMLButtonElement>(".article-editor-publish-primary");
@@ -3670,4 +3683,166 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
       mounted.unmount();
     }
   });
+});
+
+/**
+ * Article editor — Task 4.2 Write/Preview toggle.
+ *
+ * The header's Preview control is a working Write/Preview segmented
+ * toggle. Write shows the read-only source canvas; Preview renders the
+ * same body into a dedicated scoped `.markdown-preview` element via the
+ * `src/web/markdown.ts` pipeline. Toggling never mutates the loaded
+ * content, parsed metadata, or blob SHA. These DOM-contract tests pin the
+ * toggle, the scoped preview element, and the external-link attributes.
+ * The real-browser safe-rendering assertions and the full foundation 2.7
+ * XSS vector set (execution sentinel) run against the actual editor
+ * preview in `tests/e2e/article-editor-preview.spec.ts`, because DOMPurify
+ * only sanitizes in a real browser (not happy-dom).
+ */
+describe("article editor — Task 4.2 Write/Preview toggle and sanitized preview", () => {
+  // Same in-memory localStorage stand-in the 4.1 block installs: this
+  // happy-dom environment exposes no window.localStorage.
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() {
+        return store.size;
+      },
+    };
+    Object.defineProperty(window, "localStorage", {
+      value: storage,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  async function openLoadedBlog(mounted: { host: HTMLElement }): Promise<void> {
+    await openArticles(mounted.host);
+    await selectRepo(mounted.host, "octo", "blog");
+  }
+
+  async function openEditor(host: HTMLElement, title: string): Promise<HTMLElement> {
+    const row = rowFor(host, title);
+    if (row === null) throw new Error(`no row titled ${title}`);
+    const primary = row.querySelector<HTMLButtonElement>(".article-row-action");
+    if (primary === null) throw new Error("row has no primary action");
+    await act(async () => {
+      primary.click();
+    });
+    await flush();
+    const editor = host.querySelector<HTMLElement>(".article-editor");
+    if (editor === null) throw new Error("editor did not render");
+    return editor;
+  }
+
+  function previewPane(editor: HTMLElement): HTMLElement {
+    const pane = editor.querySelector<HTMLElement>(".article-editor-preview");
+    if (pane === null) throw new Error("no preview pane rendered");
+    return pane;
+  }
+
+  async function switchMode(editor: HTMLElement, label: string): Promise<void> {
+    await act(async () => {
+      modeButton(editor, label).click();
+    });
+    await flush();
+  }
+
+  const BETA_BODY =
+    "Beta body with **bold** and a [link](https://example.com/a) plus ![image](https://example.com/i.png) text.\n";
+
+  it("Write shows the read-only canvas; Preview renders the sanitized body into a scoped pane; source, title, and SHA are unchanged", async () => {
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+
+      // Initial mode is Write: the read-only source canvas, no preview pane.
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      expect(canvas).not.toBeNull();
+      expect(canvas!.readOnly).toBe(true);
+      expect(canvas!.value).toBe(BETA_BODY);
+      expect(editor.querySelector(".article-editor-preview")).toBeNull();
+      expect(modeButton(editor, "Write").getAttribute("aria-pressed")).toBe("true");
+      expect(modeButton(editor, "Preview").getAttribute("aria-pressed")).toBe("false");
+
+      const titleBefore =
+        editor.querySelector<HTMLInputElement>(".article-editor-title-input")!.value;
+      const shaBefore = editor.querySelector(".article-editor-sha")!.textContent;
+
+      // Switch to Preview: the same body rendered through the real
+      // sanitized pipeline into a dedicated scoped element.
+      await switchMode(editor, "Preview");
+      const rendered = previewPane(editor).querySelector(".markdown-preview")!;
+      expect(rendered).not.toBeNull();
+      expect(editor.querySelector(".article-editor-canvas")).toBeNull();
+      expect(modeButton(editor, "Write").getAttribute("aria-pressed")).toBe("false");
+      expect(modeButton(editor, "Preview").getAttribute("aria-pressed")).toBe("true");
+
+      // The scoped preview element carries the .markdown-preview pipeline
+      // output. (Safe-content and XSS-vector behavior of the real
+      // sanitizer is asserted in the real browser at
+      // tests/e2e/article-editor-preview.spec.ts.)
+
+      // Toggling never mutates the loaded content, metadata, or blob SHA.
+      expect(
+        editor.querySelector<HTMLInputElement>(".article-editor-title-input")!.value,
+      ).toBe(titleBefore);
+      expect(editor.querySelector(".article-editor-sha")!.textContent).toBe(shaBefore);
+
+      // Back to Write: the canvas returns unchanged.
+      await switchMode(editor, "Write");
+      const backCanvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      expect(backCanvas).not.toBeNull();
+      expect(backCanvas!.value).toBe(BETA_BODY);
+      expect(editor.querySelector(".article-editor-preview")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("relative links stay SPA-routable (no new-tab attributes) while external http(s) links get them", async () => {
+    const files: Record<string, string> = {
+      "octo/blog/links.md": `---
+title: "Links Post"
+date: 2026-04-02
+draft: true
+---
+Internal [home](/home) and [another post](../journal/one) plus [external](https://example.com/ext).
+`,
+    };
+    const made = makeContentClient({ repos: [BLOG], files });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted);
+      const editor = await openEditor(mounted.host, "Links Post");
+      await switchMode(editor, "Preview");
+      const rendered = previewPane(editor).querySelector(".markdown-preview")!;
+
+      const external = rendered.querySelector("a[href='https://example.com/ext']")!;
+      expect(external.getAttribute("target")).toBe("_blank");
+      expect(external.getAttribute("rel")).toBe("noopener noreferrer");
+
+      const internalHome = rendered.querySelector("a[href='/home']")!;
+      expect(internalHome.getAttribute("target")).toBeNull();
+      expect(internalHome.getAttribute("rel")).toBeNull();
+
+      const internalRelative = rendered.querySelector("a[href='../journal/one']")!;
+      expect(internalRelative.getAttribute("target")).toBeNull();
+      expect(internalRelative.getAttribute("rel")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
 });

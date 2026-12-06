@@ -283,8 +283,12 @@ test.describe("article list", () => {
     // The dashboard screen header (New Article, search) is gone while the
     // editor is open — the editor IS the content area.
     expect(await page.locator(".article-new-toggle").count()).toBe(0);
-    // Preview and Publish are visibly unavailable until their phase-4 tasks.
-    await expect(editor.locator(".article-editor-preview")).toBeDisabled();
+    // Preview (task 4.2) is now the working Write/Preview segmented toggle:
+    // the Preview mode button is enabled. Publish is still visibly
+    // unavailable until its later phase-4 task.
+    await expect(
+      editor.getByRole("button", { name: "Preview", exact: true }),
+    ).toBeEnabled();
     await expect(editor.locator(".article-editor-publish-primary")).toBeDisabled();
     // Back returns to the list.
     await editor.locator(".article-editor-back").click();

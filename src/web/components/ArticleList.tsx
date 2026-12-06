@@ -28,6 +28,7 @@ import {
   parseFrontMatter,
 } from "../../shared/frontMatter";
 import { useShellLayout } from "../shell-layout";
+import { MarkdownPreview } from "./MarkdownPreview";
 import { generateSlug } from "../../shared/slug";
 import { validateContentPath } from "../../shared/validate";
 import type { SessionState } from "../types";
@@ -412,22 +413,27 @@ function inspectorFocusables(root: HTMLElement): HTMLElement[] {
 }
 
 /**
- * The Task 4.1 editor layout: the article is the main content experience
- * inside the existing app shell. The header carries Back (task 3.5 focus
- * return preserved), breadcrumb, truthful status pill, the honest
- * save-status line, and the Preview / split-Publish controls — all of
- * which are visibly unavailable until their later tasks land. The body
- * is a prominent labeled title input plus the dominant centered 70ch
- * mono writing canvas; the approved initial toolbar (Bold, Italic,
- * Insert Link, Insert Image) is disabled until editing exists; and the
- * collapsible Details/SEO/Options inspector is an inline column on
- * desktop (>=1024px) and a full-height, focus-trapped overlay below it.
+ * The editor layout (Task 4.1 structure, Task 4.2 preview): the article is
+ * the main content experience inside the existing app shell. The header
+ * carries Back (task 3.5 focus return preserved), breadcrumb, truthful
+ * status pill, the honest save-status line, the Write/Preview segmented
+ * toggle (task 4.2 — Write shows the read-only source canvas, Preview
+ * renders the same body through the sanitized pipeline into a dedicated
+ * scoped element), and the split-Publish control — Publish remains visibly
+ * unavailable until its later task lands. The body is a prominent labeled
+ * title input plus the dominant centered 70ch mono writing canvas; the
+ * approved initial toolbar (Bold, Italic, Insert Link, Insert Image) is
+ * disabled until editing exists; and the collapsible Details/SEO/Options
+ * inspector is an inline column on desktop (>=1024px) and a full-height,
+ * focus-trapped overlay below it.
  */
 function EditorView({
   path,
   content,
   sha,
   repoName,
+  repoOwner,
+  repoContentRoot,
   fallbackTitle,
   onBack,
 }: {
@@ -435,6 +441,10 @@ function EditorView({
   content: string;
   sha: string;
   repoName: string;
+  /** The selected repository's owner (preview image-route context). */
+  repoOwner: string;
+  /** The selected repository's content root (preview image-route context). */
+  repoContentRoot: string;
   /** Title shown by the dashboard row — used when the file has none. */
   fallbackTitle: string;
   onBack: () => void;
@@ -459,6 +469,10 @@ function EditorView({
   const [inspectorTab, setInspectorTab] = useState<"details" | "seo" | "options">(
     "details",
   );
+  // Write/Preview toggle (task 4.2): "write" shows the read-only source
+  // canvas, "preview" renders the same body through the sanitized pipeline.
+  // Toggling never touches `content`, `source`, or `sha`.
+  const [viewMode, setViewMode] = useState<"write" | "preview">("write");
   const titleId = useId();
   const inspectorId = useId();
   const detailsPanelId = useId();
@@ -596,18 +610,36 @@ function EditorView({
           </span>
         )}
         <p className="article-editor-save-status" role="status">
-          Read-only — preview, saving, and publishing arrive in a later
-          update.
+          Read-only — saving and publishing arrive in a later update.
         </p>
         <div className="article-editor-header-actions">
-          <button
-            type="button"
-            className="article-editor-preview"
-            disabled
-            title="Preview arrives in a later update."
+          {/* Write/Preview toggle (task 4.2): the header's Preview control
+              becomes a segmented control. Write shows the read-only source
+              canvas; Preview renders the same body through the sanitized
+              pipeline (marked → DOMPurify allowlist) into a dedicated
+              scoped element. Toggling never mutates content or blob SHA. */}
+          <div
+            className="article-editor-mode"
+            role="group"
+            aria-label="Editor view mode"
           >
-            Preview
-          </button>
+            <button
+              type="button"
+              className="article-editor-mode-button"
+              aria-pressed={viewMode === "write"}
+              onClick={() => setViewMode("write")}
+            >
+              Write
+            </button>
+            <button
+              type="button"
+              className="article-editor-mode-button"
+              aria-pressed={viewMode === "preview"}
+              onClick={() => setViewMode("preview")}
+            >
+              Preview
+            </button>
+          </div>
           <span className="article-editor-publish-split">
             <button
               type="button"
@@ -670,51 +702,69 @@ function EditorView({
               readOnly
             />
           </div>
-          <div
-            className="article-editor-toolbar"
-            role="toolbar"
-            aria-label="Formatting (available once editing arrives)"
-          >
-            <button
-              type="button"
-              className="article-editor-tool"
-              disabled
-              title="Editing arrives in a later update."
-            >
-              Bold
-            </button>
-            <button
-              type="button"
-              className="article-editor-tool"
-              disabled
-              title="Editing arrives in a later update."
-            >
-              Italic
-            </button>
-            <button
-              type="button"
-              className="article-editor-tool"
-              disabled
-              title="Editing arrives in a later update."
-            >
-              Insert Link
-            </button>
-            <button
-              type="button"
-              className="article-editor-tool"
-              disabled
-              title="Image upload arrives in a later phase."
-            >
-              Insert Image
-            </button>
-          </div>
-          <textarea
-            className="article-editor-canvas"
-            value={source.body}
-            readOnly
-            rows={18}
-            aria-label={`Markdown source for ${path} in ${repoName}`}
-          />
+          {viewMode === "preview" ? (
+            // Preview mode (task 4.2): the same body rendered through the
+            // sanitized pipeline (marked → DOMPurify allowlist) into a
+            // dedicated scoped element. Raw Markdown and marked's
+            // unsanitized output never reach innerHTML.
+            <div className="article-editor-preview">
+              <MarkdownPreview
+                markdown={source.body}
+                repoOwner={repoOwner}
+                repoName={repoName}
+                repoContentRoot={repoContentRoot}
+                articlePath={path}
+              />
+            </div>
+          ) : (
+            <>
+              <div
+                className="article-editor-toolbar"
+                role="toolbar"
+                aria-label="Formatting (available once editing arrives)"
+              >
+                <button
+                  type="button"
+                  className="article-editor-tool"
+                  disabled
+                  title="Editing arrives in a later update."
+                >
+                  Bold
+                </button>
+                <button
+                  type="button"
+                  className="article-editor-tool"
+                  disabled
+                  title="Editing arrives in a later update."
+                >
+                  Italic
+                </button>
+                <button
+                  type="button"
+                  className="article-editor-tool"
+                  disabled
+                  title="Editing arrives in a later update."
+                >
+                  Insert Link
+                </button>
+                <button
+                  type="button"
+                  className="article-editor-tool"
+                  disabled
+                  title="Image upload arrives in a later phase."
+                >
+                  Insert Image
+                </button>
+              </div>
+              <textarea
+                className="article-editor-canvas"
+                value={source.body}
+                readOnly
+                rows={18}
+                aria-label={`Markdown source for ${path} in ${repoName}`}
+              />
+            </>
+          )}
           {source.parseFailed && (
             <p className="article-editor-parse-note">
               Its front matter could not be read — the canvas shows the file
@@ -1507,6 +1557,8 @@ export function ArticleList({ client, session }: ArticleListProps) {
             content={editor.content}
             sha={editor.sha}
             repoName={selected.name}
+            repoOwner={selected.owner}
+            repoContentRoot={selected.contentRoot}
             fallbackTitle={editor.title}
             onBack={handleBack}
           />

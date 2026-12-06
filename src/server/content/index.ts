@@ -78,6 +78,7 @@ import {
   type ContentAdapter,
   type ContentAdapterDeps,
   type ContentClient,
+  type ImageFile,
   type WriteResult,
 } from './types.js';
 
@@ -86,6 +87,54 @@ const BLOB_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 
 /** Maximum commit message length (design decision A-05). */
 const MAX_COMMIT_MESSAGE_LENGTH = 200;
+
+/**
+ * Maximum image payload the content endpoint will serve (task 4.2). The
+ * GitHub Contents API only inlines blobs up to 1 MiB; this cap is
+ * defensive redundancy on the decoded byte length (the API never inlines
+ * anything larger, and LFS pointers are rejected as unsupported below).
+ */
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Detect the image content type from the PAYLOAD (magic bytes), never from
+ * the file name — an attacker-controlled name must not be able to set the
+ * served Content-Type. Returns null for anything that is not a supported
+ * image format (the endpoint then rejects with `PATH_INVALID`: the path did
+ * not point at a supported image).
+ */
+function sniffImageContentType(bytes: Uint8Array): string | null {
+  const b = (i: number): number => bytes[i] ?? 0;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    b(0) === 0x89 && b(1) === 0x50 && b(2) === 0x4e && b(3) === 0x47 &&
+    b(4) === 0x0d && b(5) === 0x0a && b(6) === 0x1a && b(7) === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (bytes.length >= 3 && b(0) === 0xff && b(1) === 0xd8 && b(2) === 0xff) {
+    return 'image/jpeg';
+  }
+  // GIF: 'GIF87a' or 'GIF89a'
+  if (
+    bytes.length >= 6 &&
+    b(0) === 0x47 && b(1) === 0x49 && b(2) === 0x46 && b(3) === 0x38 &&
+    (b(4) === 0x37 || b(4) === 0x39) && b(5) === 0x61
+  ) {
+    return 'image/gif';
+  }
+  // WebP: 'RIFF' .... 'WEBP'
+  if (
+    bytes.length >= 12 &&
+    b(0) === 0x52 && b(1) === 0x49 && b(2) === 0x46 && b(3) === 0x46 &&
+    b(8) === 0x57 && b(9) === 0x45 && b(10) === 0x42 && b(11) === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
 
 function unexpected(): ContentAdapterError {
   return new ContentAdapterError(errorDetail('INTERNAL_ERROR'));
@@ -712,6 +761,92 @@ export function createContentAdapter(deps: ContentAdapterDeps): ContentAdapter {
     return { path: validation.relativePath, sha };
   };
 
+  /**
+   * Design-gitdatnote-ui task 4.2 (repository-image scenario) — read one
+   * image file from anywhere inside the repository.
+   *
+   * Path validation uses an EMPTY content root: the image path is relative
+   * to the REPOSITORY ROOT, not the article content root (preview images
+   * may live in `Images/`, `static/`, or beside the article). The shared
+   * validator still rejects absolute paths, backslashes, control
+   * characters, and any traversal that escapes the repository root —
+   * all before any upstream request is sent. Authorization is enforced by
+   * the caller (the HTTP boundary's fresh per-repository check); this
+   * method performs none of its own.
+   *
+   * One upstream Contents API call. The response must be a file object
+   * with inline base64 content (GitHub omits `content` for blobs over 1
+   * MiB and for LFS pointers: those fail closed as `CONTENT_TOO_LARGE`).
+   * The decoded bytes are validated against the size cap and sniffed for
+   * a supported image format; anything else is rejected with
+   * `PATH_INVALID` (the path did not point at a supported image).
+   */
+  const readImage = async (
+    owner: string,
+    repo: string,
+    path: string,
+  ): Promise<ImageFile> => {
+    const refError = validateRepoRef(owner, repo);
+    if (refError !== null) {
+      throw refError;
+    }
+    const validation = validateContentPath('', path, 'file');
+    if (!validation.ok) {
+      throw new ContentAdapterError(validation.error);
+    }
+
+    let response;
+    try {
+      response = await client.rest.repos.getContent({
+        owner,
+        repo,
+        path: validation.repositoryPath,
+      });
+    } catch (err) {
+      throw upstreamError(err);
+    }
+
+    const data = response.data;
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+      // A directory at this path (or any other non-file shape): not an
+      // image. `FILE_NOT_FOUND` is the safe, non-enumerating answer.
+      throw new ContentAdapterError(errorDetail('FILE_NOT_FOUND'));
+    }
+    const file = data as Record<string, unknown>;
+    if (file.type !== 'file' || !isBlobSha(file.sha) || !isNonNegativeNumber(file.size)) {
+      // A symlink or other unsupported Contents API object: refuse rather
+      // than guess.
+      throw unexpected();
+    }
+    if (file.encoding !== 'base64' || typeof file.content !== 'string') {
+      // GitHub omitted the inline content (blob > 1 MiB, LFS pointer):
+      // the payload cannot be served through this endpoint.
+      throw new ContentAdapterError(errorDetail('CONTENT_TOO_LARGE'));
+    }
+    const bytes = decodeStrictBase64(file.content);
+    if (bytes === null) {
+      // Malformed upstream base64: fail closed.
+      throw unexpected();
+    }
+    if (bytes.length > MAX_IMAGE_BYTES) {
+      throw new ContentAdapterError(errorDetail('CONTENT_TOO_LARGE'));
+    }
+    const contentType = sniffImageContentType(bytes);
+    if (contentType === null) {
+      // A real file that is not a supported image format: the path did
+      // not point at an image.
+      throw new ContentAdapterError(errorDetail('PATH_INVALID'));
+    }
+    return {
+      type: 'image',
+      path: validation.repositoryPath,
+      bytes: new Uint8Array(bytes),
+      contentType,
+      sha: file.sha,
+      size: bytes.length,
+    };
+  };
+
   return {
     contentRoot,
     getContent,
@@ -719,5 +854,6 @@ export function createContentAdapter(deps: ContentAdapterDeps): ContentAdapter {
     readContent,
     createContent,
     updateContent,
+    readImage,
   };
 }

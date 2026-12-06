@@ -179,6 +179,34 @@ export interface ContentAdapter {
     expectedSha: string,
     message?: string,
   ): Promise<WriteResult>;
+
+  /**
+   * Design-gitdatnote-ui task 4.2 (repository-image scenario) — read a
+   * single image file from ANYWHERE inside the repository (not scoped to
+   * the content root: preview images may live in `Images/`, `static/`, or
+   * beside the article). `path` is relative to the repository root and
+   * must stay inside it. Returns the raw image bytes with a content type
+   * derived from the byte payload itself (magic bytes), never from the
+   * file name. Rejects: paths escaping the repository root (PATH_INVALID,
+   * before any upstream request), directories, blobs the Contents API
+   * will not inline, blobs over the size cap, and payloads that are not a
+   * supported image format (PNG, JPEG, GIF, WebP).
+   */
+  readImage(owner: string, repo: string, path: string): Promise<ImageFile>;
+}
+
+/**
+ * A supported image blob ready to serve: raw bytes plus the content type
+ * detected from the payload (magic bytes). `path` is the normalized,
+ * repository-root-relative path that was read.
+ */
+export interface ImageFile {
+  readonly type: 'image';
+  readonly path: string;
+  readonly bytes: Uint8Array;
+  readonly contentType: string;
+  readonly sha: string;
+  readonly size: number;
 }
 
 /**

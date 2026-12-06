@@ -703,8 +703,8 @@
   margin-left: auto;
 }
 
-/* Preview and Publish are visible but unavailable until their tasks. */
-.article-editor-preview,
+/* Publish is visible but unavailable until its later task lands.
+ * (Preview is now the Write/Preview segmented toggle below, task 4.2.) */
 .article-editor-publish-primary,
 .article-editor-publish-caret {
   height: var(--touch-target-primary);
@@ -716,9 +716,87 @@
   cursor: not-allowed;
 }
 
-.article-editor-preview {
-  padding: 0 var(--space-3);
+/* Write/Preview segmented toggle (task 4.2): the header's Preview control
+ * is a two-segment control. Write shows the read-only source canvas;
+ * Preview renders the same body through the sanitized pipeline. */
+.article-editor-mode {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--surface-sunken);
+}
+
+.article-editor-mode-button {
+  height: var(--touch-target-primary);
+  padding: 0 var(--space-3);
+  border: none;
+  background: var(--surface-sunken);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.article-editor-mode-button + .article-editor-mode-button {
+  border-left: 1px solid var(--border);
+}
+
+.article-editor-mode-button[aria-pressed="true"] {
+  background: var(--surface-panel);
+  color: var(--text-primary);
+}
+
+.article-editor-mode-button:hover {
+  color: var(--text-primary);
+}
+
+.article-editor-mode-button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+  color: var(--text-primary);
+}
+
+/* Sanitized preview pane (task 4.2): the dedicated scoped element that
+ * mirrors the writing canvas's frame but renders the body as sanitized
+ * HTML. The writing canvas stays neutral; only the preview headings take
+ * the contrast-safe accent below. */
+.article-editor-preview {
+  width: 100%;
+  max-width: 70ch;
+  margin-inline: auto;
+  box-sizing: border-box;
+  min-height: 420px;
+  padding: var(--space-5) var(--space-6);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  font-size: var(--editor-body-rendered);
+  line-height: var(--editor-body-rendered-line-height);
+  overflow-wrap: break-word;
+}
+
+/* H1/H2 inside the preview use the contrast-safe accent for large text;
+ * the write-mode canvas never does. */
+.article-editor-preview .markdown-preview h1,
+.article-editor-preview .markdown-preview h2 {
+  color: var(--accent-on-app);
+}
+
+/* Inside the editor pane the preview element needs no second frame — the
+ * pane above carries the border/padding (the standalone dashboard sample
+ * keeps its own). */
+.article-editor-preview .markdown-preview {
+  border: 0;
+  padding: 0;
+}
+
+/* Long code blocks scroll inside the preview instead of pushing the
+ * layout wider (no horizontal overflow at 320px). */
+.article-editor-preview .markdown-preview pre {
+  overflow-x: auto;
 }
 
 .article-editor-publish-split {

@@ -97,12 +97,10 @@ test.describe("Markdown XSS regression (foundation task 2.7)", () => {
       page,
       '<svg onload="window.__xssTriggered = true"><circle r="1"></circle></svg>',
     );
-    const onload = await article
-      .locator("svg")
-      .first()
-      .getAttribute("onload")
-      .catch(() => null);
-    expect(onload).toBeNull();
+    // <svg> is forbidden outright by the preview sanitizer (it can embed
+    // scripts and an empty <svg> renders at a 300px default width), so the
+    // whole element — and any onload handler it carried — is removed.
+    await expect(article.locator("svg")).toHaveCount(0);
     await page.waitForTimeout(200);
     expect(await xssTriggered(page)).toBe(false);
   });

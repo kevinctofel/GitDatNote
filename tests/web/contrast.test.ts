@@ -853,8 +853,11 @@ describe("Editor visible text pairings (review/task-4.1 regression)", () => {
   const CRUMBS_RULE = articleRule("\\.article-editor-crumbs");
   const TITLE_LABEL_RULE = articleRule("\\.article-editor-title-label");
   const SHA_RULE = articleRule("\\.article-editor-sha");
-  const PREVIEW_PUBLISH_RULE = articleRule(
-    "\\.article-editor-preview,\\s*\\.article-editor-publish-primary,\\s*\\.article-editor-publish-caret",
+  // Publish remains the truthful muted/disabled control (task 4.2 did not
+  // change it). Preview left this group: it is now the working Write/Preview
+  // segmented toggle, guarded separately below.
+  const PUBLISH_RULE = articleRule(
+    "\\.article-editor-publish-primary,\\s*\\.article-editor-publish-caret",
   );
   const INSPECTOR_TOGGLE_RULE = articleRule(
     "\\.article-editor-inspector-toggle",
@@ -878,17 +881,17 @@ describe("Editor visible text pairings (review/task-4.1 regression)", () => {
     }
   });
 
-  it("disabled controls keep the truthful muted --text-tertiary styling; the inspector toggle stays enabled", () => {
-    // Preview and Publish are unavailable until their tasks: muted label
-    // on a muted fill with not-allowed — never styled like an active
-    // button, never brightened into a claim of availability.
-    expect(requireDecl(PREVIEW_PUBLISH_RULE, "color")).toBe(
+  it("Publish keeps the truthful muted --text-tertiary styling; the inspector toggle stays enabled", () => {
+    // Publish is unavailable until its task: muted label on a muted fill
+    // with not-allowed — never styled like an active button, never
+    // brightened into a claim of availability.
+    expect(requireDecl(PUBLISH_RULE, "color")).toBe(
       "var(--text-tertiary)",
     );
-    expect(requireDecl(PREVIEW_PUBLISH_RULE, "background")).toBe(
+    expect(requireDecl(PUBLISH_RULE, "background")).toBe(
       "var(--surface-sunken)",
     );
-    expect(requireDecl(PREVIEW_PUBLISH_RULE, "cursor")).toBe("not-allowed");
+    expect(requireDecl(PUBLISH_RULE, "cursor")).toBe("not-allowed");
     // The Details inspector toggle is a working control and keeps its
     // enabled styling (no local surface — it sits on the panel/app surface).
     expect(requireDecl(INSPECTOR_TOGGLE_RULE, "color")).toBe(
@@ -909,6 +912,67 @@ describe("Editor visible text pairings (review/task-4.1 regression)", () => {
           contrastRatio(fg, surfaceApp),
           `${palette}/${mode}: ${name} ${fg} on app surface ${surfaceApp}`,
         ).toBeGreaterThanOrEqual(4.5);
+      }
+    },
+  );
+});
+
+/**
+ * Task 4.2 regression guard — the Write/Preview segmented toggle and the
+ * sanitized preview pane.
+ *
+ * Parses the ACTUAL article-list.css rules for the new controls (not token
+ * values in isolation) and verifies, in every palette × mode:
+ *  - the unpressed mode button: --text-secondary on --surface-sunken >= 4.5:1
+ *    (a working enabled control — never styled as unavailable);
+ *  - the pressed mode button:   --text-primary   on --surface-panel  >= 4.5:1;
+ *  - the preview pane body:     --text-primary   on --surface-panel  >= 4.5:1;
+ *  - the preview H1/H2 accent:  --accent-on-app  on --surface-panel  >= 3:1
+ *    (large/bold text; --accent-on-app is the design §3.1 semantic token for
+ *    accent large/bold text on a neutral surface).
+ */
+describe("Write/Preview toggle + preview pane pairings (task 4.2 regression)", () => {
+  const MODE_BUTTON_RULE = articleRule("\\.article-editor-mode-button");
+  const MODE_BUTTON_PRESSED_RULE = articleRule(
+    "\\.article-editor-mode-button\\[aria-pressed=\\\"true\\\"\\]",
+  );
+  const PREVIEW_PANE_RULE = articleRule("\\.article-editor-preview");
+  const PREVIEW_HEADING_RULE = articleRule(
+    "\\.article-editor-preview \\.markdown-preview h1,\\s*\\.article-editor-preview \\.markdown-preview h2",
+  );
+
+  it("mode buttons are working enabled controls and the pane declares its approved pairings", () => {
+    // Unpressed segment: an enabled control on the muted fill.
+    expect(requireDecl(MODE_BUTTON_RULE, "color")).toBe("var(--text-secondary)");
+    expect(requireDecl(MODE_BUTTON_RULE, "background")).toBe("var(--surface-sunken)");
+    expect(requireDecl(MODE_BUTTON_RULE, "cursor")).toBe("pointer");
+    // Pressed segment: the active mode reads on the panel surface.
+    expect(requireDecl(MODE_BUTTON_PRESSED_RULE, "color")).toBe("var(--text-primary)");
+    expect(requireDecl(MODE_BUTTON_PRESSED_RULE, "background")).toBe("var(--surface-panel)");
+    // The preview pane mirrors the writing column's frame with a neutral body
+    // on the panel surface; only the headings take the accent.
+    expect(requireDecl(PREVIEW_PANE_RULE, "color")).toBe("var(--text-primary)");
+    expect(requireDecl(PREVIEW_PANE_RULE, "background")).toBe("var(--surface-panel)");
+    expect(requireDecl(PREVIEW_HEADING_RULE, "color")).toBe("var(--accent-on-app)");
+  });
+
+  it.each(PALETTES.flatMap((palette) => MODES.map((mode) => ({ palette, mode }))))(
+    "toggle + preview pairings for $palette/$mode clear WCAG thresholds",
+    ({ palette, mode }) => {
+      const tokens = tokenMapFor(palette, mode);
+      const sunken = resolveColor("--surface-sunken", tokens);
+      const panel = resolveColor("--surface-panel", tokens);
+      const checks: Array<[string, string, string, number]> = [
+        ["unpressed mode button label", resolveColor("--text-secondary", tokens), sunken, 4.5],
+        ["pressed mode button label", resolveColor("--text-primary", tokens), panel, 4.5],
+        ["preview pane body", resolveColor("--text-primary", tokens), panel, 4.5],
+        ["preview H1/H2 accent (large text)", resolveColor("--accent-on-app", tokens), panel, 3.0],
+      ];
+      for (const [label, fg, bg, min] of checks) {
+        expect(
+          contrastRatio(fg, bg),
+          `${palette}/${mode}: ${label} ${fg} on ${bg}`,
+        ).toBeGreaterThanOrEqual(min);
       }
     },
   );

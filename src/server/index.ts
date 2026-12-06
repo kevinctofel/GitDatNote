@@ -67,7 +67,7 @@ import {
   createAuthenticatedContentClient,
   createContentAdapter,
 } from './content/index.js';
-import { ContentAdapterError, type ContentClient } from './content/types.js';
+import { ContentAdapterError, type ContentClient, type ImageFile } from './content/types.js';
 import { DEFAULT_CONTENT_ROOT, type ContentResult } from '../shared/types.js';
 import { errorDetail } from '../shared/errors.js';
 import {
@@ -333,14 +333,22 @@ export function createApp(options: AppOptions = {}): Server {
         // semantics are restored to the original Task 3.4 rule: every
         // GET and HEAD request on the content surface requires
         // repository read access; POST, PUT, DELETE, and other
-        // state-changing operations require write access. Only the exact
-        // GET endpoint invokes the content-read handler; GET subpaths
-        // beneath /content have no registered handler yet (later tasks)
-        // and, after passing read authorization, receive the standard
-        // 404 without constructing a content client.
+        // state-changing operations require write access. Only the
+        // exact GET endpoint invokes the content-read handler.
         const isContentRead =
           method === 'GET' &&
           pathname === `/api/repos/${contentRef.owner}/${contentRef.repo}/content`;
+        // Task 4.2 (repository-image scenario): GET on exactly
+        // /api/repos/{owner}/{repo}/content/image serves the raw bytes of
+        // one supported image file from anywhere inside the repository.
+        // The requested image path arrives in the `path` query parameter,
+        // repository-root-relative (the preview resolves the article's
+        // relative Markdown image reference against the actual article
+        // directory before requesting it). Read access only — the same
+        // authorization boundary as the content-read endpoint.
+        const isContentImage =
+          method === 'GET' &&
+          pathname === `/api/repos/${contentRef.owner}/${contentRef.repo}/content/image`;
         const requiredAccess: 'read' | 'write' =
           method === 'GET' || method === 'HEAD' ? 'read' : 'write';
         void enforceContentBoundary(req, res, contentRef, requiredAccess, authDeps, logger).then(
@@ -351,6 +359,16 @@ export function createApp(options: AppOptions = {}): Server {
             }
             if (isContentRead) {
               void handleContentRead(req, res, contentRef, outcome.session, {
+                authDeps,
+                logger,
+                contentClientFactory,
+              }).catch((err: unknown) => {
+                sendUnexpectedError(res, logger, err);
+              });
+              return;
+            }
+            if (isContentImage) {
+              void handleContentImage(req, res, contentRef, outcome.session, {
                 authDeps,
                 logger,
                 contentClientFactory,
@@ -493,6 +511,101 @@ async function handleContentRead(
 
   res.writeHead(200, JSON_HEADERS);
   res.end(JSON.stringify(result));
+}
+
+/**
+ * Task 4.2 (repository-image scenario) — handler for
+ * `GET /api/repos/{owner}/{repo}/content/image`.
+ *
+ * Called only after `enforceContentBoundary` returned an authorized
+ * outcome, so `session` is the exact session state (including the
+ * refreshed access token when one was needed) the authorization decision
+ * was made on. The authenticated content client is built from that token
+ * — never from a fresh session-storage read and never from another
+ * user's credential — and the Task 4.1 content adapter's `readImage`
+ * performs the single upstream Contents API request.
+ *
+ * The `path` query parameter is the repository-root-relative image path
+ * the preview resolved the article's relative Markdown image reference
+ * to (against the actual article directory, which may place the image
+ * anywhere inside the repository, including outside the content root).
+ * The adapter re-validates it with the shared validator before any
+ * upstream request: absolute paths, backslashes, control characters, and
+ * traversal that escapes the repository root are all rejected here.
+ *
+ * Success is the image's raw bytes with the content type sniffed from
+ * the payload (magic bytes), never from the file name. GitHub
+ * credentials only ever travel in the server-side authenticated client —
+ * never in the URL, the query, or any response.
+ *
+ * Error contract: adapter failures are the shared safe `ErrorDetail`
+ * envelope (no Octokit text, tokens, or file content). A definitive
+ * GitHub 401 (user credential revoked) invalidates the session through
+ * the established session-storage mechanism — the same behavior as the
+ * content-read endpoint and repository discovery. Ordinary 403 permission
+ * denials and 429 rate limits never invalidate the session.
+ */
+async function handleContentImage(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ref: ContentRepositoryRef,
+  session: StoredSession,
+  deps: {
+    readonly authDeps: AuthRouteDeps;
+    readonly logger: Logger;
+    readonly contentClientFactory: (accessToken: string) => ContentClient;
+  },
+): Promise<void> {
+  const { authDeps, logger, contentClientFactory } = deps;
+
+  const query = new URLSearchParams(
+    new URL(req.url ?? '/', 'http://localhost').search,
+  );
+  const rawPath = query.get('path');
+  // A missing `path` query parameter is not an image request: the shared
+  // safe PATH_INVALID envelope (422) is the established answer. (An
+  // empty string is accepted as a candidate — the adapter's shared
+  // validator rejects it as a non-file path before any upstream request.)
+  if (rawPath === null) {
+    sendJsonError(res, errorDetail('PATH_INVALID'));
+    return;
+  }
+
+  const client = contentClientFactory(session.credentials.accessToken);
+  const adapter = createContentAdapter({ client, contentRoot: DEFAULT_CONTENT_ROOT });
+
+  let result: ImageFile;
+  try {
+    result = await adapter.readImage(ref.owner, ref.repo, rawPath);
+  } catch (err) {
+    if (err instanceof ContentAdapterError) {
+      if (err.detail.code === 'UNAUTHORIZED') {
+        // A definitive GitHub 401 proves the stored user credential is
+        // invalid or revoked: invalidate the session through the
+        // established session-storage mechanism. 403 and 429 do not
+        // invalidate.
+        if (authDeps.session !== null) {
+          authDeps.session.storage.deleteSession(session.sessionId);
+        }
+        logger.warn({ event: 'session_invalidated', reason: 'github_401' });
+      }
+      // The adapter's ErrorDetail is already the shared safe envelope.
+      sendJsonError(res, err.detail);
+      return;
+    }
+    sendUnexpectedError(res, logger, err);
+    return;
+  }
+
+  // Raw image bytes; the content type comes from sniffing the payload,
+  // and `no-store` keeps a later repository change from being served
+  // stale. No GitHub credential material appears in the response.
+  res.writeHead(200, {
+    'Content-Type': result.contentType,
+    'Content-Length': result.bytes.byteLength,
+    'Cache-Control': 'no-store',
+  });
+  res.end(result.bytes);
 }
 
 /**

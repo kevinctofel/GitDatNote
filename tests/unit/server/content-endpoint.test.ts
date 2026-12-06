@@ -2568,3 +2568,327 @@ describe('content endpoint — file update (integration)', () => {
     }
   });
 });
+/* ------------------------------------------------------------------ */
+/* Task 4.2 (repository-image scenario) — image read route            */
+/* ------------------------------------------------------------------ */
+
+const IMAGE_URL = `/api/repos/${LOGIN}/notes/content/image`;
+
+/** Raw 1×1 PNG payload (magic bytes 89 50 4E 47 0D 0A 1A 0A). */
+const PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+/** Raw 1×1 WebP payload (RIFF .... WEBP). */
+const WEBP_BASE64 =
+  'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA';
+/** Minimal JPEG opener (FF D8 FF). */
+const JPEG_BASE64 = '/9j/4AAK/9k=';
+/** Minimal GIF89a frame. */
+const GIF_BASE64 = 'R0lGODlhAQABAAAAAA==';
+
+/** A file-shaped upstream payload carrying RAW base64 image bytes. */
+function imageFixture(contentBase64: string, sha: string = BLOB_SHA) {
+  const bytes = Buffer.from(contentBase64, 'base64');
+  return {
+    type: 'file',
+    sha,
+    size: bytes.length,
+    encoding: 'base64',
+    content: contentBase64,
+  };
+}
+
+describe('content endpoint — image read (Task 4.2, repository-image scenario)', () => {
+  it('serves an image from OUTSIDE the article content root with the sniffed content type', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    // `Images/` sits at the repository root — the article content root is
+    // `src/posts`, so this proves the image route is repository-root
+    // relative, not content-root relative.
+    h.setContentFixture({
+      data: { 'Images/photo.png': imageFixture(PNG_BASE64) },
+    });
+    const res = await fetch(
+      `${h.base}${IMAGE_URL}?path=${encodeURIComponent('Images/photo.png')}`,
+      { headers: { cookie } },
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('image/png');
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('content-length')).toBe(
+      String(Buffer.from(PNG_BASE64, 'base64').length),
+    );
+    const bytes = Buffer.from(await res.arrayBuffer());
+    expect(bytes.equals(Buffer.from(PNG_BASE64, 'base64'))).toBe(true);
+    // No credential material in the response, and the client was built
+    // from the session access token with a repository-root-relative path.
+    expect(bytes.toString('binary')).not.toContain(ACCESS_TOKEN);
+    expect(h.factoryTokens).toEqual([ACCESS_TOKEN]);
+    expect(h.requestedPaths).toEqual(['Images/photo.png']);
+    for (const line of allLogs()) {
+      expect(line).not.toContain(ACCESS_TOKEN);
+      expect(line).not.toContain(REFRESH_TOKEN);
+    }
+  });
+
+  it('sniffs the content type from the PAYLOAD, never from the file name', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({
+      data: {
+        // WebP bytes behind a .png name: the served type must follow the bytes.
+        'Images/fake.png': imageFixture(WEBP_BASE64),
+        // JPEG bytes behind a .txt name: still served (the name is not the gate).
+        'static/pic.txt': imageFixture(JPEG_BASE64),
+        'static/anim.gif': imageFixture(GIF_BASE64),
+      },
+    });
+    const webp = await get(h, `${IMAGE_URL}?path=Images/fake.png`, cookie);
+    expect(webp.status).toBe(200);
+    expect(webp.headers['content-type']).toBe('image/webp');
+    const jpeg = await get(h, `${IMAGE_URL}?path=static/pic.txt`, cookie);
+    expect(jpeg.status).toBe(200);
+    expect(jpeg.headers['content-type']).toBe('image/jpeg');
+    const gif = await get(h, `${IMAGE_URL}?path=static/anim.gif`, cookie);
+    expect(gif.status).toBe(200);
+    expect(gif.headers['content-type']).toBe('image/gif');
+  });
+
+  it('rejects a real file that is not a supported image with PATH_INVALID and keeps the session valid', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({
+      data: { 'Images/not-an-image.png': fileFixture('# not an image\n') },
+    });
+    const res = await get(h, `${IMAGE_URL}?path=Images/not-an-image.png`, cookie);
+    expect(res.status).toBe(422);
+    expect(res.code).toBe('PATH_INVALID');
+    // The session survived: a valid follow-up image read succeeds.
+    h.setContentFixture({
+      data: { 'Images/photo.png': imageFixture(PNG_BASE64) },
+    });
+    const followup = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
+    expect(followup.status).toBe(200);
+  });
+
+  it('answers PATH_INVALID for a missing path query without any upstream request', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    const res = await get(h, IMAGE_URL, cookie);
+    expect(res.status).toBe(422);
+    expect(res.code).toBe('PATH_INVALID');
+    expect(h.requestedPaths).toEqual([]);
+  });
+
+  it('rejects unsafe paths (absolute, root-escaping traversal, backslash, empty) before any upstream request', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    for (const bad of [
+      '/etc/passwd',
+      '../../etc/passwd',
+      'a\\b\\c.png',
+      '',
+      'journal/2026/../../../outside.png',
+    ]) {
+      const res = await get(
+        h,
+        `${IMAGE_URL}?path=${encodeURIComponent(bad)}`,
+        cookie,
+      );
+      expect(res.status).toBe(422);
+      expect(res.code).toBe('PATH_INVALID');
+    }
+    // Nothing reached the content client: the shared validator ran first.
+    expect(h.requestedPaths).toEqual([]);
+  });
+
+  it('maps a missing image file to 404 FILE_NOT_FOUND and keeps the session valid', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    const res = await get(h, `${IMAGE_URL}?path=Images/nope.png`, cookie);
+    expect(res.status).toBe(404);
+    expect(res.code).toBe('FILE_NOT_FOUND');
+    expect(h.requestedPaths).toEqual(['Images/nope.png']);
+    h.setContentFixture({
+      data: { 'Images/photo.png': imageFixture(PNG_BASE64) },
+    });
+    const followup = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
+    expect(followup.status).toBe(200);
+  });
+
+  it('answers FILE_NOT_FOUND (no enumeration) when the path is a directory', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({
+      data: { 'Images': [dirEntry('photo.png', 'file', BLOB_SHA, 1)] },
+    });
+    const res = await get(h, `${IMAGE_URL}?path=Images`, cookie);
+    expect(res.status).toBe(404);
+    expect(res.code).toBe('FILE_NOT_FOUND');
+  });
+
+  it('fails closed when GitHub omitted the inline blob content (large blob / LFS)', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({
+      data: {
+        'Images/big.png': {
+          type: 'file',
+          sha: BLOB_SHA,
+          size: 2 * 1024 * 1024,
+          encoding: undefined,
+          content: undefined,
+        },
+      },
+    });
+    const res = await get(h, `${IMAGE_URL}?path=Images/big.png`, cookie);
+    expect(res.status).toBe(422);
+    expect(res.code).toBe('CONTENT_TOO_LARGE');
+  });
+
+  it('fails closed (INTERNAL_ERROR) on a symlink or malformed upstream data', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({
+      data: {
+        'Images/link.png': {
+          type: 'symlink',
+          sha: BLOB_SHA,
+          size: 3,
+          encoding: 'base64',
+          content: 'YWJj',
+        },
+      },
+    });
+    const symlink = await get(h, `${IMAGE_URL}?path=Images/link.png`, cookie);
+    expect(symlink.status).toBe(500);
+    expect(symlink.code).toBe('INTERNAL_ERROR');
+
+    h.setContentFixture({
+      data: {
+        'Images/bad64.png': {
+          type: 'file',
+          sha: BLOB_SHA,
+          size: 3,
+          encoding: 'base64',
+          content: '!!not-base64!!',
+        },
+      },
+    });
+    const bad64 = await get(h, `${IMAGE_URL}?path=Images/bad64.png`, cookie);
+    expect(bad64.status).toBe(500);
+    expect(bad64.code).toBe('INTERNAL_ERROR');
+  });
+
+  it('maps a GitHub 401 to 401 UNAUTHORIZED and invalidates the session', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({ status: 401 });
+    const res = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
+    expect(res.status).toBe(401);
+    expect(res.code).toBe('UNAUTHORIZED');
+    // The definitive 401 proved the credential invalid: follow-up reads
+    // cannot even construct a content client.
+    const followup = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
+    expect(followup.status).toBe(401);
+    expect(followup.code).toBe('UNAUTHORIZED');
+    expect(h.requestedPaths).toEqual(['Images/photo.png']);
+  });
+
+  it('maps a GitHub 403 to 403 REPO_NOT_ALLOWED (session stays valid) and a 429/5xx to the shared codes', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({ status: 403 });
+    const denied = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
+    expect(denied.status).toBe(403);
+    expect(denied.code).toBe('REPO_NOT_ALLOWED');
+    expect(denied.body).not.toContain(ACCESS_TOKEN);
+
+    h.setContentFixture({ status: 429, headers: { 'Retry-After': '7' } });
+    const rate = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
+    expect(rate.status).toBe(429);
+    expect(rate.code).toBe('RATE_LIMITED');
+
+    h.setContentFixture({ status: 500 });
+    const down = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
+    expect(down.status).toBe(502);
+    expect(down.code).toBe('GITHUB_UNAVAILABLE');
+
+    // The session survived every one of them: a fresh read now succeeds.
+    h.setContentFixture({
+      data: { 'Images/photo.png': imageFixture(PNG_BASE64) },
+    });
+    const followup = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
+    expect(followup.status).toBe(200);
+  });
+
+  it('keeps the image route behind the same authorization boundary as content reads', async () => {
+    // Unauthenticated: 401, and no content client is ever constructed.
+    const h = await createHarness();
+    const anon = await get(h, `${IMAGE_URL}?path=Images/photo.png`);
+    expect(anon.status).toBe(401);
+    expect(anon.code).toBe('UNAUTHORIZED');
+    expect(h.factoryTokens).toEqual([]);
+    expect(h.requestedPaths).toEqual([]);
+
+    const cookie = await completeSignin(h);
+    // Another owner's repository: 403, no client, no upstream.
+    const other = await get(
+      h,
+      `/api/repos/someone-else/notes/content/image?path=Images/photo.png`,
+      cookie,
+    );
+    expect(other.status).toBe(403);
+    expect(other.code).toBe('REPO_NOT_ALLOWED');
+    expect(other.body).not.toContain(ACCESS_TOKEN);
+    // A repository outside the installation selection: 403, no client.
+    const unlisted = await get(
+      h,
+      `/api/repos/${LOGIN}/unlisted/content/image?path=Images/photo.png`,
+      cookie,
+    );
+    expect(unlisted.status).toBe(403);
+    expect(unlisted.code).toBe('REPO_NOT_ALLOWED');
+    expect(h.factoryTokens).toEqual([]);
+    expect(h.requestedPaths).toEqual([]);
+  });
+
+  it('serves images from a READ-ONLY repository (read access is enough)', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({
+      data: { 'Images/photo.png': imageFixture(PNG_BASE64) },
+    });
+    const res = await get(
+      h,
+      `/api/repos/${LOGIN}/docs/content/image?path=Images/photo.png`,
+      cookie,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toBe('image/png');
+    expect(h.factoryTokens).toEqual([ACCESS_TOKEN]);
+    expect(h.requestedPaths).toEqual(['Images/photo.png']);
+  });
+
+  it('uses the refreshed access token when the stored token is near expiry', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h, {
+      tokenResponses: [
+        { ...TOKEN_RESPONSE, expires_in: 30 },
+        {
+          access_token: REFRESHED_ACCESS_TOKEN,
+          refresh_token: REFRESHED_REFRESH_TOKEN,
+          expires_in: 28800,
+          refresh_token_expires_in: 15897600,
+          token_type: 'bearer',
+          scope: 'repo',
+        },
+      ],
+    });
+    h.setContentFixture({
+      data: { 'Images/photo.png': imageFixture(PNG_BASE64) },
+    });
+    const res = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
+    expect(res.status).toBe(200);
+    expect(h.factoryTokens).toEqual([REFRESHED_ACCESS_TOKEN]);
+  });
+});

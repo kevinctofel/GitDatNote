@@ -22,6 +22,11 @@ const DOMPURIFY_FORBID_TAGS: string[] = [
   "base",
   "link",
   "noscript",
+  // SVG/MathML can embed scripts and event handlers; an empty <svg> also
+  // renders at a 300px default width and would overflow narrow previews, so
+  // both are forbidden outright rather than attribute-sanitized.
+  "svg",
+  "math",
 ];
 const DOMPURIFY_FORBID_ATTR: string[] = ["style", "formaction"];
 
