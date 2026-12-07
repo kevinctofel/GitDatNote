@@ -86,6 +86,57 @@ An external http(s) image reference.
 `;
 
 /**
+ * Excluded-media vector for the preview request boundary (task 4.2 review
+ * fix). DOMPurify's default tag profile permits media elements, and the
+ * image finalizer governs only <img> URLs — so raw-HTML media with
+ * src-like attributes pointed at a canary host would make the browser
+ * fetch them the moment the sanitized HTML is inserted into the live DOM.
+ * The explicit tag allowlist must strip them before insertion, and the
+ * request trace below proves the browser never contacts the canary host.
+ */
+const MEDIA_MD = `---
+title: "Media Boundary"
+date: 2026-04-05
+---
+# Media
+
+An article with excluded media and approved images.
+
+<video src="https://media.example/clip.mp4" controls></video>
+<audio src="https://media.example/track.mp3" controls></audio>
+<p><source src="https://media.example/alt.webm" type="video/webm"></source></p>
+
+![safe](Images/photo.png)
+![external](https://ext.example/external.png)
+`;
+
+/**
+ * Input request vector for the preview request boundary (task 4.2 review).
+ * `src` is allowlisted (for `<img>`), and DOMPurify does not validate
+ * attributes per tag, so a raw-HTML `<input type="image" src="...">`
+ * survives sanitization and becomes an ACTIVE IMAGE CONTROL in the live
+ * DOM: the browser fetches its src on insertion, a request the image
+ * finalizer never governs. The GFM task-list line renders marked's own
+ * inert `<input type="checkbox" disabled>` — the checkbox form the
+ * preview must keep.
+ */
+const INPUT_MD = `---
+title: "Input Boundary"
+date: 2026-04-06
+---
+# Input
+
+An article with an image input vector and approved images.
+
+<input type="image" src="https://inputcanary.example/pixel.png">
+
+- [ ] task-list item
+
+![safe](Images/photo.png)
+![external](https://ext.example/external.png)
+`;
+
+/**
  * Raw-HTML image vectors for the finalizer bypasses (task 4.2 review fix),
  * run through the full marked -> DOMPurify -> finalizePreviewImages pipeline
  * into the live DOM:
@@ -618,6 +669,152 @@ test.describe("article preview repository images (task 4.2)", () => {
 
     // It is external, not repository-relative: no image-route request.
     expect(requests).toEqual([]);
+  });
+
+  test("excluded media makes no request; approved images still load (full pipeline)", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const requests = trackImageRequests(page);
+    const allRequests = trackAllRequests(page);
+    const EXT_IMAGE = "https://ext.example/external.png";
+    // Canary for the media bypass: if any excluded media element ever
+    // reached the live DOM, the browser would fetch its src, and that
+    // request lands on this mock host and is observed below.
+    await page.route("https://media.example/**", (route) =>
+      route.fulfill({ status: 404, body: "" }),
+    );
+    // Local mock for the allowed external image (no live external contact).
+    await page.route("https://ext.example/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: Buffer.from(GREEN_PNG_B64, "base64"),
+      }),
+    );
+    await routeFixtures(page, [
+      {
+        name: BLOG,
+        contentRoot: "content",
+        files: { "media.md": MEDIA_MD },
+        images: { "content/Images/photo.png": RED_PNG_B64 },
+      },
+    ]);
+
+    const editor = await openEditorFor(page, BLOG, "Media Boundary");
+    const preview = await switchToPreview(editor);
+
+    // The excluded media elements are stripped by the sanitizer before
+    // insertion: no video, audio, or source in the live preview DOM.
+    await expect(preview.locator("video")).toHaveCount(0);
+    await expect(preview.locator("audio")).toHaveCount(0);
+    await expect(preview.locator("source")).toHaveCount(0);
+
+    // The safe repository image still resolves through the image route
+    // and decodes real pixels (proven behavior preserved).
+    const safe = preview.locator('img[alt="safe"]');
+    await expect(safe).toHaveAttribute("src",
+      `/api/repos/${OWNER}/${BLOG}/content/image?path=${encodeURIComponent("content/Images/photo.png")}`,
+    );
+    await waitForLoaded(safe);
+    expect(await readPixel(safe)).toEqual([255, 0, 0]);
+
+    // The allowed external http(s) image keeps its authored URL and loads
+    // from the local mock (existing behavior preserved).
+    const ext = preview.locator('img[alt="external"]');
+    await expect(ext).toHaveCount(1);
+    await expect(ext).toHaveAttribute("src", EXT_IMAGE);
+    await waitForLoaded(ext);
+    await waitForDecoded(ext);
+
+    // Request trace: the canary media host was never contacted — excluded
+    // media caused no request of any kind — while the allowed external
+    // image made exactly its one authored request.
+    expect(allRequests.filter((url) => url.includes("media.example"))).toEqual([]);
+    expect(allRequests.filter((url) => url.includes("ext.example"))).toEqual([EXT_IMAGE]);
+    expect(requests).toHaveLength(1);
+    expect(imageRoutePath(requests[0])).toBe("content/Images/photo.png");
+  });
+
+  test("an excluded image input makes no request; the inert GFM checkbox and approved images survive (full pipeline)", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const requests = trackImageRequests(page);
+    const allRequests = trackAllRequests(page);
+    const EXT_IMAGE = "https://ext.example/external.png";
+    // Canary for the input bypass: if a sanitized <input type="image">
+    // ever reaches the live DOM, the browser fetches its src on insertion;
+    // that request lands on this mock host and is observed below.
+    await page.route("https://inputcanary.example/**", (route) =>
+      route.fulfill({ status: 404, body: "" }),
+    );
+    // Local mock for the allowed external image (no live external contact).
+    await page.route("https://ext.example/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: Buffer.from(GREEN_PNG_B64, "base64"),
+      }),
+    );
+    await routeFixtures(page, [
+      {
+        name: BLOG,
+        contentRoot: "content",
+        files: { "input.md": INPUT_MD },
+        images: { "content/Images/photo.png": RED_PNG_B64 },
+      },
+    ]);
+
+    const editor = await openEditorFor(page, BLOG, "Input Boundary");
+    const preview = await switchToPreview(editor);
+
+    // Exactly two inputs reach the live DOM: the authored one and the GFM
+    // task-list checkbox. The authored input must not be an image control
+    // and must not carry a resource-loading src.
+    const inputs = preview.locator("input");
+    await expect(inputs).toHaveCount(2);
+    const inputAttrs = await inputs.evaluateAll((els) =>
+      els.map((el) =>
+        Object.fromEntries(
+          Array.from(el.attributes, (a) => [a.name, a.value]),
+        ),
+      ),
+    );
+    for (const attrs of inputAttrs) {
+      expect(attrs, "no input may retain a src").not.toHaveProperty("src");
+      const type = attrs["type"];
+      expect(
+        type === undefined || type === "checkbox",
+        "no input may be an active image control",
+      ).toBe(true);
+    }
+
+    // The inert GFM task-list checkbox (marked's own output) is preserved.
+    const checkbox = preview.locator('input[type="checkbox"]');
+    await expect(checkbox).toHaveCount(1);
+    await expect(checkbox).toHaveAttribute("disabled", "");
+
+    // The safe repository image still resolves through the image route
+    // and decodes real pixels (proven behavior preserved).
+    const safe = preview.locator('img[alt="safe"]');
+    await expect(safe).toHaveAttribute("src",
+      `/api/repos/${OWNER}/${BLOG}/content/image?path=${encodeURIComponent("content/Images/photo.png")}`,
+    );
+    await waitForLoaded(safe);
+    expect(await readPixel(safe)).toEqual([255, 0, 0]);
+
+    // The allowed external http(s) image keeps its authored URL and loads
+    // from the local mock (existing behavior preserved).
+    const ext = preview.locator('img[alt="external"]');
+    await expect(ext).toHaveCount(1);
+    await expect(ext).toHaveAttribute("src", EXT_IMAGE);
+    await waitForLoaded(ext);
+    await waitForDecoded(ext);
+
+    // Request trace: the canary input host was never contacted — the
+    // excluded image input caused no request of any kind — while the
+    // allowed external image made exactly its one authored request.
+    expect(allRequests.filter((url) => url.includes("inputcanary.example"))).toEqual([]);
+    expect(allRequests.filter((url) => url.includes("ext.example"))).toEqual([EXT_IMAGE]);
+    expect(requests).toHaveLength(1);
+    expect(imageRoutePath(requests[0])).toBe("content/Images/photo.png");
   });
 
   test("raw-HTML vectors: neither bypass makes an unintended request (full pipeline)", async ({ page }) => {
