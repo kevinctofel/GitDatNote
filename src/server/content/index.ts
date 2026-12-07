@@ -89,12 +89,17 @@ const BLOB_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const MAX_COMMIT_MESSAGE_LENGTH = 200;
 
 /**
- * Maximum image payload the content endpoint will serve (task 4.2). The
- * GitHub Contents API only inlines blobs up to 1 MiB; this cap is
- * defensive redundancy on the decoded byte length (the API never inlines
- * anything larger, and LFS pointers are rejected as unsupported below).
+ * The maximum image payload the content endpoint serves (task 4.2, review
+ * fix): the supported image size is bounded by GitHub's Contents API
+ * inline-content threshold (1 MB per GitHub's documentation; 1 MiB in
+ * practice). Blobs above the threshold — and LFS pointers — come back with
+ * no inline content and fail closed as `CONTENT_TOO_LARGE`. The cap on the
+ * DECODED byte length is the active, documented limit: GitHub only inlines
+ * blobs up to its threshold, so this cap can only reject a payload GitHub
+ * actually inlined — it can never reject an in-threshold image — and it
+ * guarantees a served image never exceeds 1 MiB.
  */
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 1024 * 1024;
 
 /**
  * Detect the image content type from the PAYLOAD (magic bytes), never from
@@ -774,12 +779,15 @@ export function createContentAdapter(deps: ContentAdapterDeps): ContentAdapter {
    * the caller (the HTTP boundary's fresh per-repository check); this
    * method performs none of its own.
    *
-   * One upstream Contents API call. The response must be a file object
-   * with inline base64 content (GitHub omits `content` for blobs over 1
-   * MiB and for LFS pointers: those fail closed as `CONTENT_TOO_LARGE`).
-   * The decoded bytes are validated against the size cap and sniffed for
-   * a supported image format; anything else is rejected with
-   * `PATH_INVALID` (the path did not point at a supported image).
+   * One upstream Contents API call. The supported image size is bounded by
+   * GitHub's inline-content threshold (1 MB per GitHub's documentation; 1
+   * MiB in practice — see `MAX_IMAGE_BYTES`): the response must be a file
+   * object with inline base64 content, and GitHub omits `content` for
+   * blobs over that threshold and for LFS pointers; those fail closed as
+   * `CONTENT_TOO_LARGE` (422, shared safe vocabulary). The decoded bytes
+   * are validated against the documented size cap and sniffed for a
+   * supported image format; anything else is rejected with `PATH_INVALID`
+   * (the path did not point at a supported image).
    */
   const readImage = async (
     owner: string,
@@ -819,8 +827,9 @@ export function createContentAdapter(deps: ContentAdapterDeps): ContentAdapter {
       throw unexpected();
     }
     if (file.encoding !== 'base64' || typeof file.content !== 'string') {
-      // GitHub omitted the inline content (blob > 1 MiB, LFS pointer):
-      // the payload cannot be served through this endpoint.
+      // GitHub omitted the inline content (blob above its 1 MB inline
+      // threshold, or an LFS pointer): the payload cannot be served
+      // through this endpoint.
       throw new ContentAdapterError(errorDetail('CONTENT_TOO_LARGE'));
     }
     const bytes = decodeStrictBase64(file.content);

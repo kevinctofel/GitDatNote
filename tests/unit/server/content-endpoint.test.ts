@@ -2745,6 +2745,55 @@ describe('content endpoint — image read (Task 4.2, repository-image scenario)'
     expect(res.code).toBe('CONTENT_TOO_LARGE');
   });
 
+  it('serves an inlined base64 payload of exactly the 1 MiB supported limit', async () => {
+    // 8-byte PNG magic + zero padding to exactly 1,048,576 decoded bytes.
+    const exact = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(1024 * 1024 - 8, 0x00),
+    ]);
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({
+      data: {
+        'Images/big.png': {
+          type: 'file',
+          sha: BLOB_SHA,
+          size: exact.length,
+          encoding: 'base64',
+          content: exact.toString('base64'),
+        },
+      },
+    });
+    const res = await get(h, `${IMAGE_URL}?path=Images/big.png`, cookie);
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toBe('image/png');
+  });
+
+  it('rejects an inlined payload one byte above the 1 MiB supported limit with CONTENT_TOO_LARGE', async () => {
+    // 8-byte PNG magic + padding to exactly 1,048,577 decoded bytes.
+    const over = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(1024 * 1024 - 7, 0x00),
+    ]);
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    h.setContentFixture({
+      data: {
+        'Images/big.png': {
+          type: 'file',
+          sha: BLOB_SHA,
+          size: over.length,
+          encoding: 'base64',
+          content: over.toString('base64'),
+        },
+      },
+    });
+    const res = await get(h, `${IMAGE_URL}?path=Images/big.png`, cookie);
+    expect(res.status).toBe(422);
+    expect(res.code).toBe('CONTENT_TOO_LARGE');
+    expect(res.body).toContain('The content exceeds the maximum size of 1 MB.');
+  });
+
   it('fails closed (INTERNAL_ERROR) on a symlink or malformed upstream data', async () => {
     const h = await createHarness();
     const cookie = await completeSignin(h);

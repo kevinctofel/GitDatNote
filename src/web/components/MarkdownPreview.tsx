@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { renderMarkdownSafe } from "../markdown";
-import { rewritePreviewImageSrc } from "../preview-images";
+import { finalizePreviewImages } from "../preview-images";
 
 interface MarkdownPreviewProps {
   /** Raw Markdown source. */
@@ -20,24 +20,31 @@ interface MarkdownPreviewProps {
  * Renders Markdown into a scoped element. The only HTML ever assigned to the
  * DOM is the sanitized output of `renderMarkdownSafe` (marked → DOMPurify
  * with an explicit conservative allowlist, design D-05); unsanitized
- * rendered Markdown is never assigned to `innerHTML`.
+ * rendered Markdown or raw Markdown is never assigned to `innerHTML`.
+ *
+ * Image references (task 4.2) are finalized by `finalizePreviewImages`, a
+ * pure string transformation (no DOM), applied to the sanitized HTML
+ * before it reaches the live preview:
+ *  - safe, supported, repository-relative images enter the live DOM with
+ *    their authenticated image-route URL (resolved against the actual
+ *    article directory — images may live outside the article content root
+ *    but inside the repository), so no preliminary request to the authored
+ *    SPA-relative URL can ever fire;
+ *  - every other image reference is REJECTED by dropping its `<img>` tag
+ *    from the string before insertion — no src, no element, no request;
+ *  - external http(s) images are left untouched (existing behavior);
+ *  - `srcset` is stripped by the sanitizer (see `markdown.ts`), so no
+ *    secondary image-request vector reaches the live DOM.
+ * A real-browser request trace verified that DOMPurify's detached parse
+ * initiates no image or media requests; what requests is the live-DOM
+ * insertion parse, which now only ever sees the finalized URLs above.
+ * Without repository context the sanitized HTML is used as-is.
  *
  * After sanitization, every link with an absolute `http(s)` href receives
  * `target="_blank"` and `rel="noopener noreferrer"` (design §5.4: external
  * links open in a new tab and never navigate the app away). The effect only
  * touches `a[href]` attributes on the already-sanitized DOM — it never
  * introduces new elements.
- *
- * Task 4.2 (repository-image scenario): when the optional repository
- * context is provided, a second post-commit pass rewrites ONLY safe
- * repository-relative image URLs to the authenticated image route,
- * resolving each reference against the actual article directory (images
- * may live outside the article content root but inside the repository).
- * The existing sanitizer and external-image behavior are preserved:
- * external http(s) URLs are left untouched, and unsafe references
- * (absolute, protocol-relative, other schemes, unsupported extensions,
- * traversal escaping the repository root) never produce an image-route
- * URL.
  */
 export function MarkdownPreview({
   markdown,
@@ -47,7 +54,23 @@ export function MarkdownPreview({
   repoContentRoot,
   articlePath,
 }: MarkdownPreviewProps) {
-  const html = renderMarkdownSafe(markdown);
+  // Image references are finalized as a pure string transformation on the
+  // sanitized HTML, BEFORE the string is parsed into the live preview, so
+  // the live DOM only ever receives safe route URLs, external http(s)
+  // URLs, or no image element at all.
+  const sanitized = renderMarkdownSafe(markdown);
+  const html =
+    repoOwner !== undefined &&
+    repoName !== undefined &&
+    repoContentRoot !== undefined &&
+    articlePath !== undefined
+      ? finalizePreviewImages(sanitized, {
+          owner: repoOwner,
+          repo: repoName,
+          contentRoot: repoContentRoot,
+          articlePath,
+        })
+      : sanitized;
   const rootRef = useRef<HTMLElement>(null);
 
   // Design §5.4: external links open in a new tab with noopener/noreferrer.
@@ -64,36 +87,6 @@ export function MarkdownPreview({
       }
     }
   }, [html]);
-
-  // Task 4.2: rewrite safe repository-relative image srcs to the
-  // authenticated image route. Same post-commit pattern as the link pass;
-  // it only touches img `src` attributes on the already-sanitized DOM and
-  // never introduces elements. The rewriter is idempotent, so re-runs as
-  // the article text (or the selected repository) changes are safe.
-  useEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-    if (
-      repoOwner === undefined ||
-      repoName === undefined ||
-      repoContentRoot === undefined ||
-      articlePath === undefined
-    ) {
-      return;
-    }
-    const context = {
-      owner: repoOwner,
-      repo: repoName,
-      contentRoot: repoContentRoot,
-      articlePath,
-    };
-    for (const img of Array.from(root.querySelectorAll<HTMLImageElement>("img"))) {
-      const next = rewritePreviewImageSrc({ src: img.getAttribute("src"), ...context });
-      if (next !== null && next !== img.getAttribute("src")) {
-        img.setAttribute("src", next);
-      }
-    }
-  }, [html, repoOwner, repoName, repoContentRoot, articlePath]);
 
   return (
     <article

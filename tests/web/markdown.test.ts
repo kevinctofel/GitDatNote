@@ -76,6 +76,23 @@ describe("renderMarkdownSafe pipeline (marked -> DOMPurify -> DOM)", () => {
     expect(opts.FORBID_TAGS).toEqual(
       expect.arrayContaining(["script", "iframe", "object", "embed", "form"]),
     );
-    expect(opts.FORBID_ATTR).toEqual(expect.arrayContaining(["style", "formaction"]));
+    expect(opts.FORBID_ATTR).toEqual(
+      expect.arrayContaining(["style", "formaction", "srcset"]),
+    );
+  });
+
+  it("drops srcset attributes before the output reaches the DOM (no secondary image requests)", () => {
+    // Simulates DOMPurify honoring FORBID_ATTR: ["srcset"] — a real-browser
+    // request trace confirmed that a sanitized <img srcset=...> inserted
+    // into the live DOM initiates a request for the srcset URL, so the
+    // attribute must not survive sanitization.
+    sanitizeMock.mockImplementation((html: string) =>
+      html.replace(/\ssrcset\s*=\s*"[^"]*"/gi, ""),
+    );
+    const out = renderMarkdownSafe(
+      '<img src="a.png" srcset="https://img.example/l.png 1x" alt="x">',
+    );
+    expect(out).not.toContain("srcset");
+    expect(out).not.toContain("img.example");
   });
 });

@@ -187,10 +187,12 @@ export interface ContentAdapter {
    * beside the article). `path` is relative to the repository root and
    * must stay inside it. Returns the raw image bytes with a content type
    * derived from the byte payload itself (magic bytes), never from the
-   * file name. Rejects: paths escaping the repository root (PATH_INVALID,
-   * before any upstream request), directories, blobs the Contents API
-   * will not inline, blobs over the size cap, and payloads that are not a
-   * supported image format (PNG, JPEG, GIF, WebP).
+   * file name. Rejects: paths escaping the repository root (`PATH_INVALID`,
+   * before any upstream request), directories, images above the supported
+   * size limit (GitHub's inline-content threshold — 1 MB per GitHub's
+   * documentation, 1 MiB in practice — including LFS pointers:
+   * `CONTENT_TOO_LARGE`), and payloads that are not a supported image
+   * format (PNG, JPEG, GIF, WebP).
    */
   readImage(owner: string, repo: string, path: string): Promise<ImageFile>;
 }

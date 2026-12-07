@@ -28,14 +28,22 @@ const DOMPURIFY_FORBID_TAGS: string[] = [
   "svg",
   "math",
 ];
-const DOMPURIFY_FORBID_ATTR: string[] = ["style", "formaction"];
+const DOMPURIFY_FORBID_ATTR: string[] = [
+  "style",
+  "formaction",
+  // `srcset` is an image-request vector: its URLs load when the sanitized
+  // element is inserted into the live DOM (verified by request trace).
+  // Markdown image syntax only ever produces `src`, so the preview has no
+  // legitimate use for it — drop it outright (task 4.2 review fix).
+  "srcset",
+];
 
 const purify = typeof window !== "undefined" ? DOMPurify(window) : DOMPurify;
 
 /**
  * Render Markdown to HTML, sanitized so that unsanitized rendered Markdown
- * can never reach the DOM. Callers assign only this result to a scoped
- * element (see `MarkdownPreview`).
+ * can never reach the DOM. Callers assign only this result (optionally
+ * finalized for image sources — see `MarkdownPreview`) to a scoped element.
  */
 export function renderMarkdownSafe(markdown: string): string {
   // `async: false` keeps this synchronous; the cast is safe because of that.

@@ -17,9 +17,21 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
  * - a repository whose image read is denied (REPO_NOT_ALLOWED) loads no
  *   pixels: the image element fails and nothing is rendered;
  * - unsafe references (traversal that escapes the repository root,
- *   absolute paths, unsupported formats) are NOT rewritten to the image
- *   route: their src stays as authored and no image-route request is made
- *   for them, so they cannot load an image from the wrong location.
+ *   absolute paths, unsupported formats) are REJECTED: their `<img>`
+ *   elements are removed from the preview BEFORE insertion (no src, no
+ *   element, no request), so they cannot load an image from the wrong
+ *   location;
+ * - a raw-HTML `srcset` attribute on an authored <img> is stripped by
+ *   the sanitizer before insertion, so the browser never makes a
+ *   secondary image request for it; the img's safe repository `src`
+ *   still resolves through the image route;
+ * - an allowed external `http(s)` image keeps its authored URL: the
+ *   browser makes a request for it (intercepted by a local Playwright
+ *   mock — no live external contact) and the served pixels load; it is
+ *   never rewritten to the image route nor dropped;
+ * - safe repository references make no preliminary request to their
+ *   authored SPA-relative URL (recorded across every request the page
+ *   makes), while rejected references make no request of any kind.
  */
 
 const OWNER = "octo";
@@ -31,6 +43,8 @@ const RED_PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4z8AAAAMBAQD3A0FDAAAAAElFTkSuQmCC";
 const BLUE_PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEDAQA2dBFAAAAAAElFTkSuQmCC";
+const GREEN_PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC";
 
 const PHOTO_MD = `---
 title: "Photo Article"
@@ -56,6 +70,19 @@ date: 2026-04-02
 ![abs](/abs.png)
 
 ![unsup](notes.txt)
+
+<img src="Images/vec.png" srcset="https://img.example/l.png 1x" alt="vec">
+`;
+
+const EXT_MD = `---
+title: "External Image"
+date: 2026-04-04
+---
+# External
+
+An external http(s) image reference.
+
+![external](https://ext.example/external.png)
 `;
 
 type ImageRepoFixture = {
@@ -78,6 +105,15 @@ function trackImageRequests(page: Page): string[] {
   const seen: string[] = [];
   page.on("request", (req) => {
     if (req.url().includes("/content/image")) seen.push(req.url());
+  });
+  return seen;
+}
+
+/** Record EVERY request the page makes (all resource types, in order). */
+function trackAllRequests(page: Page): string[] {
+  const seen: string[] = [];
+  page.on("request", (req) => {
+    seen.push(req.url());
   });
   return seen;
 }
@@ -266,6 +302,17 @@ async function waitForLoaded(img: Locator): Promise<void> {
     .toBe(true);
 }
 
+/**
+ * Poll until the image has decoded real pixels (`naturalWidth > 0`).
+ * Used for cross-origin images, where a canvas readback would hit canvas
+ * tainting (the mock serves a different origin than the page).
+ */
+async function waitForDecoded(img: Locator): Promise<void> {
+  await expect
+    .poll(async () => (await readImgState(img)).naturalWidth)
+    .toBeGreaterThan(0);
+}
+
 /** Draw the element onto a 1×1 canvas and read back the decoded pixel. */
 async function readPixel(img: Locator): Promise<[number, number, number]> {
   const pixel = await img.evaluate((el) => {
@@ -287,6 +334,7 @@ test.describe("article preview repository images (task 4.2)", () => {
   test("a relative image resolves against the article directory and loads pixels from the image route", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     const requests = trackImageRequests(page);
+    const allRequests = trackAllRequests(page);
     await routeFixtures(page, [
       {
         name: BLOG,
@@ -319,6 +367,13 @@ test.describe("article preview repository images (task 4.2)", () => {
     // repository-relative path.
     expect(requests).toHaveLength(1);
     expect(imageRoutePath(requests[0])).toBe("content/Images/photo.png");
+
+    // The live DOM only ever held the route URL: no preliminary request was
+    // made to the AUTHORED SPA-relative URL. A regression that assigned
+    // raw/unsanitized HTML (or mutated src after insertion) would have
+    // resolved `Images/photo.png` against the page origin and shown up here.
+    const authored = allRequests.filter((url) => url.includes("Images/photo.png"));
+    expect(authored, "no request may carry the authored SPA-relative URL").toEqual([]);
   });
 
   test("switching repositories re-resolves the image against the new repository; the old repository's image is never loaded", async ({ page }) => {
@@ -423,24 +478,28 @@ test.describe("article preview repository images (task 4.2)", () => {
     expect(responseStatuses).toEqual([403]);
   });
 
-  test("unsafe image references are not rewritten to the image route", async ({ page }) => {
+  test("rejected image references are removed before insertion and make no request at all", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     const requests = trackImageRequests(page);
+    const allRequests = trackAllRequests(page);
     await routeFixtures(page, [
       {
         name: BLOG,
         contentRoot: "content",
         files: { "photo.md": UNSAFE_MD },
-        images: { "content/Images/photo.png": RED_PNG_B64 },
+        images: {
+          "content/Images/photo.png": RED_PNG_B64,
+          "content/Images/vec.png": BLUE_PNG_B64,
+        },
       },
     ]);
 
     const editor = await openEditorFor(page, BLOG, "Unsafe Images");
     const preview = await switchToPreview(editor);
-    const imgs = preview.locator("img");
-    await expect(imgs).toHaveCount(4);
 
-    // The safe reference is rewritten and loads real pixels.
+    // The two SAFE repository references are the only images that ever
+    // enter the live DOM: both rewritten to the route before insertion,
+    // and both load real pixels.
     const safe = preview.locator('img[alt="safe"]');
     await expect(safe).toHaveAttribute("src",
       `/api/repos/${OWNER}/${BLOG}/content/image?path=${encodeURIComponent("content/Images/photo.png")}`,
@@ -448,23 +507,89 @@ test.describe("article preview repository images (task 4.2)", () => {
     await waitForLoaded(safe);
     expect(await readPixel(safe)).toEqual([255, 0, 0]);
 
-    // Traversal that escapes the repository root, an absolute path, and an
-    // unsupported format all keep their authored src — never the route.
-    const traverse = preview.locator('img[alt="traverse"]');
-    await expect(traverse).toHaveAttribute("src", "../../secret.png");
-    const abs = preview.locator('img[alt="abs"]');
-    await expect(abs).toHaveAttribute("src", "/abs.png");
-    const unsup = preview.locator('img[alt="unsup"]');
-    await expect(unsup).toHaveAttribute("src", "notes.txt");
-    for (const bad of [traverse, abs, unsup]) {
-      const src = (await bad.getAttribute("src")) ?? "";
-      expect(src).not.toContain("/content/image");
-    }
+    // The srcset vector: a real-browser request trace showed that a
+    // sanitized <img srcset=...> inserted into the live DOM makes a
+    // request for the srcset URL, so the attribute must not reach the
+    // DOM. Here the img's safe repository `src` survives (rewritten to
+    // the route) and loads, but the `srcset` attribute is stripped by
+    // the sanitizer before insertion and no request is ever made for
+    // the srcset URL.
+    const vec = preview.locator('img[alt="vec"]');
+    await expect(vec).toHaveAttribute("src",
+      `/api/repos/${OWNER}/${BLOG}/content/image?path=${encodeURIComponent("content/Images/vec.png")}`,
+    );
+    await expect(vec).not.toHaveAttribute("srcset");
+    await waitForLoaded(vec);
+    expect(await readPixel(vec)).toEqual([0, 0, 255]);
 
-    // Exactly one image-route request: the safe image only. No request may
-    // carry a traversal, absolute, or unsupported reference — so an unsafe
-    // reference can never load an image from the wrong location.
-    expect(requests).toHaveLength(1);
-    expect(imageRoutePath(requests[0])).toBe("content/Images/photo.png");
+    // Every rejected reference (traversal escaping the repository root, an
+    // absolute path, an unsupported format) was removed from the preview
+    // BEFORE insertion: no src, no element, no request.
+    await expect(preview.locator("img")).toHaveCount(2);
+    await expect(preview.locator('img[alt="traverse"]')).toHaveCount(0);
+    await expect(preview.locator('img[alt="abs"]')).toHaveCount(0);
+    await expect(preview.locator('img[alt="unsup"]')).toHaveCount(0);
+
+    // Exactly two image-route requests: the two safe images only, and each
+    // request maps to one of the two authored safe images (no other
+    // repository path was ever requested through the image route).
+    expect(requests).toHaveLength(2);
+    const requestedPaths = new Set(requests.map(imageRoutePath));
+    expect(requestedPaths).toEqual(
+      new Set(["content/Images/photo.png", "content/Images/vec.png"]),
+    );
+
+    // No request of ANY kind was made for a rejected reference — none of
+    // the authored URLs (including the srcset URL) was ever resolved by
+    // the browser.
+    for (const marker of ["secret.png", "/abs.png", "notes.txt", "img.example"]) {
+      expect(allRequests.filter((url) => url.includes(marker)), marker).toEqual([]);
+    }
+    // No preliminary request to the authored SPA-relative URL either.
+    expect(allRequests.filter((url) => url.includes("Images/photo.png"))).toEqual([]);
+  });
+
+  test("an allowed external image keeps its authored URL and its locally mocked request is observed", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const requests = trackImageRequests(page);
+    const allRequests = trackAllRequests(page);
+    const EXT_IMAGE = "https://ext.example/external.png";
+    // Local mock for the external host: the request is observed and
+    // answered by Playwright — no live external contact.
+    await page.route("https://ext.example/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: Buffer.from(GREEN_PNG_B64, "base64"),
+      }),
+    );
+    await routeFixtures(page, [
+      {
+        name: BLOG,
+        contentRoot: "content",
+        files: { "ext.md": EXT_MD },
+        images: {},
+      },
+    ]);
+
+    const editor = await openEditorFor(page, BLOG, "External Image");
+    const preview = await switchToPreview(editor);
+
+    // The allowed external http(s) reference remains in the preview with
+    // its URL unchanged: not rewritten to the image route, not dropped.
+    const ext = preview.locator('img[alt="external"]');
+    await expect(ext).toHaveCount(1);
+    await expect(ext).toHaveAttribute("src", EXT_IMAGE);
+
+    // The browser makes the request for the authored external URL; the
+    // bytes served by the local mock decode (cross-origin, so verified via
+    // naturalWidth — a canvas readback would hit canvas tainting).
+    await waitForLoaded(ext);
+    await waitForDecoded(ext);
+    const externalRequests = allRequests.filter((url) => url.includes("ext.example"));
+    expect(externalRequests).toEqual([EXT_IMAGE]);
+
+    // It is external, not repository-relative: no image-route request.
+    expect(requests).toEqual([]);
   });
 });

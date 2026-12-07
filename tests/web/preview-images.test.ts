@@ -1,6 +1,8 @@
+// @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
 import {
   SUPPORTED_IMAGE_EXTENSIONS,
+  finalizePreviewImages,
   rewritePreviewImageSrc,
 } from "../../src/web/preview-images";
 
@@ -78,6 +80,29 @@ describe("rewritePreviewImageSrc", () => {
         articlePath: "2026/post.md",
       }),
     ).toBeNull();
+  });
+
+  it("resolves against the article directory when the article is a top-level file", () => {
+    // Article at content/photo.md: its directory is the content root, not
+    // "content/photo.md" — a same-directory image is content/photo.png.
+    expect(
+      rewritePreviewImageSrc({
+        src: "photo.png",
+        owner: "octo",
+        repo: "blog",
+        contentRoot: "content",
+        articlePath: "photo.md",
+      }),
+    ).toBe(route("content/photo.png"));
+    expect(
+      rewritePreviewImageSrc({
+        src: "Images/photo.png",
+        owner: "octo",
+        repo: "blog",
+        contentRoot: "content",
+        articlePath: "photo.md",
+      }),
+    ).toBe(route("content/Images/photo.png"));
   });
 
   it("accepts supported extensions case-insensitively", () => {
@@ -181,5 +206,122 @@ describe("SUPPORTED_IMAGE_EXTENSIONS", () => {
     expect([...SUPPORTED_IMAGE_EXTENSIONS].sort()).toEqual(
       ["gif", "jpeg", "jpg", "png", "webp"].sort(),
     );
+  });
+});
+
+/** Parse an already-finalized HTML string in a detached container. */
+const docImgs = (html: string): HTMLImageElement[] => {
+  const container = document.createElement("div");
+  container.innerHTML = html;
+  return Array.from(container.querySelectorAll("img"));
+};
+
+describe("finalizePreviewImages (task 4.2 review fix)", () => {
+  it("rewrites a safe relative image to the route URL in sanitized HTML", () => {
+    const out = finalizePreviewImages(
+      '<p>before</p><img src="Images/photo.png" alt="p"><p>after</p>',
+      CONTEXT,
+    );
+    const expected = route("journal/2026/Images/photo.png");
+    // The src is rewritten IN PLACE on the sanitized string, before that
+    // string is parsed into the live DOM (no post-insertion mutation).
+    expect(out).toBe(`<p>before</p><img src="${expected}" alt="p"><p>after</p>`);
+    // The authored SPA-relative URL must not survive into the live HTML.
+    expect(out).not.toContain('src="Images/photo.png"');
+    const imgs = docImgs(out);
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute("src")).toBe(expected);
+  });
+
+  it("leaves external http(s) images and non-image content untouched", () => {
+    const out = finalizePreviewImages(
+      '<img src="https://example.com/i.png" alt="e"><a href="https://example.com/safe">x</a>',
+      CONTEXT,
+    );
+    expect(out).toContain('src="https://example.com/i.png"');
+    expect(out).toContain('href="https://example.com/safe"');
+  });
+
+  it("removes rejected image elements before insertion — no src, no element, no request", () => {
+    const out = finalizePreviewImages(
+      [
+        '<img src="../../../secret.png" alt="traverse">',
+        '<img src="/abs.png" alt="abs">',
+        '<img src="notes.txt" alt="txt">',
+        '<img src="data:image/png;base64,iVBORw0KGgo=" alt="data">',
+        '<img alt="naked">', // the sanitizer already stripped the src
+      ].join(""),
+      CONTEXT,
+    );
+    const imgs = docImgs(out);
+    // Only the src-less element survives; every rejected reference is gone.
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute("alt")).toBe("naked");
+    expect(imgs[0].hasAttribute("src")).toBe(false);
+    for (const marker of ["secret.png", "/abs.png", "notes.txt", "data:image/png"]) {
+      expect(out, marker).not.toContain(marker);
+    }
+  });
+
+  it("removes a src-less empty-string src (it would request the page URL)", () => {
+    const out = finalizePreviewImages('<img src="" alt="empty">', CONTEXT);
+    const imgs = docImgs(out);
+    expect(imgs).toHaveLength(0);
+  });
+
+  it("is idempotent: finalizing already-finalized HTML changes nothing", () => {
+    const once = finalizePreviewImages('<img src="photo.png" alt="a">', CONTEXT);
+    expect(finalizePreviewImages(once, CONTEXT)).toBe(once);
+  });
+
+  it("leaves no trace of rejected image sources in the output (all three outcomes)", () => {
+    const out = finalizePreviewImages(
+      [
+        '<img src="photo.png" alt="safe">',
+        '<img src="/abs.png" alt="bad">',
+        '<img src="https://example.com/i.png" alt="ext">',
+      ].join(""),
+      CONTEXT,
+    );
+    expect(out).not.toContain("data-orig-src");
+    const imgs = docImgs(out);
+    // Rejected image gone; safe image rewritable to the route; external kept.
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0].getAttribute("src")).toBe(route("journal/2026/photo.png"));
+    expect(imgs[1].getAttribute("src")).toBe("https://example.com/i.png");
+  });
+
+  it("round-trips sanitizer entity escaping (exactly one decode level)", () => {
+    const out = finalizePreviewImages(
+      '<img src="https://example.com/?a=1&amp;b=2" alt="esc">',
+      CONTEXT,
+    );
+    const imgs = docImgs(out);
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute("src")).toBe("https://example.com/?a=1&b=2");
+  });
+  it("round-trips numeric character references in attribute values", () => {
+    // DOMPurify may serialize a `&` inside an attribute as `&#38;`; the
+    // finalizer must decode the entity, keep/rewrite the URL, and re-encode
+    // it so the live DOM ends up with the exact authored value.
+    const out = finalizePreviewImages(
+      '<img src="https://example.com/a.png?x=1&#38;y=2" alt="n">',
+      CONTEXT,
+    );
+    expect(out).toBe('<img src="https://example.com/a.png?x=1&amp;y=2" alt="n">');
+    const imgs = docImgs(out);
+    expect(imgs[0].getAttribute("src")).toBe("https://example.com/a.png?x=1&y=2");
+  });
+
+  it("drops an external URL whose entity-decoded value carries an attribute-breaking quote", () => {
+    // The sanitizer serializes a raw `"` in the URL as `&quot;`; once the
+    // finalizer decodes it back, the URL no longer matches the syntactically
+    // safe external-URL shape, so the reference is rejected (no element,
+    // no request) rather than re-emitted.
+    const out = finalizePreviewImages(
+      '<img src="https://example.com/pic.png?a=1&amp;b=&quot;x&quot;" alt="q">',
+      CONTEXT,
+    );
+    expect(out).toBe("");
   });
 });

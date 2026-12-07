@@ -14,11 +14,18 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
  * An execution sentinel proves no script or event handler runs; safe
  * Markdown (headings, emphasis, lists, links, images) still renders, and
  * external links get target=_blank + rel=noopener noreferrer while relative
- * links stay SPA-routable.
+ * links stay SPA-routable. The one external image in the safe content keeps
+ * its authored URL and its request is intercepted by a local Playwright
+ * mock (no live external contact) — observed as exactly one request for
+ * the authored URL.
  */
 
 const OWNER = "octo";
 const BLOG = "blog";
+
+/** Deterministic 1×1 PNG pixel (magic 89 50 4E 47 0D 0A 1A 0A). */
+const RED_PNG_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4z8AAAAMBAQD3A0FDAAAAAElFTkSuQmCC";
 
 /**
  * One XSS vector per line, separated by blank lines so `marked` parses each
@@ -122,6 +129,15 @@ async function routeConnectedXssFixtures(page: Page): Promise<void> {
       body: JSON.stringify({ type: "file", path, content, sha: "sha-x", size: content.length }),
     });
   });
+  // The safe content's external image is intercepted locally: its request
+  // is observed and answered by Playwright — no live external contact.
+  await page.route("https://example.com/i.png", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "image/png",
+      body: Buffer.from(RED_PNG_B64, "base64"),
+    }),
+  );
 }
 
 /** Navigate to Articles, select the fixture repository, and open the editor. */
@@ -146,6 +162,28 @@ function xssTriggered(page: Page): Promise<boolean> {
   return page.evaluate(
     () => (globalThis as { __xssTriggered: boolean }).__xssTriggered,
   );
+}
+
+/** Poll until the image element reports it has finished loading. */
+async function waitForLoaded(img: Locator): Promise<void> {
+  await expect
+    .poll(async () =>
+      img.evaluate((el) => (el instanceof HTMLImageElement ? el.complete : false)),
+    )
+    .toBe(true);
+}
+
+/**
+ * Poll until the image has decoded real pixels (`naturalWidth > 0`).
+ * Unlike a canvas readback this works for cross-origin images: the mock is
+ * a different origin, so `getImageData` would hit canvas tainting.
+ */
+async function waitForDecoded(img: Locator): Promise<void> {
+  await expect
+    .poll(async () =>
+      img.evaluate((el) => (el instanceof HTMLImageElement ? el.naturalWidth : -1)),
+    )
+    .toBeGreaterThan(0);
 }
 
 test.describe("article editor Preview (task 4.2) — real sanitizer in a real browser", () => {
@@ -173,12 +211,10 @@ test.describe("article editor Preview (task 4.2) — real sanitizer in a real br
     await expect(article.locator("script")).toHaveCount(0);
     await expect(article.locator("iframe")).toHaveCount(0);
     await expect(article.locator("object")).toHaveCount(0);
-    expect(
-      await article
-        .locator('img[src="missing"]')
-        .getAttribute("onerror")
-        .catch(() => null),
-    ).toBeNull();
+    // The unsafe <img src="missing"> reference is rejected outright (no
+    // supported image extension): the element is dropped entirely — no
+    // element, no onerror handler, no request.
+    await expect(article.locator('img[src="missing"]')).toHaveCount(0);
     // <svg> is forbidden outright (it can embed scripts and an empty <svg>
     // renders at a 300px default width), so none may survive.
     await expect(article.locator("svg")).toHaveCount(0);
@@ -210,6 +246,13 @@ test.describe("article editor Preview (task 4.2) — real sanitizer in a real br
   });
 
   test("safe Markdown renders: headings, emphasis, lists, external + relative links, and image", async ({ page }) => {
+    // Registered before the preview switch so the image request — fired
+    // when the sanitized preview is inserted into the live DOM — is
+    // observed; the local mock answers it (no live external contact).
+    const extRequests: string[] = [];
+    page.on("request", (req) => {
+      if (req.url().includes("example.com/i.png")) extRequests.push(req.url());
+    });
     const editor = await openEditorOnXss(page);
     await editor.getByRole("button", { name: "Preview", exact: true }).click();
     const article = editor.locator(".article-editor-preview .markdown-preview");
@@ -231,8 +274,16 @@ test.describe("article editor Preview (task 4.2) — real sanitizer in a real br
     await expect(internal).not.toHaveAttribute("target");
     await expect(internal).not.toHaveAttribute("rel");
 
-    // Safe external image survives sanitization.
-    await expect(article.locator('img[src="https://example.com/i.png"]')).toHaveCount(1);
+    // Safe external image survives sanitization with its URL unchanged, and
+    // the browser actually requests it — exactly once, for the authored
+    // URL — with the bytes decoded (the local mock's pixel, verified via
+    // naturalWidth: a canvas readback would hit cross-origin tainting).
+    const extImg = article.locator('img[src="https://example.com/i.png"]');
+    await expect(extImg).toHaveCount(1);
+    await expect(extImg).toHaveAttribute("src", "https://example.com/i.png");
+    await waitForLoaded(extImg);
+    await waitForDecoded(extImg);
+    expect(extRequests).toEqual(["https://example.com/i.png"]);
   });
 
   test("toggling never mutates the source body or blob SHA; Back returns to the list", async ({ page }) => {

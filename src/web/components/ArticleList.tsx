@@ -121,6 +121,15 @@ interface EditorDraft {
    * row when it is still visible (task 3.5).
    */
   originPath: string | null;
+  /**
+   * Repository key (`owner/name`) this draft was opened in. The editor
+   * only renders under that repository: when the selection changes, the
+   * closing render must not re-render the draft's preview under the new
+   * repository's image context (task 4.2 review) — that would rewrite its
+   * relative image sources against a repository the article does not
+   * belong to and fire a request for it.
+   */
+  repoKey: string;
 }
 
 interface ArticleListProps {
@@ -1043,6 +1052,17 @@ export function ArticleList({ client, session }: ArticleListProps) {
     selectionKey !== null &&
     state.kind !== "loading" &&
     state.repoKey !== selectionKey;
+  // The editor's draft belongs to the repository it was opened in. Between
+  // a repository switch and the reset effect above (which closes the
+  // editor), there is one render where the selection has already moved on:
+  // rendering the editor in that frame would rewrite the draft's preview
+  // image sources against the new repository and fire a request for it.
+  // The list renders instead (with the stale-state skeleton), and the
+  // editor renders only while its repository is the current selection
+  // (task 4.2 review: no image request for a repository the user is
+  // leaving).
+  const editorActive =
+    editor !== null && selectionKey !== null && editor.repoKey === selectionKey;
 
   // Task 3.4: exactly the renders in which the bounded skeleton is visible
   // — a fresh load of the selected repository, or a previous repository's
@@ -1164,6 +1184,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
             sha: created.sha,
             title,
             originPath: created.path,
+            repoKey: `${selected.owner}/${selected.name}`,
           });
           load();
         })
@@ -1218,6 +1239,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
               sha: result.sha,
               title: row.title,
               originPath: row.path,
+              repoKey: key,
             });
           } else {
             setEditNotice(
@@ -1353,11 +1375,11 @@ export function ArticleList({ client, session }: ArticleListProps) {
         // the editor is open the dashboard header (and its Articles h1) is
         // not rendered at all, so the region points at the editor's visible
         // h1 instead — it always references a heading that exists.
-        editor === null ? "screen-articles-heading" : "article-editor-heading"
+        editorActive ? "article-editor-heading" : "screen-articles-heading"
       }
       aria-busy={showingSkeleton}
     >
-      {editor === null && (
+      {!editorActive && (
         <div className="screen-header">
           <h1 id="screen-articles-heading">Articles</h1>
           <SelectedRepositoryLabel />
@@ -1551,7 +1573,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
       )}
 
       {(repositoryStatus === "ready" && selected !== null) && (
-        editor !== null ? (
+        editorActive ? (
           <EditorView
             path={editor.path}
             content={editor.content}
