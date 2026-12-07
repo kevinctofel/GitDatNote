@@ -174,6 +174,53 @@ export class ApiClient {
   }
 
   /**
+   * Update an existing file (UI task 4.3) via
+   * `PUT /api/repos/{owner}/{repo}/content`.
+   *
+   * `path` is relative to the repository's configured content root;
+   * `content` is the new full-file content (front matter plus body);
+   * `expectedSha` is the latest server-returned blob SHA for that file —
+   * the server compares it against the current blob and answers 409
+   * `BLOB_CONFLICT` when it is stale (the task 4.4 conflict UX handles the
+   * result; this client never refetches over unsaved edits). Success is 200
+   * with the updated file's `{ path, sha }`; `sha` is the new blob SHA and
+   * must become `expectedSha` for the next save.
+   *
+   * Like `createContent`, the session-specific CSRF token travels
+   * exclusively in the `X-CSRF-Token` header and a missing or malformed
+   * token rejects before any network request is made.
+   */
+  async updateContent(
+    owner: string,
+    repo: string,
+    path: string,
+    content: string,
+    expectedSha: string,
+    csrfToken: string,
+    message?: string,
+  ): Promise<{ path: string; sha: string }> {
+    if (!CSRF_TOKEN_PATTERN.test(csrfToken)) {
+      throw new ApiError(errorDetail("CSRF_INVALID"));
+    }
+    const body: Record<string, unknown> = { path, content, expectedSha };
+    if (message !== undefined) {
+      body.message = message;
+    }
+    return this.request<{ path: string; sha: string }>(
+      `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/content`,
+      createResultSchema,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken,
+        },
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
+  /**
    * Start GitHub sign-in with exactly one top-level navigation to
    * `/api/auth/github/start` — no fetch probe. The server owns every failure
    * mode: it answers with a safe, labeled error page or redirects the

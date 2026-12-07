@@ -853,12 +853,12 @@ describe("Editor visible text pairings (review/task-4.1 regression)", () => {
   const CRUMBS_RULE = articleRule("\\.article-editor-crumbs");
   const TITLE_LABEL_RULE = articleRule("\\.article-editor-title-label");
   const SHA_RULE = articleRule("\\.article-editor-sha");
-  // Publish remains the truthful muted/disabled control (task 4.2 did not
-  // change it). Preview left this group: it is now the working Write/Preview
-  // segmented toggle, guarded separately below.
-  const PUBLISH_RULE = articleRule(
-    "\\.article-editor-publish-primary,\\s*\\.article-editor-publish-caret",
-  );
+  // Task 4.3: Publish became the live primary action — the approved
+  // primary-button pairing (--text-on-accent-strong on --accent-strong),
+  // the same pairing the New Article submit uses. The caret split remains
+  // the unavailable advanced-options placeholder with honest muted styling.
+  const PUBLISH_PRIMARY_RULE = articleRule("\\.article-editor-publish-primary");
+  const PUBLISH_CARET_RULE = articleRule("\\.article-editor-publish-caret");
   const INSPECTOR_TOGGLE_RULE = articleRule(
     "\\.article-editor-inspector-toggle",
   );
@@ -881,17 +881,26 @@ describe("Editor visible text pairings (review/task-4.1 regression)", () => {
     }
   });
 
-  it("Publish keeps the truthful muted --text-tertiary styling; the inspector toggle stays enabled", () => {
-    // Publish is unavailable until its task: muted label on a muted fill
-    // with not-allowed — never styled like an active button, never
-    // brightened into a claim of availability.
-    expect(requireDecl(PUBLISH_RULE, "color")).toBe(
+  it("Publish uses the approved primary-button pairing; the caret split stays the muted placeholder; the inspector toggle stays enabled", () => {
+    // Task 4.3: Publish is a live action and declares the exact primary-
+    // button pairing Task 1.2 approved (label on strong accent) — never
+    // a muted or disabled look while enabled.
+    expect(requireDecl(PUBLISH_PRIMARY_RULE, "color")).toBe(
+      "var(--text-on-accent-strong)",
+    );
+    expect(requireDecl(PUBLISH_PRIMARY_RULE, "background")).toBe(
+      "var(--accent-strong)",
+    );
+    expect(requireDecl(PUBLISH_PRIMARY_RULE, "cursor")).toBe("pointer");
+    // The advanced-options caret (a later task) keeps its truthful
+    // muted/unavailable styling.
+    expect(requireDecl(PUBLISH_CARET_RULE, "color")).toBe(
       "var(--text-tertiary)",
     );
-    expect(requireDecl(PUBLISH_RULE, "background")).toBe(
+    expect(requireDecl(PUBLISH_CARET_RULE, "background")).toBe(
       "var(--surface-sunken)",
     );
-    expect(requireDecl(PUBLISH_RULE, "cursor")).toBe("not-allowed");
+    expect(requireDecl(PUBLISH_CARET_RULE, "cursor")).toBe("not-allowed");
     // The Details inspector toggle is a working control and keeps its
     // enabled styling (no local surface — it sits on the panel/app surface).
     expect(requireDecl(INSPECTOR_TOGGLE_RULE, "color")).toBe(
@@ -900,6 +909,19 @@ describe("Editor visible text pairings (review/task-4.1 regression)", () => {
     expect(requireDecl(INSPECTOR_TOGGLE_RULE, "background")).toBe("none");
     expect(requireDecl(INSPECTOR_TOGGLE_RULE, "cursor")).toBe("pointer");
   });
+
+  it.each(PALETTES.flatMap((palette) => MODES.map((mode) => ({ palette, mode }))))(
+    "Publish primary label clears 4.5:1 on its strong accent for $palette/$mode",
+    ({ palette, mode }) => {
+      const tokens = tokenMapFor(palette, mode);
+      const fg = resolveColor(tokenOf(requireDecl(PUBLISH_PRIMARY_RULE, "color")), tokens);
+      const bg = resolveColor(tokenOf(requireDecl(PUBLISH_PRIMARY_RULE, "background")), tokens);
+      expect(
+        contrastRatio(fg, bg),
+        `${palette}/${mode}: publish label ${fg} on ${bg}`,
+      ).toBeGreaterThanOrEqual(4.5);
+    },
+  );
 
   it.each(PALETTES.flatMap((palette) => MODES.map((mode) => ({ palette, mode }))))(
     "visible editor text on --surface-app clears 4.5:1 for $palette/$mode",

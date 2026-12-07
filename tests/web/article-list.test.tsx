@@ -53,6 +53,7 @@ import { buildFrontMatter } from "../../src/shared/frontMatter";
 import { generateSlug } from "../../src/shared/slug";
 import { App } from "../../src/web/App";
 import { ThemeProvider } from "../../src/web/theme/theme-provider";
+import { ArticleEditorForTest } from "../../src/web/components/ArticleList";
 import { flush, mount, rerender } from "./test-utils";
 
 const CONNECTED: SessionOutcome = {
@@ -156,6 +157,12 @@ interface ContentClientOptions {
   deferReadFor?: string;
   /** Fixture key whose root listing never settles (manual resolution). */
   deferListingFor?: string;
+  /** Task 4.3: updateContent resolves with this result (default: path + "sha-updated"). */
+  updateResult?: { path: string; sha: string };
+  /** Task 4.3: updateContent rejects with this detail. */
+  updateReject?: ErrorDetail;
+  /** Task 4.3: updateContent never settles until resolveUpdate() is called. */
+  deferUpdate?: boolean;
 }
 
 interface CreateCall {
@@ -167,22 +174,38 @@ interface CreateCall {
   message?: string;
 }
 
+interface UpdateCall {
+  owner: string;
+  repo: string;
+  path: string;
+  content: string;
+  expectedSha: string;
+  csrfToken: string;
+  message?: string;
+}
+
 interface ContentClient {
   client: ApiClient;
   calls: Array<{ owner: string; repo: string; path: string }>;
   createCalls: CreateCall[];
+  updateCalls: UpdateCall[];
   resolveDeferredListing: (key: string) => void;
   /** Reject the deferred root listing with an optional error detail. */
   rejectDeferredListing: (key: string, detail?: ErrorDetail) => void;
   resolveCreate: () => void;
   /** Reject the deferred create with an optional error detail. */
   rejectCreate: (detail?: ErrorDetail) => void;
+  /** Resolve the deferred update with an explicit result. */
+  resolveUpdate: (value: { path: string; sha: string }) => void;
+  /** Reject the deferred update with an optional error detail. */
+  rejectUpdate: (detail?: ErrorDetail) => void;
   resolveDeferredRead: (key: string) => void;
 }
 
 function makeContentClient(options: ContentClientOptions): ContentClient {
   const calls: Array<{ owner: string; repo: string; path: string }> = [];
   const createCalls: CreateCall[] = [];
+  const updateCalls: UpdateCall[] = [];
   const deferredResolvers = new Map<
     string,
     { resolve: (value: ContentResult) => void; reject: (error: Error) => void }
@@ -195,6 +218,9 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
   let createResolve: ((value: { path: string; sha: string }) => void) | null =
     null;
   let createReject: ((error: Error) => void) | null = null;
+  let updateResolve: ((value: { path: string; sha: string }) => void) | null =
+    null;
+  let updateRejectFn: ((error: Error) => void) | null = null;
 
   const client = {
     getSession: () =>
@@ -293,12 +319,44 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
         options.createResult ?? { path, sha: "sha-created" },
       );
     },
+    updateContent(
+      owner: string,
+      repo: string,
+      path: string,
+      content: string,
+      expectedSha: string,
+      csrfToken: string,
+      message?: string,
+    ): Promise<{ path: string; sha: string }> {
+      updateCalls.push({
+        owner,
+        repo,
+        path,
+        content,
+        expectedSha,
+        csrfToken,
+        message,
+      });
+      if (options.updateReject !== undefined) {
+        return Promise.reject(new ApiError(options.updateReject));
+      }
+      if (options.deferUpdate) {
+        return new Promise<{ path: string; sha: string }>((resolve, reject) => {
+          updateResolve = resolve;
+          updateRejectFn = reject;
+        });
+      }
+      return Promise.resolve(
+        options.updateResult ?? { path, sha: "sha-updated" },
+      );
+    },
   } as unknown as ApiClient;
 
   return {
     client,
     calls,
     createCalls,
+    updateCalls,
     resolveCreate(): void {
       const last = createCalls[createCalls.length - 1];
       const result =
@@ -322,6 +380,24 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
       createReject?.(error);
       createResolve = null;
       createReject = null;
+    },
+    resolveUpdate(value: { path: string; sha: string }): void {
+      updateResolve?.(value);
+      updateResolve = null;
+      updateRejectFn = null;
+    },
+    rejectUpdate(detail?: ErrorDetail): void {
+      const error = new ApiError(
+        detail ?? {
+          code: "GITHUB_UNAVAILABLE",
+          message: "GitHub is temporarily unavailable.",
+          retryable: true,
+          status: 502,
+        },
+      );
+      updateRejectFn?.(error);
+      updateResolve = null;
+      updateRejectFn = null;
     },
     resolveDeferredRead(key: string): void {
       const rel = key.slice(key.lastIndexOf("/") + 1);
@@ -1395,8 +1471,10 @@ describe("article list — New Article (task 3.3)", () => {
       expect(mounted.host.innerHTML).not.toContain(TEST_CSRF);
 
       // A successful create opens the Task 4.1 editor on the new file:
-      // the canvas shows the body, the title reflects the file, the
-      // status pill is truthful, and nothing claims content is saved.
+      // the canvas shows the body, the title reflects the file, and the
+      // save status is truthful — Task 4.3 makes the editor writable when
+      // the session has write access and a CSRF token, so a freshly created
+      // (unmodified) file reports clean, with Save/Publish enabled.
       const editor = mounted.host.querySelector(".article-editor");
       expect(editor).not.toBeNull();
       expect(
@@ -1413,7 +1491,13 @@ describe("article list — New Article (task 3.3)", () => {
       ).toContain("sha-created");
       expect(
         editor!.querySelector(".article-editor-save-status")!.textContent,
-      ).toContain("Read-only");
+      ).toBe("All changes saved.");
+      expect(
+        editor!.querySelector("button.article-editor-save")!.disabled,
+      ).toBe(false);
+      expect(
+        editor!.querySelector("button.article-editor-publish-primary")!.disabled,
+      ).toBe(false);
       // The form closes and is cleared after success, and the Task 4.1
       // layout makes the editor the whole content area: the dashboard
       // screen header (New Article control and search) is gone while the
@@ -3219,7 +3303,7 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
     }
   });
 
-  it("a file without a title falls back to the file name in the breadcrumb and title input", async () => {
+  it("a file without a title shows an empty title field (with the Untitled placeholder) and the file name in the breadcrumb", async () => {
     window.innerWidth = 1024;
     const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
     const mounted = await renderApp(client);
@@ -3231,8 +3315,12 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
       expect(crumbTitle).not.toBeNull();
       expect(crumbTitle!.textContent).toBe("no-title");
 
+      // Task 4.3: the input holds the editable title — empty when the file
+      // has none — with the "Untitled" placeholder, never a silent fallback
+      // that would be saved as a title.
       const title = editor.querySelector<HTMLInputElement>(".article-editor-title-input");
-      expect(title!.value).toBe("no-title");
+      expect(title!.value).toBe("");
+      expect(title!.getAttribute("placeholder")).toBe("Untitled");
 
       const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
       expect(canvas!.value).toBe("Body of a post with no front-matter title.\n");
@@ -3241,7 +3329,7 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
     }
   });
 
-  it("Split Publish and the initial four-tool toolbar are visibly unavailable with user-facing explanations; Preview is the working Write/Preview toggle", async () => {
+  it("Publish/Save stay disabled with the session's honest denial reason when no CSRF token is available; the caret split and toolbar stay placeholders; Preview is the working Write/Preview toggle", async () => {
     window.innerWidth = 1024;
     const { client } = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
     const mounted = await renderApp(client);
@@ -3255,14 +3343,25 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
       expect(modeButton(editor, "Write").disabled).toBe(false);
       expect(modeButton(editor, "Write").getAttribute("aria-pressed")).toBe("true");
 
-      // Split Publish: primary + chevron, both disabled with explanations.
+      // Task 4.3: without a usable CSRF token, Save and Publish are
+      // disabled with the honest session denial reason (no token means no
+      // protected write request may be issued); the advanced-options
+      // caret remains the later-task placeholder.
+      const save = editor.querySelector<HTMLButtonElement>(".article-editor-save");
       const publish = editor.querySelector<HTMLButtonElement>(".article-editor-publish-primary");
       const caret = editor.querySelector<HTMLButtonElement>(".article-editor-publish-caret");
+      expect(save).not.toBeNull();
       expect(publish).not.toBeNull();
       expect(caret).not.toBeNull();
+      expect(save!.disabled).toBe(true);
       expect(publish!.disabled).toBe(true);
       expect(caret!.disabled).toBe(true);
-      expect(publish!.getAttribute("title")).toContain("later update");
+      expect(save!.getAttribute("title")).toBe(
+        "Saving requires a connected session with write access.",
+      );
+      expect(publish!.getAttribute("title")).toBe(
+        "Saving requires a connected session with write access.",
+      );
       expect(caret!.getAttribute("title")).toContain("later update");
       expect(caret!.getAttribute("aria-label")).not.toBeNull();
 
@@ -3845,4 +3944,636 @@ Internal [home](/home) and [another post](../journal/one) plus [external](https:
     }
   });
 
+});
+
+describe("article editor — Task 4.3 save and publish", () => {
+  // Same in-memory localStorage stand-in the 4.1/4.2 blocks install: this
+  // happy-dom environment exposes no window.localStorage.
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() {
+        return store.size;
+      },
+    };
+    Object.defineProperty(window, "localStorage", {
+      value: storage,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  // A file carrying front matter the shared parser refuses (unterminated
+  // block). The list level turns this into an honest error, so the
+  // editor-level guard is exercised through the test-only mount hook.
+  const BROKEN_CONTENT =
+    "---\ntitle: Broken\nBody text with no closing front-matter delimiter.\n";
+
+  const ODD_FILES: Record<string, string> = {
+    ...BLOG_FILES,
+    "octo/blog/odd.md": `---
+title: "Odd Fields"
+description: "Extra fields survive."
+layout: post
+comments: false
+eleventy: false
+date: 2024-12-31
+tags: [linux, misc]
+---
+Original body.
+`,
+  };
+
+  async function openLoadedBlog(host: HTMLElement): Promise<void> {
+    await openArticles(host);
+    await selectRepo(host, "octo", "blog");
+  }
+
+  async function openEditor(host: HTMLElement, title: string): Promise<HTMLElement> {
+    const row = rowFor(host, title);
+    if (row === null) throw new Error(`no row titled ${title}`);
+    const primary = row.querySelector<HTMLButtonElement>(".article-row-action");
+    if (primary === null) throw new Error("row has no primary action");
+    await act(async () => {
+      primary.click();
+    });
+    await flush();
+    const editor = host.querySelector<HTMLElement>(".article-editor");
+    if (editor === null) throw new Error("editor did not render");
+    return editor;
+  }
+
+  function statusLine(editor: HTMLElement): string {
+    const line = editor.querySelector(".article-editor-save-status");
+    if (line === null) throw new Error("no status line rendered");
+    return line.textContent ?? "";
+  }
+
+  function statusPill(editor: HTMLElement): string | null {
+    const draft = editor.querySelector(".article-editor-status-pill--draft");
+    if (draft !== null) return draft.textContent;
+    const published = editor.querySelector(".article-editor-status-pill--published");
+    return published !== null ? published.textContent : null;
+  }
+
+  function shaLabel(editor: HTMLElement): string {
+    const sha = editor.querySelector(".article-editor-sha");
+    if (sha === null) throw new Error("no SHA span rendered");
+    return sha.textContent ?? "";
+  }
+
+  function titleInput(editor: HTMLElement): HTMLInputElement {
+    const el = editor.querySelector<HTMLInputElement>(".article-editor-title-input");
+    if (el === null) throw new Error("no title input rendered");
+    return el;
+  }
+
+  function canvas(editor: HTMLElement): HTMLTextAreaElement {
+    const el = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+    if (el === null) throw new Error("no canvas rendered");
+    return el;
+  }
+
+  function saveButton(editor: HTMLElement): HTMLButtonElement {
+    const el = editor.querySelector<HTMLButtonElement>(".article-editor-save");
+    if (el === null) throw new Error("no save button rendered");
+    return el;
+  }
+
+  function publishButton(editor: HTMLElement): HTMLButtonElement {
+    const el = editor.querySelector<HTMLButtonElement>(".article-editor-publish-primary");
+    if (el === null) throw new Error("no publish button rendered");
+    return el;
+  }
+
+  function saveErrorBanner(editor: HTMLElement): HTMLElement | null {
+    return editor.querySelector(".article-editor-save-error");
+  }
+
+  function retryButton(editor: HTMLElement): HTMLButtonElement {
+    const el = editor.querySelector<HTMLButtonElement>(".article-editor-save-retry");
+    if (el === null) throw new Error("no retry button rendered");
+    return el;
+  }
+
+  function backButton(editor: HTMLElement): HTMLButtonElement {
+    const el = editor.querySelector<HTMLButtonElement>(".article-editor-back");
+    if (el === null) throw new Error("no back button rendered");
+    return el;
+  }
+
+  async function setField(
+    el: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+  ): Promise<void> {
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
+    await act(async () => {
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  async function clickButton(el: HTMLButtonElement): Promise<void> {
+    await act(async () => {
+      el.click();
+    });
+    await flush();
+  }
+
+  it("draft Save keeps the draft field, sends stored SHA as expectedSha plus the session CSRF token, and advances the displayed SHA", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateResult: { path: "alpha.md", sha: "sha-after-save" },
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      expect(statusLine(editor)).toBe("All changes saved.");
+      expect(shaLabel(editor)).toBe(
+        "Blob SHA sha-x — retained for the follow-up save work.",
+      );
+      expect(statusPill(editor)).toBe("Draft");
+
+      await setField(canvas(editor), "# Alpha\n\nEdited draft body.\n");
+      expect(statusLine(editor)).toBe("Unsaved changes");
+      expect(saveButton(editor).disabled).toBe(false);
+
+      await clickButton(saveButton(editor));
+
+      expect(made.updateCalls.length).toBe(1);
+      const call = made.updateCalls[0]!;
+      expect(call.owner).toBe("octo");
+      expect(call.repo).toBe("blog");
+      expect(call.path).toBe("alpha.md");
+      expect(call.expectedSha).toBe("sha-x");
+      expect(call.csrfToken).toBe(TEST_CSRF);
+      expect(call.message).toBe(`Update "Alpha: First Post"`);
+      expect(call.content).toBe(`---
+title: "Alpha: First Post"
+description: "The very first article."
+date: 2026-01-05
+draft: true
+---
+# Alpha
+
+Edited draft body.
+`);
+
+      // The success response drives the displayed status, the SHA, and the
+      // dirty baseline — a later edit must flag unsaved changes again.
+      expect(statusLine(editor)).toBe("Saved ✓");
+      expect(statusPill(editor)).toBe("Draft");
+      expect(shaLabel(editor)).toBe("Blob SHA sha-after-save");
+
+      await setField(canvas(editor), "# Alpha\n\nEdited again.\n");
+      expect(statusLine(editor)).toBe("Unsaved changes");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Publish from a draft removes the draft field, shows the published pill, and uses the Publish commit message", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateResult: { path: "alpha.md", sha: "sha-after-save" },
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      expect(statusPill(editor)).toBe("Draft");
+
+      await setField(canvas(editor), "# Alpha\n\nEdited draft body.\n");
+      await clickButton(publishButton(editor));
+
+      expect(made.updateCalls.length).toBe(1);
+      const call = made.updateCalls[0]!;
+      expect(call.expectedSha).toBe("sha-x");
+      expect(call.csrfToken).toBe(TEST_CSRF);
+      expect(call.message).toBe(`Publish "Alpha: First Post"`);
+      expect(call.content).toBe(`---
+title: "Alpha: First Post"
+description: "The very first article."
+date: 2026-01-05
+---
+# Alpha
+
+Edited draft body.
+`);
+
+      expect(statusPill(editor)).toBe("Published");
+      expect(statusLine(editor)).toBe("Saved ✓");
+      expect(shaLabel(editor)).toBe("Blob SHA sha-after-save");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("published Save keeps the post published and never inserts a draft field", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateResult: { path: "beta.md", sha: "sha-after-save" },
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+      expect(statusPill(editor)).toBe("Published");
+
+      await setField(canvas(editor), "Beta edited body.\n");
+      await clickButton(saveButton(editor));
+
+      expect(made.updateCalls.length).toBe(1);
+      const call = made.updateCalls[0]!;
+      expect(call.message).toBe(`Update "Beta: Second Post"`);
+      expect(call.content).toBe(`---
+title: "Beta: Second Post"
+date: 2026-02-10
+---
+Beta edited body.
+`);
+      expect(call.content).not.toContain("draft");
+      expect(statusPill(editor)).toBe("Published");
+      expect(statusLine(editor)).toBe("Saved ✓");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a later save uses the newly returned SHA as its expectedSha (and the CSRF token on every call)", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateResult: { path: "alpha.md", sha: "sha-after-save" },
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+
+      await setField(canvas(editor), "# Alpha\n\nFirst save body.\n");
+      await clickButton(saveButton(editor));
+      expect(shaLabel(editor)).toBe("Blob SHA sha-after-save");
+
+      await setField(canvas(editor), "# Alpha\n\nSecond save body.\n");
+      await clickButton(saveButton(editor));
+
+      expect(made.updateCalls.length).toBe(2);
+      expect(made.updateCalls[0]!.expectedSha).toBe("sha-x");
+      expect(made.updateCalls[0]!.csrfToken).toBe(TEST_CSRF);
+      expect(made.updateCalls[1]!.expectedSha).toBe("sha-after-save");
+      expect(made.updateCalls[1]!.csrfToken).toBe(TEST_CSRF);
+      expect(made.updateCalls[1]!.content).toBe(`---
+title: "Alpha: First Post"
+description: "The very first article."
+date: 2026-01-05
+draft: true
+---
+# Alpha
+
+Second save body.
+`);
+      expect(statusLine(editor)).toBe("Saved ✓");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("preserves unrelated front matter fields exactly when only title and body change", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: ODD_FILES,
+      sessionWithToken: true,
+      updateResult: { path: "odd.md", sha: "sha-after-save" },
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Odd Fields");
+
+      await setField(titleInput(editor), "Odd Fields v2");
+      await setField(canvas(editor), "New body.\n");
+      await clickButton(saveButton(editor));
+
+      expect(made.updateCalls.length).toBe(1);
+      const call = made.updateCalls[0]!;
+      expect(call.path).toBe("odd.md");
+      expect(call.message).toBe(`Update "Odd Fields v2"`);
+      expect(call.content).toBe(`---
+title: "Odd Fields v2"
+description: "Extra fields survive."
+layout: post
+comments: false
+eleventy: false
+date: 2024-12-31
+tags: [linux, misc]
+---
+New body.
+`);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("in-flight Save disables Save/Publish/title/canvas, blocks duplicates, and recovers with edits intact", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      deferUpdate: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      await setField(canvas(editor), "# Alpha\n\nIn-flight body.\n");
+
+      await clickButton(saveButton(editor));
+
+      expect(statusLine(editor)).toBe("Saving…");
+      expect(saveButton(editor).disabled).toBe(true);
+      expect(publishButton(editor).disabled).toBe(true);
+      expect(titleInput(editor).disabled).toBe(true);
+      expect(canvas(editor).disabled).toBe(true);
+      expect(made.updateCalls.length).toBe(1);
+
+      // The disabled Save cannot start a second in-flight update.
+      await clickButton(saveButton(editor));
+      expect(made.updateCalls.length).toBe(1);
+
+      made.resolveUpdate({ path: "alpha.md", sha: "sha-after-save" });
+      await flush();
+
+      expect(statusLine(editor)).toBe("Saved ✓");
+      expect(saveButton(editor).disabled).toBe(false);
+      expect(publishButton(editor).disabled).toBe(false);
+      expect(titleInput(editor).disabled).toBe(false);
+      expect(canvas(editor).disabled).toBe(false);
+      expect(canvas(editor).value).toBe("# Alpha\n\nIn-flight body.\n");
+      expect(made.updateCalls.length).toBe(1);
+      expect(shaLabel(editor)).toBe("Blob SHA sha-after-save");
+
+      // A later Publish works against the new baseline SHA.
+      await clickButton(publishButton(editor));
+      expect(made.updateCalls.length).toBe(2);
+      expect(made.updateCalls[1]!.expectedSha).toBe("sha-after-save");
+      expect(made.updateCalls[1]!.message).toBe(`Publish "Alpha: First Post"`);
+      made.resolveUpdate({ path: "alpha.md", sha: "sha-after-save" });
+      await flush();
+      expect(statusPill(editor)).toBe("Published");
+      expect(statusLine(editor)).toBe("Saved ✓");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a connected session without a usable CSRF token renders the editor read-only with the session reason", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: false,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+
+      expect(statusLine(editor)).toBe(
+        "Read-only — Saving requires a connected session with write access.",
+      );
+      expect(saveButton(editor).disabled).toBe(true);
+      expect(publishButton(editor).disabled).toBe(true);
+      expect(titleInput(editor).readOnly).toBe(true);
+      expect(canvas(editor).readOnly).toBe(true);
+      expect(made.updateCalls.length).toBe(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a read-only repository renders the editor read-only with the repository reason", async () => {
+    const readOnlyBlog = { ...BLOG, canWrite: false };
+    const made = makeContentClient({
+      repos: [readOnlyBlog],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+
+      expect(statusLine(editor)).toBe(
+        "Read-only — This repository is read-only for you.",
+      );
+      expect(saveButton(editor).disabled).toBe(true);
+      expect(publishButton(editor).disabled).toBe(true);
+      expect(titleInput(editor).readOnly).toBe(true);
+      expect(canvas(editor).readOnly).toBe(true);
+      expect(made.updateCalls.length).toBe(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a failed save shows the server message with a Retry action and loses no edits", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      deferUpdate: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      await setField(canvas(editor), "# Alpha\n\nEdited draft body.\n");
+
+      await clickButton(saveButton(editor));
+      made.rejectUpdate({
+        code: "GITHUB_UNAVAILABLE",
+        message: "GitHub is unreachable right now.",
+        retryable: true,
+        status: 502,
+      });
+      await flush();
+
+      expect(statusLine(editor)).toBe("Save failed.");
+      const banner = saveErrorBanner(editor);
+      expect(banner).not.toBeNull();
+      expect(banner!.textContent).toContain("GitHub is unreachable right now.");
+      // Edits survive the failure.
+      expect(titleInput(editor).value).toBe("Alpha: First Post");
+      expect(canvas(editor).value).toBe("# Alpha\n\nEdited draft body.\n");
+      // Controls are live again so the user can retry.
+      expect(saveButton(editor).disabled).toBe(false);
+      expect(publishButton(editor).disabled).toBe(false);
+
+      await clickButton(retryButton(editor));
+
+      expect(made.updateCalls.length).toBe(2);
+      const retry = made.updateCalls[1]!;
+      expect(retry.expectedSha).toBe("sha-x");
+      expect(retry.csrfToken).toBe(TEST_CSRF);
+      expect(retry.content).toBe(`---
+title: "Alpha: First Post"
+description: "The very first article."
+date: 2026-01-05
+draft: true
+---
+# Alpha
+
+Edited draft body.
+`);
+
+      made.resolveUpdate({ path: "alpha.md", sha: "sha-after-save" });
+      await flush();
+      expect(statusLine(editor)).toBe("Saved ✓");
+      expect(saveErrorBanner(editor)).toBeNull();
+      expect(shaLabel(editor)).toBe("Blob SHA sha-after-save");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("unparseable front matter renders the editor read-only with the parse note and stored content intact", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await mount(
+      <ArticleEditorForTest
+        path="broken.md"
+        content={BROKEN_CONTENT}
+        sha="sha-x"
+        repoName="blog"
+        repoOwner="octo"
+        repoContentRoot=""
+        client={made.client}
+        canWrite={true}
+        writeDeniedReason={null}
+        csrfToken={TEST_CSRF}
+        fallbackTitle="broken"
+        onBack={() => {}}
+      />,
+    );
+    try {
+      const editor = mounted.host.querySelector<HTMLElement>(".article-editor");
+      if (editor === null) throw new Error("editor did not render");
+
+      expect(statusLine(editor)).toBe(
+        "Read-only — The front matter could not be read, so saving is unavailable.",
+      );
+      expect(saveButton(editor).disabled).toBe(true);
+      expect(publishButton(editor).disabled).toBe(true);
+      expect(titleInput(editor).readOnly).toBe(true);
+      const c = canvas(editor);
+      expect(c.readOnly).toBe(true);
+      expect(c.value).toBe(BROKEN_CONTENT);
+      const note = editor.querySelector(".article-editor-parse-note");
+      expect(note).not.toBeNull();
+      expect(note!.textContent).toContain("Its front matter could not be read");
+      expect(statusPill(editor)).toBeNull();
+      expect(made.updateCalls.length).toBe(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("unsaved edits block Back behind confirm: cancel keeps the editor, confirm returns to the list", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    const originalConfirm = window.confirm;
+    let confirmCalls = 0;
+    let confirmAnswer = false;
+    window.confirm = () => {
+      confirmCalls += 1;
+      return confirmAnswer;
+    };
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      await setField(canvas(editor), "# Alpha\n\nDirty body.\n");
+      expect(statusLine(editor)).toBe("Unsaved changes");
+
+      // The beforeunload guard fires while dirty.
+      const guard = new Event("beforeunload", { bubbles: true, cancelable: true });
+      window.dispatchEvent(guard);
+      expect(guard.defaultPrevented).toBe(true);
+
+      // Cancel the confirm: the editor stays with edits intact.
+      await clickButton(backButton(editor));
+      expect(confirmCalls).toBe(1);
+      const stillEditor = mounted.host.querySelector<HTMLElement>(".article-editor");
+      expect(stillEditor).not.toBeNull();
+      expect(canvas(stillEditor!).value).toBe("# Alpha\n\nDirty body.\n");
+
+      // Confirm: back to the list view.
+      confirmAnswer = true;
+      await clickButton(backButton(editor));
+      expect(confirmCalls).toBe(2);
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(rowFor(mounted.host, "Alpha: First Post")).not.toBeNull();
+    } finally {
+      window.confirm = originalConfirm;
+      mounted.unmount();
+    }
+  });
+
+  it("a clean editor leaves without a confirm prompt and without the beforeunload guard", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    const originalConfirm = window.confirm;
+    let confirmCalls = 0;
+    window.confirm = () => {
+      confirmCalls += 1;
+      return true;
+    };
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+
+      const guard = new Event("beforeunload", { bubbles: true, cancelable: true });
+      window.dispatchEvent(guard);
+      expect(guard.defaultPrevented).toBe(false);
+
+      await clickButton(backButton(editor));
+      expect(confirmCalls).toBe(0);
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(rowFor(mounted.host, "Alpha: First Post")).not.toBeNull();
+    } finally {
+      window.confirm = originalConfirm;
+      mounted.unmount();
+    }
+  });
 });

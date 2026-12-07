@@ -686,13 +686,70 @@
   border: 1px solid var(--border);
 }
 
-/* Honest save-status line: nothing has been saved yet — task 4.3
- * provides saving/publishing. */
+/* Task 4.3: the live save-status line — announced while a save is in
+ * flight, on success, and (with the error banner) on failure. State
+ * modifiers keep the announcement visible without color being its only
+ * signal (the text itself always changes). */
 .article-editor-save-status {
   margin: 0;
   flex-basis: 100%;
   font-size: var(--text-sm);
   color: var(--text-secondary);
+}
+
+.article-editor-save-status--saving {
+  color: var(--text-primary);
+}
+
+.article-editor-save-status--saved {
+  color: var(--success);
+}
+
+.article-editor-save-status--error,
+.article-editor-save-status--readonly {
+  color: var(--error);
+}
+
+/* Task 4.3: the failure banner — announced (role="alert") directly under
+ * the editor header, with a labeled retry button as the usable path. The
+ * banner is styled, but the message text carries the failure itself. */
+.article-editor-save-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--error);
+  border-radius: var(--radius-sm);
+  background: var(--error-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.article-editor-save-error > span {
+  flex: 1 1 auto;
+}
+
+.article-editor-save-retry {
+  height: var(--touch-target-min);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--error);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--error);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.article-editor-save-retry:hover {
+  background: var(--error);
+  color: var(--text-inverse);
+}
+
+.article-editor-save-retry:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .article-editor-header-actions {
@@ -703,9 +760,9 @@
   margin-left: auto;
 }
 
-/* Publish is visible but unavailable until its later task lands.
- * (Preview is now the Write/Preview segmented toggle below, task 4.2.) */
-.article-editor-publish-primary,
+/* Task 4.3: Publish is a live primary action (accent pairing from the
+ * approved New Article submit contract); only its caret split remains the
+ * unavailable advanced-options placeholder. */
 .article-editor-publish-caret {
   height: var(--touch-target-primary);
   border: 1px solid var(--border);
@@ -713,6 +770,38 @@
   color: var(--text-tertiary);
   font-size: var(--text-sm);
   font-weight: 600;
+  cursor: not-allowed;
+}
+
+/* Task 4.3: Save — the secondary action, retaining the current
+ * draft/published status. Same non-color lift hover / visible focus ring
+ * contract as the primary buttons; disabled state mirrors them. */
+.article-editor-save {
+  height: var(--touch-target-primary);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.article-editor-save:hover:not(:disabled) {
+  color: var(--text-primary);
+  box-shadow: var(--shadow-md);
+}
+
+.article-editor-save:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.article-editor-save:disabled {
+  background: var(--disabled-surface);
+  border-color: var(--border);
+  color: var(--disabled-text);
   cursor: not-allowed;
 }
 
@@ -805,9 +894,34 @@
 }
 
 .article-editor-publish-primary {
+  height: var(--touch-target-primary);
+  border: 1px solid var(--accent-strong);
+  background: var(--accent-strong);
+  color: var(--text-on-accent-strong);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
   border-right: none;
   border-radius: var(--radius-sm) 0 0 var(--radius-sm);
   padding: 0 var(--space-3);
+}
+
+/* Same hover/focus contract as the New Article submit (approved accent
+ * pairing); the disabled state is the shared unavailable look. */
+.article-editor-publish-primary:hover:not(:disabled) {
+  box-shadow: var(--shadow-md);
+}
+
+.article-editor-publish-primary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.article-editor-publish-primary:disabled {
+  background: var(--disabled-surface);
+  border-color: var(--border);
+  color: var(--disabled-text);
+  cursor: not-allowed;
 }
 
 .article-editor-publish-caret {

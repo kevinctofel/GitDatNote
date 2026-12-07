@@ -23,9 +23,12 @@ import {
 import { useRepository } from "../repo-context";
 import type { ErrorDetail } from "../../shared/types";
 import {
+  applyFrontMatterEdits,
   buildFrontMatter,
   getPostStatus,
   parseFrontMatter,
+  type FrontMatterEdits,
+  type ParsedPost,
 } from "../../shared/frontMatter";
 import { useShellLayout } from "../shell-layout";
 import { MarkdownPreview } from "./MarkdownPreview";
@@ -388,6 +391,23 @@ function parseEditorSource(content: string): ParsedEditorSource {
 }
 
 /**
+ * Task 4.3: serialize the editor's edits through the shared front-matter
+ * pipeline. `applyFrontMatterEdits` re-emits every field it was not told to
+ * change (unrelated Eleventy metadata survives byte-for-byte) and appends
+ * the original body; only the body is then swapped for the edited one. The
+ * result is the new full-file content to PUT.
+ */
+function serializeEditedContent(
+  post: ParsedPost,
+  edits: FrontMatterEdits,
+  body: string,
+): string {
+  const serialized = applyFrontMatterEdits(post, edits);
+  const frontMatter = serialized.slice(0, serialized.length - post.body.length);
+  return frontMatter + body;
+}
+
+/**
  * Remembered inspector visibility (task 4.1). Desktop starts open,
  * sub-desktop starts closed; a choice the user explicitly made last wins
  * in both. Storage failures degrade gracefully to the viewport default
@@ -443,6 +463,10 @@ function EditorView({
   repoName,
   repoOwner,
   repoContentRoot,
+  client,
+  canWrite,
+  writeDeniedReason,
+  csrfToken,
   fallbackTitle,
   onBack,
 }: {
@@ -454,6 +478,14 @@ function EditorView({
   repoOwner: string;
   /** The selected repository's content root (preview image-route context). */
   repoContentRoot: string;
+  /** Task 4.3: the API client used by the Save/Publish PUTs. */
+  client: ApiClient;
+  /** Task 4.3: RepositoryProvider write authorization for this repository. */
+  canWrite: boolean;
+  /** Task 4.3: the RepositoryProvider's denial reason (when !canWrite). */
+  writeDeniedReason: string | null;
+  /** Task 4.3: the session CSRF token (undefined when none is usable). */
+  csrfToken: string | undefined;
   /** Title shown by the dashboard row — used when the file has none. */
   fallbackTitle: string;
   onBack: () => void;
@@ -463,6 +495,29 @@ function EditorView({
   const source = useMemo(() => parseEditorSource(content), [content]);
   const displayTitle =
     source.title.trim() !== "" ? source.title : fallbackTitle;
+
+  // Task 4.3: editable title/body state. The editor remounts per article
+  // (keyed by path), so the initial values come from the handoff content.
+  const [title, setTitle] = useState(source.title);
+  const [body, setBody] = useState(source.body);
+  // baseSha tracks the latest server-returned blob SHA: the handoff SHA at
+  // first, then every confirmed save's result. It is expectedSha for the
+  // next PUT — never a value the client invents.
+  const [baseSha, setBaseSha] = useState(sha);
+  // postStatus mirrors the file's draft/published state and flips to
+  // "published" only after a confirmed publish.
+  const [postStatus, setPostStatus] = useState<"draft" | "published" | null>(
+    source.status,
+  );
+  type SaveMode = "save" | "publish";
+  type EditorSaveState = "idle" | "saving" | "saved" | "error";
+  const [saveState, setSaveState] = useState<EditorSaveState>("idle");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  // Duplicate-submission guard: a second click while a save is in flight is
+  // ignored, so at most one PUT is ever issued at a time.
+  const saveInFlightRef = useRef(false);
+  // The last attempted action — the failure banner's retry repeats it.
+  const lastSaveModeRef = useRef<SaveMode>("save");
 
   const backRef = useRef<HTMLButtonElement>(null);
   const inspectorToggleRef = useRef<HTMLButtonElement>(null);
@@ -556,6 +611,150 @@ function EditorView({
     inspectorToggleRef.current?.focus();
   }, [inspectorOpen]);
 
+  // Task 4.3: write authorization for Save/Publish. The RepositoryProvider's
+  // canWrite is authoritative (read-only repositories deny it, with their
+  // reason); a connected session without a usable CSRF token also denies —
+  // the PUT travels the token exclusively in the X-CSRF-Token header, so a
+  // save can never be issued without one. Content whose front matter cannot
+  // be parsed safely is read-only too: editing it could silently drop
+  // metadata the shared pipeline refuses to touch.
+  const writeBlockedReason: string | null = !canWrite
+    ? (writeDeniedReason ?? "This repository is read-only for you.")
+    : csrfToken === undefined
+      ? "Saving requires a connected session with write access."
+      : source.parseFailed
+        ? "The front matter could not be read, so saving is unavailable."
+        : null;
+  const canEdit = writeBlockedReason === null;
+
+  // Task 4.3: the last confirmed save's (title, body) — the baseline for
+  // "unsaved work" once a save has succeeded; null until the first save.
+  const [lastSaved, setLastSaved] = useState<{
+    title: string;
+    body: string;
+  } | null>(null);
+  // Unsaved work: the title or body differs from the handoff content — or,
+  // after a confirmed save, from the saved version (the handoff content is
+  // intentionally never refetched).
+  const dirty =
+    lastSaved === null
+      ? title.trim() !== source.title.trim() || body !== source.body
+      : title.trim() !== lastSaved.title.trim() || body !== lastSaved.body;
+
+  const handleSave = useCallback(
+    async (mode: SaveMode) => {
+      // Duplicate-submission guard plus a submit-time authorization recheck
+      // (the buttons only enable when authorized; this guards against a race).
+      if (saveInFlightRef.current) return;
+      if (writeBlockedReason !== null || csrfToken === undefined) return;
+      const newTitle = title.trim();
+      // Clearing an existing title is never allowed silently — the file's
+      // title would vanish from the blog. A file that never had a title can
+      // stay title-less (the field is simply left untouched).
+      if (source.title.trim() !== "" && newTitle === "") {
+        lastSaveModeRef.current = mode;
+        setSaveState("error");
+        setSaveError("Enter a title before saving.");
+        return;
+      }
+      // Serialize through the shared pipeline: unrelated fields survive
+      // byte-for-byte, the draft/published state is explicit.
+      let nextContent: string;
+      try {
+        const post = parseFrontMatter(content);
+        const edits: FrontMatterEdits = {};
+        if (newTitle !== "") edits.title = newTitle;
+        if (mode === "publish") {
+          edits.status = "published";
+        } else if (postStatus === "draft") {
+          edits.status = "draft";
+        }
+        nextContent = serializeEditedContent(post, edits, body);
+      } catch {
+        lastSaveModeRef.current = mode;
+        setSaveState("error");
+        setSaveError(
+          "The front matter could not be read, so saving is unavailable.",
+        );
+        return;
+      }
+      lastSaveModeRef.current = mode;
+      saveInFlightRef.current = true;
+      setSaveState("saving");
+      setSaveError(null);
+      try {
+        // expectedSha is the latest server-returned blob SHA; the server
+        // compares it against the current blob and answers 409 BLOB_CONFLICT
+        // when it is stale (task 4.4's conflict UX handles the result — the
+        // edits stay in memory either way).
+        const result = await client.updateContent(
+          repoOwner,
+          repoName,
+          path,
+          nextContent,
+          baseSha,
+          csrfToken,
+          mode === "publish" ? `Publish "${newTitle}"` : `Update "${newTitle}"`,
+        );
+        // The displayed status, SHA, and save baseline advance only after
+        // the server confirms the write.
+        setBaseSha(result.sha);
+        if (mode === "publish") setPostStatus("published");
+        setLastSaved({ title: newTitle, body });
+        setSaveState("saved");
+      } catch (err) {
+        const detail =
+          err instanceof ApiError
+            ? err.detail
+            : { message: "Saving failed." };
+        setSaveState("error");
+        setSaveError(detail.message);
+      } finally {
+        saveInFlightRef.current = false;
+      }
+    },
+    [
+      writeBlockedReason,
+      csrfToken,
+      title,
+      source.title,
+      postStatus,
+      content,
+      body,
+      client,
+      repoOwner,
+      repoName,
+      path,
+      baseSha,
+    ],
+  );
+
+  // Minimum navigation protection (task 4.4 carries the full dialog): with
+  // unsaved work, closing or reloading the browser window asks first.
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (dirtyRef.current) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  // In-app "Back to articles": confirm before discarding unsaved work.
+  const onBackClick = () => {
+    if (
+      dirty &&
+      !window.confirm("You have unsaved changes. Leaving now will discard them.")
+    ) {
+      return;
+    }
+    onBack();
+  };
+
   const onInspectorKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (!isOverlay || !inspectorOpen) return;
     const root = inspectorRef.current;
@@ -594,7 +793,7 @@ function EditorView({
           type="button"
           className="article-editor-back"
           ref={backRef}
-          onClick={onBack}
+          onClick={onBackClick}
         >
           ← Back to articles
         </button>
@@ -611,15 +810,43 @@ function EditorView({
             {displayTitle}
           </h1>
         </nav>
-        {source.status !== null && (
+        {postStatus !== null && (
           <span
-            className={`article-editor-status-pill article-editor-status-pill--${source.status}`}
+            className={`article-editor-status-pill article-editor-status-pill--${postStatus}`}
           >
-            {source.status === "draft" ? "Draft" : "Published"}
+            {postStatus === "draft" ? "Draft" : "Published"}
           </span>
         )}
-        <p className="article-editor-save-status" role="status">
-          Read-only — saving and publishing arrive in a later update.
+        {/* Task 4.3: the honest save-status line is live — announced while a
+            save is in flight, on success, and (with the error banner) on
+            failure. Read-only state stays announced with its reason. */}
+        <p
+          className={`article-editor-save-status${
+            writeBlockedReason !== null
+              ? " article-editor-save-status--readonly"
+              : saveState === "saving"
+                ? " article-editor-save-status--saving"
+                : saveState === "error"
+                  ? " article-editor-save-status--error"
+                  : dirty
+                    ? " article-editor-save-status--dirty"
+                    : saveState === "saved"
+                      ? " article-editor-save-status--saved"
+                      : ""
+          }`}
+          role="status"
+        >
+          {writeBlockedReason !== null
+            ? `Read-only — ${writeBlockedReason}`
+            : saveState === "saving"
+              ? "Saving…"
+              : saveState === "error"
+                ? "Save failed."
+                : dirty
+                  ? "Unsaved changes"
+                  : saveState === "saved"
+                    ? "Saved ✓"
+                    : "All changes saved."}
         </p>
         <div className="article-editor-header-actions">
           {/* Write/Preview toggle (task 4.2): the header's Preview control
@@ -650,14 +877,38 @@ function EditorView({
             </button>
           </div>
           <span className="article-editor-publish-split">
+            {/* Task 4.3: Save retains the current draft/published status;
+                the PUT carries the latest server-returned blob SHA as
+                expectedSha and the CSRF token in X-CSRF-Token. Both
+                controls disable while a save is in flight (no duplicate
+                submissions) and whenever writing is blocked. */}
+            <button
+              type="button"
+              className="article-editor-save"
+              onClick={() => void handleSave("save")}
+              disabled={!canEdit || saveState === "saving"}
+              title={
+                canEdit
+                  ? "Save the article, keeping its current status."
+                  : (writeBlockedReason ?? undefined)
+              }
+            >
+              Save
+            </button>
             <button
               type="button"
               className="article-editor-publish-primary"
-              disabled
-              title="Publishing arrives in a later update."
+              onClick={() => void handleSave("publish")}
+              disabled={!canEdit || saveState === "saving"}
+              title={
+                canEdit
+                  ? "Save the article with published status."
+                  : writeBlockedReason ?? undefined
+              }
             >
               Publish
             </button>
+            {/* Advanced publishing options remain a later task. */}
             <button
               type="button"
               className="article-editor-publish-caret"
@@ -692,6 +943,22 @@ function EditorView({
         </div>
       </header>
 
+      {/* Task 4.3: announced failure with a usable retry. The edits remain
+          in the title/canvas state — no refetch ever replaces them (the
+          full conflict dialog and detailed error states are task 4.4). */}
+      {saveState === "error" && saveError !== null && (
+        <div className="article-editor-save-error" role="alert">
+          <span>{saveError}</span>
+          <button
+            type="button"
+            className="article-editor-save-retry"
+            onClick={() => void handleSave(lastSaveModeRef.current)}
+          >
+            Try again
+          </button>
+        </div>
+      )}
+
       <div
         className={`article-editor-grid${
           inspectorOpen ? "" : " article-editor-grid--collapsed"
@@ -706,19 +973,22 @@ function EditorView({
               id={titleId}
               className="article-editor-title-input"
               type="text"
-              value={displayTitle}
+              value={title}
               placeholder="Untitled"
-              readOnly
+              readOnly={!canEdit}
+              disabled={saveState === "saving"}
+              onChange={(event) => setTitle(event.target.value)}
             />
           </div>
           {viewMode === "preview" ? (
-            // Preview mode (task 4.2): the same body rendered through the
+            // Preview mode (task 4.2): the body rendered through the
             // sanitized pipeline (marked → DOMPurify allowlist) into a
-            // dedicated scoped element. Raw Markdown and marked's
-            // unsanitized output never reach innerHTML.
+            // dedicated scoped element. Task 4.3: it tracks the current
+            // unsaved body, not the last-saved content. Raw Markdown and
+            // marked's unsanitized output never reach innerHTML.
             <div className="article-editor-preview">
               <MarkdownPreview
-                markdown={source.body}
+                markdown={body}
                 repoOwner={repoOwner}
                 repoName={repoName}
                 repoContentRoot={repoContentRoot}
@@ -730,13 +1000,13 @@ function EditorView({
               <div
                 className="article-editor-toolbar"
                 role="toolbar"
-                aria-label="Formatting (available once editing arrives)"
+                aria-label="Formatting shortcuts (arrive in a later update)"
               >
                 <button
                   type="button"
                   className="article-editor-tool"
                   disabled
-                  title="Editing arrives in a later update."
+                  title="Formatting shortcuts arrive in a later update."
                 >
                   Bold
                 </button>
@@ -744,7 +1014,7 @@ function EditorView({
                   type="button"
                   className="article-editor-tool"
                   disabled
-                  title="Editing arrives in a later update."
+                  title="Formatting shortcuts arrive in a later update."
                 >
                   Italic
                 </button>
@@ -752,7 +1022,7 @@ function EditorView({
                   type="button"
                   className="article-editor-tool"
                   disabled
-                  title="Editing arrives in a later update."
+                  title="Formatting shortcuts arrive in a later update."
                 >
                   Insert Link
                 </button>
@@ -767,10 +1037,12 @@ function EditorView({
               </div>
               <textarea
                 className="article-editor-canvas"
-                value={source.body}
-                readOnly
+                value={body}
+                readOnly={!canEdit}
+                disabled={saveState === "saving"}
                 rows={18}
                 aria-label={`Markdown source for ${path} in ${repoName}`}
+                onChange={(event) => setBody(event.target.value)}
               />
             </>
           )}
@@ -875,8 +1147,17 @@ function EditorView({
         </section>
       </div>
 
-      <span className="article-editor-sha">
-        Blob SHA {sha} — retained for the follow-up save work.
+      {/* Task 4.3: the displayed SHA is the latest server-returned blob SHA
+          (the handoff SHA at first, every confirmed save's result after) —
+          it is the expectedSha for the next save and advances only on a
+          confirmed write. */}
+      <span
+        className="article-editor-sha"
+        aria-label={`Latest blob SHA ${baseSha}`}
+      >
+        {lastSaved === null
+          ? `Blob SHA ${baseSha} — retained for the follow-up save work.`
+          : `Blob SHA ${baseSha}`}
       </span>
     </div>
   );
@@ -1574,13 +1855,22 @@ export function ArticleList({ client, session }: ArticleListProps) {
 
       {(repositoryStatus === "ready" && selected !== null) && (
         editorActive ? (
+          // Task 4.3: keyed by path so the editor remounts per article —
+          // title/body/SHA state always starts from the handoff content.
+          // canWrite/writeDeniedReason come from the RepositoryProvider
+          // (authoritative); csrfToken from the connection state.
           <EditorView
+            key={editor.path}
             path={editor.path}
             content={editor.content}
             sha={editor.sha}
             repoName={selected.name}
             repoOwner={selected.owner}
             repoContentRoot={selected.contentRoot}
+            client={client}
+            canWrite={canWrite}
+            writeDeniedReason={writeDeniedReason}
+            csrfToken={csrfToken}
             fallbackTitle={editor.title}
             onBack={handleBack}
           />
@@ -1761,4 +2051,26 @@ export function ArticleList({ client, session }: ArticleListProps) {
       )}
     </section>
   );
+}
+
+/**
+ * Test-only export (vitest / happy-dom only): mount the editor view directly
+ * with fixed repository/session props, without the provider tree the full
+ * App renders. Keeps Task 4.3 editor tests deterministic.
+ */
+export function ArticleEditorForTest(props: {
+  path: string;
+  content: string;
+  sha: string;
+  repoName: string;
+  repoOwner: string;
+  repoContentRoot: string;
+  client: ApiClient;
+  canWrite: boolean;
+  writeDeniedReason: string | null;
+  csrfToken: string | undefined;
+  fallbackTitle: string;
+  onBack: () => void;
+}) {
+  return <EditorView {...props} />;
 }
