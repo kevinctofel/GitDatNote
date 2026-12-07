@@ -5,6 +5,7 @@ import {
   finalizePreviewImages,
   rewritePreviewImageSrc,
 } from "../../src/web/preview-images";
+import { renderMarkdownSafe } from "../../src/web/markdown";
 
 /**
  * Task 4.2 (repository-image scenario) — unit tests for the client-side
@@ -323,5 +324,138 @@ describe("finalizePreviewImages (task 4.2 review fix)", () => {
       CONTEXT,
     );
     expect(out).toBe("");
+  });
+
+  it("does not mistake a data-src sibling for the real src (attribute-aware scan)", () => {
+    const out = finalizePreviewImages(
+      '<img data-src="https://probe.example/track.png" src="photo.png" alt="probe">',
+      CONTEXT,
+    );
+    const imgs = docImgs(out);
+    expect(imgs).toHaveLength(1);
+    // The real src is rewritten to the route; the data-src value is kept
+    // inert (it never becomes the element's src).
+    expect(imgs[0].getAttribute("src")).toBe(route("journal/2026/photo.png"));
+    expect(imgs[0].getAttribute("data-src")).toBe("https://probe.example/track.png");
+    expect(out).not.toContain('src="photo.png"');
+  });
+
+  it("rewrites a safe real src whose data-src sibling holds a rejected value", () => {
+    // A rejected data-src value must not make the finalizer drop a tag
+    // whose real src is safe.
+    const out = finalizePreviewImages(
+      '<img data-src="data:text/html,evil" src="photo.png" alt="keep">',
+      CONTEXT,
+    );
+    const imgs = docImgs(out);
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute("src")).toBe(route("journal/2026/photo.png"));
+  });
+
+  it("drops a rejected real src even when a data-src sibling looks safe", () => {
+    const out = finalizePreviewImages(
+      '<img data-src="https://probe.example/ok.png" src="../../../secret.png" alt="leak">',
+      CONTEXT,
+    );
+    expect(out).toBe("");
+  });
+
+  it("does not end the tag at a > inside a quoted attribute value (raw form)", () => {
+    // A `>` inside a quoted value must not terminate the tag; the real src
+    // after it is still found and rewritten.
+    const out = finalizePreviewImages(
+      '<img data-note="x > y" src="photo.png" alt="quoted">',
+      CONTEXT,
+    );
+    const imgs = docImgs(out);
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute("data-note")).toBe("x > y");
+    expect(imgs[0].getAttribute("src")).toBe(route("journal/2026/photo.png"));
+  });
+
+  it("does not end the tag at an entity-encoded > inside a quoted value", () => {
+    // The browser serializer emits `&gt;` for a `>` in a quoted attribute
+    // value; the scan must treat the whole quoted value as one token.
+    const out = finalizePreviewImages(
+      '<img data-note="x &gt; y" src="photo.png" alt="quoted">',
+      CONTEXT,
+    );
+    const imgs = docImgs(out);
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute("data-note")).toBe("x > y");
+    expect(imgs[0].getAttribute("src")).toBe(route("journal/2026/photo.png"));
+  });
+
+  it("drops a rejected src that sits after a quoted attribute containing >", () => {
+    const out = finalizePreviewImages(
+      '<img data-note="x > y" src="/abs.png" alt="bad">',
+      CONTEXT,
+    );
+    expect(out).toBe("");
+  });
+
+  it("finds the real src among single-quoted and mixed-quoted attributes", () => {
+    const out = finalizePreviewImages(
+      "<img alt='a' src='photo.png' data-x='b > c'>",
+      CONTEXT,
+    );
+    const imgs = docImgs(out);
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute("src")).toBe(route("journal/2026/photo.png"));
+  });
+});
+
+/**
+ * Reproduce both review bypasses through the FULL client pipeline
+ * (marked -> DOMPurify -> finalizePreviewImages), minus only the live-DOM
+ * insertion (which the browser E2E covers with request traces):
+ *
+ *  - `data-src` sibling before the real `src`: the sanitizer keeps
+ *    `data-*` attributes, so a first-`src`-regex finalizer rewrites or
+ *    drops the tag based on the sibling's value, not the real src;
+ *  - a `>` inside a quoted attribute value: happy-dom's sanitizer emits
+ *    it raw, so a tag regex that stops at the first `>` truncates the tag
+ *    and misses the real src that follows.
+ */
+describe("finalizePreviewImages through marked -> DOMPurify (full pipeline)", () => {
+  const VCONTEXT = {
+    owner: "octo",
+    repo: "blog",
+    contentRoot: "content",
+    articlePath: "vectors.md",
+  } as const;
+  const vroute = (path: string) =>
+    `/api/repos/octo/blog/content/image?path=${encodeURIComponent(path)}`;
+
+  const VECTOR_HTML = [
+    '<p><img data-src="https://probe.example/track.png" src="Images/photo.png" alt="probe"></p>',
+    '<p><img data-src="data:text/html,evil" src="Images/photo.png" alt="keep"></p>',
+    '<p><img data-src="https://probe.example/track2.png" src="../../secret.png" alt="leak"></p>',
+    '<p><img data-note="x > y" src="Images/quoted.png" alt="quoted"></p>',
+  ].join("\n");
+
+  const byAlt = (imgs: HTMLImageElement[], alt: string) =>
+    imgs.find((img) => img.getAttribute("alt") === alt);
+
+  it("rewrites every safe real src and drops only the rejected tag", () => {
+    const out = finalizePreviewImages(renderMarkdownSafe(VECTOR_HTML), VCONTEXT);
+    const imgs = docImgs(out);
+    // Three survivable images; the rejected traversal tag is dropped.
+    expect(imgs).toHaveLength(3);
+    expect(byAlt(imgs, "leak")).toBeUndefined();
+    // Vector 1: the real src is rewritten to the route; the data-src
+    // sibling stays inert and never becomes the element's src.
+    const probe = byAlt(imgs, "probe");
+    expect(probe?.getAttribute("src")).toBe(vroute("content/Images/photo.png"));
+    expect(probe?.getAttribute("data-src")).toBe("https://probe.example/track.png");
+    // Vector 2: the safe image survived its rejected data-src sibling.
+    expect(byAlt(imgs, "keep")?.getAttribute("src")).toBe(
+      vroute("content/Images/photo.png"),
+    );
+    // Vector 4: the quoted `>` value survives intact and the safe src
+    // after it was still found and rewritten.
+    const quoted = byAlt(imgs, "quoted");
+    expect(quoted?.getAttribute("data-note")).toBe("x > y");
+    expect(quoted?.getAttribute("src")).toBe(vroute("content/Images/quoted.png"));
   });
 });

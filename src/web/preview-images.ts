@@ -195,32 +195,120 @@ export interface PreviewImageContext {
   readonly articlePath: string;
 }
 
-/** Match the syntactically safe repository-relative image-URL shape. */
-const IMG_TAG_RE = /<img\b[^>]*>/g;
+/**
+ * Attribute-aware tag scanning (task 4.2 review fix). The finalizer scans
+ * raw tag strings instead of matching tags with a regex, because two regex
+ * shortcuts are unsound:
+ *
+ *  - Stopping a tag at the first `>` breaks when a quoted attribute value
+ *    contains `>` (e.g. `data-note="x > y"`): the tag is truncated and a
+ *    real `src` that appears after the in-value `>` is never found.
+ *  - Searching for the first `src` in a tag matches the `src` tail of a
+ *    `data-src` sibling and rewrites or drops the tag based on the
+ *    sibling's value instead of the element's real `src`.
+ *
+ * `findTagEnd` walks a tag attribute by attribute, skipping quoted values
+ * whole, so a tag ends only at its real closing `>`. `findSrcAttr` walks
+ * the same attribute list and returns the first attribute whose name is
+ * exactly `src` — never the `src` tail of a `data-src` or any other
+ * attribute — along with the span of its serialized `name="value"` text so
+ * the rewrite can splice into the sanitized string in place.
+ */
+
+function isAttrSpace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
+}
 
 /**
- * The `src` attribute of an `img` tag, as it appears in sanitized output:
- * `src="value"` or `src='value'` (the sanitizer serializes attributes with
- * a name, `=`, and a quoted value).
+ * Find the closing `>` of the opening tag that starts at `lt`. Quoted
+ * attribute values are skipped whole, so a `>` inside a quoted value does
+ * not end the tag early.
  */
-const IMG_SRC_ATTR_RE = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/;
+function findTagEnd(html: string, lt: number): number {
+  let quote = "";
+  for (let i = lt + 1; i < html.length; i++) {
+    const ch = html.charAt(i);
+    if (quote !== "") {
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  // Malformed (no closing `>`): treat the rest of the string as the tag.
+  return html.length - 1;
+}
 
-interface FoundImgSrc {
+interface SrcAttrSpan {
   readonly value: string;
+  /** Offset of the `src` name within the tag's attribute list. */
   readonly spanStart: number;
+  /** Offset just past the attribute's value (or name) in the list. */
   readonly spanEnd: number;
 }
 
 /**
- * Find the `src` attribute inside a single sanitized `<img ...>` tag
- * string. Returns `null` when the tag has no `src` attribute (e.g. the
- * sanitizer already stripped it). Offsets are relative to the tag string.
+ * Walk a raw attribute list (the text after an opening tag's name) and
+ * return the span of the first attribute whose name is exactly `src`.
+ * Quoted values are consumed whole, so a value may legally contain `>`,
+ * `<`, `&`, `=`, or even the literal text `src` without breaking the scan.
+ * Returns `null` when the tag has no `src` attribute of its own.
  */
-function findImgSrcAttr(tag: string): FoundImgSrc | null {
-  const match = IMG_SRC_ATTR_RE.exec(tag);
-  if (!match) return null;
-  const value = match[1] !== undefined ? match[1] : match[2] ?? "";
-  return { value, spanStart: match.index, spanEnd: match.index + match[0].length };
+function findSrcAttr(attrs: string): SrcAttrSpan | null {
+  let i = 0;
+  while (i < attrs.length) {
+    while (i < attrs.length && isAttrSpace(attrs.charAt(i))) i++;
+    if (i >= attrs.length) return null;
+    const ch = attrs.charAt(i);
+    if (ch === ">" || ch === "/") return null;
+    const nameStart = i;
+    while (i < attrs.length) {
+      const c = attrs.charAt(i);
+      if (isAttrSpace(c) || c === "=" || c === "/" || c === "<" || c === ">") break;
+      i++;
+    }
+    const name = attrs.slice(nameStart, i).toLowerCase();
+    let j = i;
+    while (j < attrs.length && isAttrSpace(attrs.charAt(j))) j++;
+    if (j >= attrs.length || attrs.charAt(j) === ">" || attrs.charAt(j) === "/") {
+      // A valueless attribute (the sanitizer never emits these).
+      if (name === "src") return { value: "", spanStart: nameStart, spanEnd: i };
+      i = j;
+      continue;
+    }
+    if (attrs.charAt(j) !== "=") {
+      // Not an attribute boundary; step past one character and rescan.
+      i++;
+      continue;
+    }
+    j++; // consume `=`
+    while (j < attrs.length && isAttrSpace(attrs.charAt(j))) j++;
+    let value: string;
+    let valueEnd: number;
+    const qc = j < attrs.length ? attrs.charAt(j) : "";
+    if (qc === '"' || qc === "'") {
+      let k = j + 1;
+      while (k < attrs.length && attrs.charAt(k) !== qc) k++;
+      value = attrs.slice(j + 1, k);
+      valueEnd = k < attrs.length ? k + 1 : attrs.length;
+    } else {
+      let k = j;
+      while (
+        k < attrs.length &&
+        !isAttrSpace(attrs.charAt(k)) &&
+        attrs.charAt(k) !== ">" &&
+        attrs.charAt(k) !== "/"
+      ) {
+        k++;
+      }
+      value = attrs.slice(j, k);
+      valueEnd = k;
+    }
+    if (name === "src") return { value, spanStart: nameStart, spanEnd: valueEnd };
+    i = valueEnd;
+  }
+  return null;
 }
 
 /**
@@ -275,12 +363,15 @@ function encodeHtmlAttrValue(value: string): string {
 
 /**
  * Finalize a sanitized Markdown/HTML string before it is parsed into the
- * live DOM. Rewrites each `<img>` `src` with `rewritePreviewImageSrc`:
- * safe repository-relative references become the authenticated image
- * route; external `http(s)` URLs are kept (with their entity decoding
- * resolved, so percent-encoded schemes like `https%3A%2F%2F...` are
- * restored); rejected references drop the whole `<img>` tag. An `img` tag
- * with no `src` attribute (the sanitizer stripped it) is left untouched.
+ * live DOM. Walks the string tag by tag (attribute-aware: a `>` inside a
+ * quoted attribute value never ends a tag) and, for each `<img>` tag, finds
+ * the element's real `src` attribute — never the `src` tail of a `data-src`
+ * sibling — and rewrites its value with `rewritePreviewImageSrc`: safe
+ * repository-relative references become the authenticated image route;
+ * external `http(s)` URLs are kept (with their entity decoding resolved, so
+ * percent-encoded schemes like `https%3A%2F%2F...` are restored); rejected
+ * references drop the whole `<img>` tag. An `img` tag with no `src`
+ * attribute (the sanitizer stripped it) is left untouched.
  *
  * This is a pure string transformation — it never parses or mutates a DOM,
  * so it cannot initiate a request in any browser, and the live-DOM parse
@@ -292,18 +383,45 @@ export function finalizePreviewImages(
   context: PreviewImageContext,
 ): string {
   if (!sanitizedHtml) return sanitizedHtml;
-  return sanitizedHtml.replace(IMG_TAG_RE, (tag) => {
-    const found = findImgSrcAttr(tag);
-    if (!found) return tag;
-    const authored = decodeHtmlEntities(found.value);
-    const resolved = rewritePreviewImageSrc({ src: authored, ...context });
-    if (resolved === null) return "";
-    return (
-      tag.slice(0, found.spanStart) +
-      `src="${encodeHtmlAttrValue(resolved)}"` +
-      tag.slice(found.spanEnd)
-    );
-  });
+  let out = "";
+  let cursor = 0;
+  for (;;) {
+    const lt = sanitizedHtml.indexOf("<", cursor);
+    if (lt < 0) {
+      out += sanitizedHtml.slice(cursor);
+      break;
+    }
+    const gt = findTagEnd(sanitizedHtml, lt);
+    out += sanitizedHtml.slice(cursor, lt);
+    const openTag = sanitizedHtml.slice(lt, gt + 1);
+    const fifth = openTag.charAt(4);
+    if (
+      openTag.startsWith("<img") &&
+      (fifth === "" || fifth === ">" || isAttrSpace(fifth))
+    ) {
+      const found = findSrcAttr(openTag.slice(4));
+      if (found === null) {
+        // No src attribute (the sanitizer stripped it) — keep the tag
+        // as-is; it carries no URL the browser can request.
+        out += openTag;
+      } else {
+        const authored = decodeHtmlEntities(found.value);
+        const resolved = rewritePreviewImageSrc({ src: authored, ...context });
+        if (resolved !== null) {
+          out +=
+            openTag.slice(0, found.spanStart + 4) +
+            `src="${encodeHtmlAttrValue(resolved)}"` +
+            openTag.slice(found.spanEnd + 4);
+        }
+        // resolved === null: rejected reference — drop the whole tag so
+        // no element, no src, and no request reach the live DOM.
+      }
+    } else {
+      out += openTag;
+    }
+    cursor = gt + 1;
+  }
+  return out;
 }
 
 /**

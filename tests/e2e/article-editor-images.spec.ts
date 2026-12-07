@@ -85,6 +85,33 @@ An external http(s) image reference.
 ![external](https://ext.example/external.png)
 `;
 
+/**
+ * Raw-HTML image vectors for the finalizer bypasses (task 4.2 review fix),
+ * run through the full marked -> DOMPurify -> finalizePreviewImages pipeline
+ * into the live DOM:
+ *
+ * 1. a `data-src` sibling before the real `src` with an external value:
+ *    the old first-`src`-regex finalizer matched the sibling and rewrote
+ *    nothing, so the real SPA-relative src reached the live DOM;
+ * 2. a `data-src` sibling with a rejected value: the old finalizer dropped
+ *    the whole tag even though the real src was safe;
+ * 3. a rejected real `src` with a `data-src` sibling: the tag must be
+ *    dropped wholesale (no request for the rejected target);
+ * 4. a `>` inside a quoted attribute value: the tag must not be cut at the
+ *    in-value `>` and the safe src after it must still be rewritten.
+ */
+const VECTOR_MD = `---
+title: "Sanitizer Vectors"
+date: 2026-04-03
+---
+# Vectors
+
+<p><img data-src="https://probe.example/track.png" src="Images/photo.png" alt="probe"></p>
+<p><img data-src="data:text/html,evil" src="Images/keep.png" alt="keep"></p>
+<p><img data-src="https://probe.example/track2.png" src="../../secret.png" alt="leak"></p>
+<p><img data-note="x > y" src="Images/quoted.png" alt="quoted"></p>
+`;
+
 type ImageRepoFixture = {
   name: string;
   contentRoot: string;
@@ -591,5 +618,95 @@ test.describe("article preview repository images (task 4.2)", () => {
 
     // It is external, not repository-relative: no image-route request.
     expect(requests).toEqual([]);
+  });
+
+  test("raw-HTML vectors: neither bypass makes an unintended request (full pipeline)", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const requests = trackImageRequests(page);
+    const allRequests = trackAllRequests(page);
+    // Canary for the data-src bypass: if a data-src value ever became an
+    // image request (i.e. the finalizer mistook it for the real src), it
+    // lands on this mock host and is observed below.
+    await page.route("https://probe.example/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: Buffer.from(GREEN_PNG_B64, "base64"),
+      }),
+    );
+    await routeFixtures(page, [
+      {
+        name: BLOG,
+        contentRoot: "content",
+        files: { "vectors.md": VECTOR_MD },
+        images: {
+          "content/Images/photo.png": RED_PNG_B64,
+          "content/Images/keep.png": BLUE_PNG_B64,
+          "content/Images/quoted.png": GREEN_PNG_B64,
+        },
+      },
+    ]);
+
+    const editor = await openEditorFor(page, BLOG, "Sanitizer Vectors");
+    const preview = await switchToPreview(editor);
+
+    // Exactly the three survivable tags reach the live DOM; the tag whose
+    // real src is rejected is dropped wholesale.
+    await expect(preview.locator("img")).toHaveCount(3);
+    await expect(preview.locator('img[alt="leak"]')).toHaveCount(0);
+
+    // Vector 1: the real safe src is rewritten in place to the route before
+    // insertion — the authored SPA-relative URL never reached the live DOM
+    // and the data-src sibling stayed inert.
+    const probe = preview.locator('img[alt="probe"]');
+    await expect(probe).toHaveAttribute(
+      "src",
+      `/api/repos/${OWNER}/${BLOG}/content/image?path=${encodeURIComponent("content/Images/photo.png")}`,
+    );
+    await waitForLoaded(probe);
+    expect(await readPixel(probe)).toEqual([255, 0, 0]);
+
+    // Vector 2: the safe image survived its rejected data-src sibling (the
+    // old regex dropped the whole tag on the sibling's value).
+    const keep = preview.locator('img[alt="keep"]');
+    await expect(keep).toHaveAttribute(
+      "src",
+      `/api/repos/${OWNER}/${BLOG}/content/image?path=${encodeURIComponent("content/Images/keep.png")}`,
+    );
+    await waitForLoaded(keep);
+    expect(await readPixel(keep)).toEqual([0, 0, 255]);
+
+    // Vector 3: the rejected real src is gone — no element, no request for
+    // the traversal target.
+    await expect(preview.locator('img[alt="leak"]')).toHaveCount(0);
+
+    // Vector 4: the quoted `>` value is intact on the live element and the
+    // safe src after it was still found and rewritten.
+    const quoted = preview.locator('img[alt="quoted"]');
+    await expect(quoted).toHaveAttribute("data-note", "x > y");
+    await expect(quoted).toHaveAttribute(
+      "src",
+      `/api/repos/${OWNER}/${BLOG}/content/image?path=${encodeURIComponent("content/Images/quoted.png")}`,
+    );
+    await waitForLoaded(quoted);
+    expect(await readPixel(quoted)).toEqual([0, 255, 0]);
+
+    // Request trace: neither bypass made an unintended request — nothing
+    // requested the data-src canary host, nothing requested the rejected
+    // traversal target, and no authored SPA-relative image URL was ever
+    // resolved by the browser.
+    expect(allRequests.filter((url) => url.includes("probe.example"))).toEqual([]);
+    expect(allRequests.filter((url) => url.includes("secret.png"))).toEqual([]);
+    expect(allRequests.filter((url) => url.includes("Images/"))).toEqual([]);
+
+    // Exactly the three safe image-route loads, one per surviving image.
+    expect(requests).toHaveLength(3);
+    expect(new Set(requests.map(imageRoutePath))).toEqual(
+      new Set([
+        "content/Images/photo.png",
+        "content/Images/keep.png",
+        "content/Images/quoted.png",
+      ]),
+    );
   });
 });
