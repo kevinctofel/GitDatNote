@@ -13,6 +13,10 @@ import type { ApiClient } from "./api";
 import type { ErrorDetail, Repository } from "../shared/types";
 import { FIXTURE_REPOSITORIES } from "./fixtures";
 import { isSessionLost } from "./components/use-disconnect";
+import {
+  confirmUnsavedExit,
+  type UnsavedExitState,
+} from "./unsaved-exit-guard";
 
 export type RepositoryListStatus = "idle" | "loading" | "error" | "ready";
 
@@ -59,6 +63,14 @@ interface RepositoryProviderProps {
   preview: boolean;
   /** Called once when a repository request confirms session loss. */
   onDisconnected?: () => void;
+  /**
+   * Task 4.3 follow-up: the app's shared unsaved-exit state (the open
+   * editor's live unsaved edits / save-in-flight state). Consulted by
+   * `selectRepository` before switching away from the editor's repository,
+   * because a repository switch unmounts the open editor. Clean while no
+   * editor is mounted; session loss never consults it.
+   */
+  exitGuard?: () => UnsavedExitState;
   children: ReactNode;
 }
 
@@ -107,6 +119,7 @@ export function RepositoryProvider({
   active,
   preview,
   onDisconnected,
+  exitGuard,
   children,
 }: RepositoryProviderProps) {
   const [status, setStatus] = useState<RepositoryListStatus>("idle");
@@ -116,6 +129,11 @@ export function RepositoryProvider({
   const generationRef = useRef(0);
   const onDisconnectedRef = useRef(onDisconnected);
   onDisconnectedRef.current = onDisconnected;
+  // Task 4.3 follow-up: live reference to the app's shared unsaved-exit
+  // guard so selectRepository keeps a stable identity across renders and
+  // always consults the current guard (clean while no editor is mounted).
+  const exitGuardRef = useRef(exitGuard);
+  exitGuardRef.current = exitGuard;
 
   const reset = useCallback(() => {
     // Bump the generation so any in-flight response is dropped as stale.
@@ -189,10 +207,26 @@ export function RepositoryProvider({
         sameRepository(repo, repository),
       );
       if (match !== undefined) {
+        // Shared unsaved-edit exit guard (task 4.3 follow-up): switching to
+        // a DIFFERENT repository unmounts the open editor (the list reset
+        // closes it), so the same guard shell navigation and Back use
+        // decides first. Cancel keeps the current repository, editor, and
+        // edits; an in-flight save is never abandoned even on confirm.
+        // Re-selecting the current repository unmounts nothing and never
+        // prompts; no current selection means no open editor.
+        const guard = exitGuardRef.current;
+        if (
+          selected !== null &&
+          !sameRepository(selected, match) &&
+          guard !== undefined &&
+          !confirmUnsavedExit(guard())
+        ) {
+          return;
+        }
         setSelected(match);
       }
     },
-    [active, status, repositories],
+    [active, status, repositories, selected],
   );
 
   const retry = useCallback(() => {

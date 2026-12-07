@@ -23,6 +23,10 @@ import {
 import { useRepository } from "../repo-context";
 import type { ErrorDetail } from "../../shared/types";
 import {
+  confirmUnsavedExit,
+  type UnsavedExitState,
+} from "../unsaved-exit-guard";
+import {
   applyFrontMatterEdits,
   buildFrontMatter,
   getPostStatus,
@@ -142,6 +146,14 @@ interface ArticleListProps {
    * `csrfToken`; only a session carrying a valid token may create.
    */
   session?: SessionState;
+  /**
+   * Task 4.3 follow-up: shared unsaved-exit guard registration. The open
+   * editor registers its live unsaved-exit state (unsaved edits / save in
+   * flight) with the app; every user-initiated in-app exit that can
+   * unmount the editor — shell navigation, repository selection, and
+   * Back — consults the same guard before acting.
+   */
+  registerExitGuard: (get: (() => UnsavedExitState) | null) => void;
 }
 
 /**
@@ -468,6 +480,7 @@ function EditorView({
   writeDeniedReason,
   csrfToken,
   fallbackTitle,
+  registerExitGuard,
   onBack,
 }: {
   path: string;
@@ -488,6 +501,14 @@ function EditorView({
   csrfToken: string | undefined;
   /** Title shown by the dashboard row — used when the file has none. */
   fallbackTitle: string;
+  /**
+   * Task 4.3 follow-up: register this editor's live unsaved-exit state
+   * (unsaved edits / save in flight) with the app's shared guard, so shell
+   * navigation and repository selection — the other paths that can unmount
+   * the editor — confirm before discarding unsaved work and can never
+   * abandon an in-flight save.
+   */
+  registerExitGuard?: (get: (() => UnsavedExitState) | null) => void;
   onBack: () => void;
 }) {
   const layout = useShellLayout();
@@ -744,11 +765,32 @@ function EditorView({
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, []);
 
-  // In-app "Back to articles": confirm before discarding unsaved work.
+  // Shared unsaved-exit guard (task 4.3 follow-up): the editor's live
+  // unsaved state is registered with the app, so every user-initiated
+  // in-app exit that can unmount the editor — shell navigation, repository
+  // selection, and Back — consults the same guard. The getter reads refs,
+  // so the guard always sees the current dirty / save-in-flight state.
+  // Unmounting (Back, navigation, session loss) deregisters, so no guard
+  // ever survives an unmounted editor.
+  useEffect(() => {
+    const register = registerExitGuard;
+    if (register === undefined) return;
+    register(() => ({
+      dirty: dirtyRef.current,
+      inFlight: saveInFlightRef.current,
+    }));
+    return () => register(null);
+  }, [registerExitGuard]);
+
+  // In-app "Back to articles": a user-initiated exit — the shared
+  // unsaved-exit guard confirms before unsaved work is discarded, and an
+  // in-flight save is never abandoned even if the user confirms.
   const onBackClick = () => {
     if (
-      dirty &&
-      !window.confirm("You have unsaved changes. Leaving now will discard them.")
+      !confirmUnsavedExit({
+        dirty: dirtyRef.current,
+        inFlight: saveInFlightRef.current,
+      })
     ) {
       return;
     }
@@ -1163,7 +1205,11 @@ function EditorView({
   );
 }
 
-export function ArticleList({ client, session }: ArticleListProps) {
+export function ArticleList({
+  client,
+  session,
+  registerExitGuard,
+}: ArticleListProps) {
   // The Articles screen renders only when a live connected session exists
   // (App's render gate), so by the time this component is mounted the
   // repositories have either loaded or will; no selection simply means the
@@ -1872,6 +1918,7 @@ export function ArticleList({ client, session }: ArticleListProps) {
             writeDeniedReason={writeDeniedReason}
             csrfToken={csrfToken}
             fallbackTitle={editor.title}
+            registerExitGuard={registerExitGuard}
             onBack={handleBack}
           />
         ) : (

@@ -12,6 +12,11 @@ import { ErrorView } from "./components/ErrorView";
 import { HelpScreen, PlaceholderScreen } from "./components/Screens";
 import { SettingsHub } from "./components/settings/SettingsHub";
 import { RepositoryProvider } from "./repo-context";
+import {
+  CLEAN_EXIT_STATE,
+  confirmUnsavedExit,
+  type UnsavedExitState,
+} from "./unsaved-exit-guard";
 
 interface AppProps {
   /** Injectable API client (defaults to a real client in production). */
@@ -45,6 +50,23 @@ export function App({ client: clientProp }: AppProps = {}) {
   // Settings hub (UI Task 1.4): the hub replaces the main content while
   // open; leaving the hub returns to the view the user came from.
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Shared unsaved-edit exit guard (task 4.3 follow-up). The open editor
+  // registers a getter over its live unsaved state (unsaved edits / save
+  // in flight); every user-initiated in-app exit that can unmount the
+  // editor — shell navigation (below) and repository selection (in
+  // RepositoryProvider) — consults the same guard before acting, so
+  // unsaved work is never silently discarded and an in-flight save is
+  // never abandoned through those controls. Clean while no editor is
+  // mounted; session loss never consults the guard.
+  const exitGuardRef = useRef<() => UnsavedExitState>(() => CLEAN_EXIT_STATE);
+  const registerExitGuard = useCallback(
+    (get: (() => UnsavedExitState) | null) => {
+      exitGuardRef.current = get ?? (() => CLEAN_EXIT_STATE);
+    },
+    [],
+  );
+  const unsavedExitState = useCallback(() => exitGuardRef.current(), []);
 
   // Request-generation guard: each load increments the generation; a stale
   // completion (an older load, or a response after unmount) is dropped so
@@ -112,14 +134,27 @@ export function App({ client: clientProp }: AppProps = {}) {
   const handleNavigate = useCallback(
     (target: NavTarget) => {
       if (target === "settings") {
+        // The hub only unmounts the content screen when it OPENS; closing
+        // it never touches an editor (the hub already replaced the
+        // content). Opening while a dirty editor is open confirms first
+        // via the shared unsaved-exit guard.
+        if (!settingsOpen && !confirmUnsavedExit(unsavedExitState())) {
+          return;
+        }
         setSettingsOpen((open) => !open);
         return;
       }
       if (!canNavigateTo(target, connection)) return;
+      // Changing the active screen unmounts Articles (and any open
+      // editor): the shared guard decides first. Re-selecting the current
+      // screen unmounts nothing and never prompts.
+      if (target !== activeScreen) {
+        if (!confirmUnsavedExit(unsavedExitState())) return;
+      }
       setSettingsOpen(false);
       setActiveScreen(target);
     },
-    [connection],
+    [connection, activeScreen, settingsOpen, unsavedExitState],
   );
 
   // Task 2.3: a stale privileged selection must not survive a session
@@ -168,7 +203,11 @@ export function App({ client: clientProp }: AppProps = {}) {
         // when present) authorizes the New Article create flow. The token
         // travels only in the X-CSRF-Token header — never persisted,
         // logged, displayed, or placed in a URL.
-        <ArticleList client={client} session={connection.session} />
+        <ArticleList
+          client={client}
+          session={connection.session}
+          registerExitGuard={registerExitGuard}
+        />
       ) : (
         <PlaceholderScreen
           screen={activeScreen}
@@ -222,6 +261,10 @@ export function App({ client: clientProp }: AppProps = {}) {
       active={connection.status === "connected" || preview}
       preview={preview}
       onDisconnected={handleDisconnected}
+      // Task 4.3 follow-up: repository selection consults the same shared
+      // unsaved-exit guard as shell navigation (a repository switch
+      // unmounts the open editor).
+      exitGuard={unsavedExitState}
     >
       <AppShell
         connection={connection}
