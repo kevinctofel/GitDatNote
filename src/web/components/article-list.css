@@ -1350,3 +1350,76 @@
   color: var(--disabled-text);
   cursor: not-allowed;
 }
+
+/* Task 4.4: the 409 SHA_CONFLICT choice dialog — announced as an
+ * alertdialog directly under the editor header, beside the failure
+ * banner. The text carries the message; the two labeled buttons are
+ * the only choices (no automatic merge, overwrite, or retry). */
+.article-editor-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--error);
+  border-radius: var(--radius-sm);
+  background: var(--error-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.article-editor-conflict-title {
+  font-weight: 600;
+}
+
+.article-editor-conflict-desc {
+  margin: 0;
+}
+
+.article-editor-conflict-sha {
+  margin: 0;
+  font-family: var(--font-mono, monospace);
+  color: var(--text-secondary);
+}
+
+.article-editor-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.article-editor-conflict-keep,
+.article-editor-conflict-reload {
+  height: var(--touch-target-min);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.article-editor-conflict-keep {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-primary);
+}
+
+.article-editor-conflict-reload {
+  border: 1px solid var(--error);
+  background: var(--error);
+  color: var(--text-inverse);
+}
+
+.article-editor-conflict-keep:hover {
+  background: var(--surface-hover, rgba(127, 127, 127, 0.12));
+}
+
+.article-editor-conflict-reload:hover {
+  filter: brightness(1.1);
+}
+
+.article-editor-conflict-keep:focus-visible,
+.article-editor-conflict-reload:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}

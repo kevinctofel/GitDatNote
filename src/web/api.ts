@@ -181,8 +181,9 @@ export class ApiClient {
    * `content` is the new full-file content (front matter plus body);
    * `expectedSha` is the latest server-returned blob SHA for that file —
    * the server compares it against the current blob and answers 409
-   * `BLOB_CONFLICT` when it is stale (the task 4.4 conflict UX handles the
-   * result; this client never refetches over unsaved edits). Success is 200
+   * `SHA_CONFLICT` (carrying `error.currentSha`) when it is stale (the
+   * task 4.4 conflict UX handles the result; this client never refetches
+   * over unsaved edits). Success is 200
    * with the updated file's `{ path, sha }`; `sha` is the new blob SHA and
    * must become `expectedSha` for the next save.
    *

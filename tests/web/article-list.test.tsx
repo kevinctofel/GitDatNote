@@ -155,6 +155,11 @@ interface ContentClientOptions {
   readAsDirectoryFor?: string;
   /** Second-and-later file reads of this fixture key never settle. */
   deferReadFor?: string;
+  /**
+   * Per-read SHAs for a fixture key, 1-indexed by read order; falls back
+   * to "sha-x". Lets a test prove which read's SHA the editor adopted.
+   */
+  readShasFor?: Record<string, string[]>;
   /** Fixture key whose root listing never settles (manual resolution). */
   deferListingFor?: string;
   /** Task 4.3: updateContent resolves with this result (default: path + "sha-updated"). */
@@ -293,7 +298,9 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
         type: "file",
         path,
         content,
-        sha: "sha-x",
+        // Per-read SHA sequence: a test can give a later read (e.g. the
+        // reload's read) a different SHA than the original read.
+        sha: options.readShasFor?.[key]?.[readCount - 1] ?? "sha-x",
         size: content.length,
       });
     },
@@ -4573,6 +4580,720 @@ Edited draft body.
       expect(rowFor(mounted.host, "Alpha: First Post")).not.toBeNull();
     } finally {
       window.confirm = originalConfirm;
+      mounted.unmount();
+    }
+  });
+});
+
+describe("article editor — Task 4.4 error states", () => {
+  // Same in-memory localStorage stand-in the 4.1/4.2/4.3 blocks install:
+  // this happy-dom environment exposes no window.localStorage.
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() {
+        return store.size;
+      },
+    };
+    Object.defineProperty(window, "localStorage", {
+      value: storage,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  // The real 409 update contract: HTTP 409, error.code "SHA_CONFLICT",
+  // error.currentSha = the file's current blob SHA. The mock client
+  // rejects with exactly this ErrorDetail shape, so the envelope is traced
+  // through ApiClient into the editor.
+  const SHA_CONFLICT_DETAIL = {
+    code: "SHA_CONFLICT",
+    message: "The file changed after it was loaded. Please reload and try again.",
+    retryable: false,
+    status: 409,
+    currentSha: "sha-remote-new",
+  } as ErrorDetail & { currentSha: string };
+
+  const GITHUB_UNAVAILABLE_DETAIL: ErrorDetail = {
+    code: "GITHUB_UNAVAILABLE",
+    message: "GitHub is temporarily unavailable.",
+    retryable: true,
+    status: 502,
+  };
+
+  const REPO_NOT_ALLOWED_DETAIL: ErrorDetail = {
+    code: "REPO_NOT_ALLOWED",
+    message: "This repository is read-only for you.",
+    retryable: false,
+    status: 403,
+  };
+
+  // The remote version of alpha.md: the ONLY difference from the opened
+  // version is a front-matter change (description). That is what lets the
+  // test prove the editor adopts the complete remote file as its
+  // serialization baseline — a save after Reload must retain the
+  // remote-only metadata byte-for-byte.
+  const ALPHA_REMOTE = `---
+title: "Alpha: First Post"
+description: "Remotely updated description."
+date: 2026-01-05
+draft: true
+---
+# Alpha
+
+Alpha body text for excerpt.
+`;
+
+  function titleInputOf(editor: HTMLElement): HTMLInputElement {
+    const el = editor.querySelector<HTMLInputElement>(".article-editor-title-input");
+    if (el === null) throw new Error("no title input rendered");
+    return el;
+  }
+
+  function canvasOf(editor: HTMLElement): HTMLTextAreaElement {
+    const el = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+    if (el === null) throw new Error("no canvas rendered");
+    return el;
+  }
+
+  function saveButtonOf(editor: HTMLElement): HTMLButtonElement {
+    const btn = editor.querySelector<HTMLButtonElement>(".article-editor-save");
+    if (btn === null) throw new Error("Save button missing");
+    return btn;
+  }
+
+  function publishButtonOf(editor: HTMLElement): HTMLButtonElement {
+    const btn = editor.querySelector<HTMLButtonElement>(".article-editor-publish-primary");
+    if (btn === null) throw new Error("Publish button missing");
+    return btn;
+  }
+
+  function statusLineOf(editor: HTMLElement): string {
+    const line = editor.querySelector(".article-editor-save-status");
+    if (line === null) throw new Error("no save-status line rendered");
+    return line.textContent ?? "";
+  }
+
+  function statusPillTextOf(editor: HTMLElement): string {
+    const pill = editor.querySelector<HTMLElement>(".article-editor-status-pill");
+    if (pill === null) throw new Error("no status pill rendered");
+    return pill.textContent ?? "";
+  }
+
+  function shaLabelTextOf(editor: HTMLElement): string {
+    const label = editor.querySelector(".article-editor-sha");
+    if (label === null) throw new Error("no blob SHA label rendered");
+    return label.textContent ?? "";
+  }
+
+  function saveErrorBannerOf(editor: HTMLElement): HTMLElement | null {
+    return editor.querySelector<HTMLElement>(".article-editor-save-error");
+  }
+
+  function conflictDialogOf(editor: HTMLElement): HTMLElement {
+    const dialog = editor.querySelector<HTMLElement>(".article-editor-conflict");
+    if (dialog === null) throw new Error("conflict dialog not rendered");
+    return dialog;
+  }
+
+  function keepButtonOf(dialog: HTMLElement): HTMLButtonElement {
+    const btn = dialog.querySelector<HTMLButtonElement>(".article-editor-conflict-keep");
+    if (btn === null) throw new Error("Keep editing button missing");
+    return btn;
+  }
+
+  function reloadButtonOf(dialog: HTMLElement): HTMLButtonElement {
+    const btn = dialog.querySelector<HTMLButtonElement>(".article-editor-conflict-reload");
+    if (btn === null) throw new Error("Reload button missing");
+    return btn;
+  }
+
+  async function openLoadedBlog(host: HTMLElement): Promise<void> {
+    await openArticles(host);
+    await selectRepo(host, "octo", "blog");
+  }
+
+  async function openEditor(host: HTMLElement, title: string): Promise<HTMLElement> {
+    const row = rowFor(host, title);
+    if (row === null) throw new Error(`no row titled ${title}`);
+    const primary = row.querySelector<HTMLButtonElement>(".article-row-action");
+    if (primary === null) throw new Error("row has no primary action");
+    await act(async () => {
+      primary.click();
+    });
+    await flush();
+    const editor = host.querySelector<HTMLElement>(".article-editor");
+    if (editor === null) throw new Error("editor did not render");
+    return editor;
+  }
+
+  async function clickButton(el: HTMLButtonElement): Promise<void> {
+    await act(async () => {
+      el.click();
+    });
+    await flush();
+  }
+
+  // React controlled inputs: set the value through the native prototype
+  // setter so the change tracker sees a real change, then fire `input`.
+  async function setField(
+    el: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+  ): Promise<void> {
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
+    await act(async () => {
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  it("a 409 SHA_CONFLICT opens the conflict dialog; Keep editing retains the exact draft, the warning, and the original expectedSha on the next write", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateReject: SHA_CONFLICT_DETAIL,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const title = titleInputOf(editor);
+      const canvas = canvasOf(editor);
+      await setField(title, "Alpha: First Post (local)");
+      await setField(canvas, "# Alpha\n\nLocal edit that must survive.\n");
+
+      await clickButton(saveButtonOf(editor));
+
+      const dialog = conflictDialogOf(editor);
+      expect(dialog.getAttribute("role")).toBe("alertdialog");
+      // The dialog opens with keyboard focus on Keep editing — the action
+      // that preserves the local draft.
+      expect(document.activeElement).toBe(keepButtonOf(dialog));
+      expect(dialog.textContent).toContain("This file changed since you opened it");
+      expect(dialog.textContent).toContain("Repository version: sha-remote-new");
+      // The server envelope marks the conflict non-retryable: no banner retry.
+      expect(saveErrorBannerOf(editor)).not.toBeNull();
+      expect(saveErrorBannerOf(editor)!.querySelector(".article-editor-save-retry")).toBeNull();
+      expect(statusLineOf(editor)).toBe("This file changed since you opened it.");
+      // Save and Publish are unavailable while the choice is open.
+      expect(saveButtonOf(editor).disabled).toBe(true);
+      expect(publishButtonOf(editor).disabled).toBe(true);
+
+      await clickButton(keepButtonOf(dialog));
+
+      expect(editor.querySelector(".article-editor-conflict")).toBeNull();
+      // Dismissal returns keyboard focus to a usable editor control.
+      expect(document.activeElement).toBe(titleInputOf(editor));
+      // The exact local draft survives.
+      expect(title.value).toBe("Alpha: First Post (local)");
+      expect(canvas.value).toBe("# Alpha\n\nLocal edit that must survive.\n");
+      // The conflict warning stays visible...
+      expect(statusLineOf(editor)).toBe("This file changed since you opened it.");
+      // ...and the baseline SHA is still the original one — currentSha was
+      // never adopted as the draft's expectedSha.
+      expect(shaLabelTextOf(editor)).toBe(
+        "Blob SHA sha-x — retained for the follow-up save work.",
+      );
+
+      // The next write carries the original expectedSha, not the 409's currentSha.
+      await clickButton(saveButtonOf(editor));
+      expect(made.updateCalls.length).toBe(2);
+      expect(made.updateCalls[1]!.expectedSha).toBe("sha-x");
+      expect(made.updateCalls.every((c) => c.expectedSha !== "sha-remote-new")).toBe(true);
+      // The server answers 409 again — the dialog reopens.
+      expect(conflictDialogOf(editor)).not.toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Reload adopts the complete remote file as the serialization baseline and the SHA its read returned; the next PUT keeps remote-only front-matter and carries that SHA", async () => {
+    window.innerWidth = 1024;
+    const files = { ...BLOG_FILES, "octo/blog/alpha.md": ALPHA_REMOTE };
+    // The conflict's currentSha differs from every read SHA in play, and
+    // the reload's read — the file's third read (staggered list read,
+    // open read, reload read) — returns a SHA that differs from both the
+    // original baseline and the 409's currentSha.
+    const conflictDetail = {
+      ...SHA_CONFLICT_DETAIL,
+      currentSha: "sha-409-current",
+    } as typeof SHA_CONFLICT_DETAIL;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files,
+      sessionWithToken: true,
+      deferUpdate: true,
+      readShasFor: {
+        "octo/blog/alpha.md": ["sha-x", "sha-x", "sha-remote-v2"],
+      },
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const title = titleInputOf(editor);
+      const canvas = canvasOf(editor);
+      expect(title.value).toBe("Alpha: First Post");
+      expect(shaLabelTextOf(editor)).toBe(
+        "Blob SHA sha-x — retained for the follow-up save work.",
+      );
+
+      await setField(canvas, "# Alpha\n\nLocal edit that must lose the reload.\n");
+
+      await clickButton(saveButtonOf(editor));
+      made.rejectUpdate(conflictDetail);
+      await flush();
+
+      const dialog = conflictDialogOf(editor);
+      expect(dialog.textContent).toContain("Repository version: sha-409-current");
+      await clickButton(reloadButtonOf(dialog));
+
+      // The complete remote file is adopted as the new serialization
+      // baseline, together with the SHA its read returned.
+      expect(editor.querySelector(".article-editor-conflict")).toBeNull();
+      expect(title.value).toBe("Alpha: First Post");
+      expect(canvas.value).toBe("# Alpha\n\nAlpha body text for excerpt.\n");
+      expect(statusLineOf(editor)).toBe("Saved ✓");
+      expect(statusPillTextOf(editor)).toBe("Draft");
+      expect(shaLabelTextOf(editor)).toBe("Blob SHA sha-remote-v2");
+
+      // Edit only the body and save: the next PUT must carry the SHA the
+      // reload's read returned — not the original baseline (sha-x) and
+      // not the 409's currentSha (sha-409-current) — and it must keep the
+      // remote-only front-matter change.
+      await setField(canvas, "# Alpha\n\nPost-reload edit.\n");
+      await clickButton(saveButtonOf(editor));
+      expect(made.updateCalls[1]!.expectedSha).toBe("sha-remote-v2");
+      expect(made.updateCalls[1]!.content).toContain(
+        'description: "Remotely updated description."',
+      );
+      expect(made.updateCalls[1]!.content).toContain("Post-reload edit.");
+      expect(made.updateCalls[1]!.content).not.toContain(
+        "Local edit that must lose the reload.",
+      );
+      made.resolveUpdate({ path: "alpha.md", sha: "sha-after-save" });
+      await flush();
+      expect(statusLineOf(editor)).toBe("Saved ✓");
+      expect(shaLabelTextOf(editor)).toBe("Blob SHA sha-after-save");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a pending Reload holds the editor: title and body are disabled until the read settles", async () => {
+    window.innerWidth = 1024;
+    const files = { ...BLOG_FILES, "octo/blog/alpha.md": ALPHA_REMOTE };
+    const opts = {
+      repos: [BLOG],
+      files,
+      sessionWithToken: true,
+      updateReject: SHA_CONFLICT_DETAIL,
+    } as Parameters<typeof makeContentClient>[0];
+    const made = makeContentClient(opts);
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const title = titleInputOf(editor);
+      const canvas = canvasOf(editor);
+      await setField(canvas, "# Alpha\n\nLocal edit that must not be lost.\n");
+
+      await clickButton(saveButtonOf(editor));
+      const dialog = conflictDialogOf(editor);
+
+      // Hold the Reload's GET: second-and-later reads of the key hang.
+      opts.deferReadFor = "octo/blog/alpha.md";
+      const readsBefore = made.calls.filter(
+        (call) => call.path === "alpha.md",
+      ).length;
+      await clickButton(reloadButtonOf(dialog));
+
+      // The GET is in flight...
+      expect(
+        made.calls.filter((call) => call.path === "alpha.md").length,
+      ).toBe(readsBefore + 1);
+      // ...and while it settles the editor is locked: the Reload control
+      // is in its pending state, and the title and body are disabled so
+      // the draft cannot be edited mid-reload.
+      const pending = reloadButtonOf(conflictDialogOf(editor));
+      expect(pending.textContent).toBe("Reloading…");
+      expect(pending.disabled).toBe(true);
+      expect(title.disabled).toBe(true);
+      expect(canvas.disabled).toBe(true);
+      // The draft text is untouched while the read is pending.
+      expect(title.value).toBe("Alpha: First Post");
+      expect(canvas.value).toBe("# Alpha\n\nLocal edit that must not be lost.\n");
+
+      // The held GET settles: the remote file is adopted (the local body
+      // edit is discarded), the dialog closes, and the editor unlocks.
+      made.resolveDeferredRead("octo/blog/alpha.md");
+      await flush();
+      expect(editor.querySelector(".article-editor-conflict")).toBeNull();
+      expect(title.disabled).toBe(false);
+      expect(canvas.disabled).toBe(false);
+      expect(canvas.value).toBe("# Alpha\n\nAlpha body text for excerpt.\n");
+      expect(saveButtonOf(editor).disabled).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a retryable Reload failure shows the read error, keeps the draft and the conflict warning, and offers another Reload", async () => {
+    window.innerWidth = 1024;
+    // The mock rejects second-and-later reads of the key, so the rejection
+    // is armed *after* the editor opens: the openEdit read must settle, and
+    // only the Reload's re-read fails (retryable per its envelope).
+    const opts = {
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateReject: SHA_CONFLICT_DETAIL,
+      readRejectDetail: GITHUB_UNAVAILABLE_DETAIL,
+    } as Parameters<typeof makeContentClient>[0];
+    const made = makeContentClient(opts);
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const title = titleInputOf(editor);
+      const canvas = canvasOf(editor);
+      await setField(title, "Alpha: First Post (local)");
+      await setField(canvas, "# Alpha\n\nReload-failure edit that must survive.\n");
+
+      await clickButton(saveButtonOf(editor));
+
+      const dialog = conflictDialogOf(editor);
+      opts.readRejectFor = "octo/blog/alpha.md";
+      await clickButton(reloadButtonOf(dialog));
+
+      // The read failed: the dialog closes; the draft and the conflict
+      // warning are intact...
+      expect(editor.querySelector(".article-editor-conflict")).toBeNull();
+      expect(title.value).toBe("Alpha: First Post (local)");
+      expect(canvas.value).toBe("# Alpha\n\nReload-failure edit that must survive.\n");
+      expect(statusLineOf(editor)).toBe("This file changed since you opened it.");
+      expect(shaLabelTextOf(editor)).toBe(
+        "Blob SHA sha-x — retained for the follow-up save work.",
+      );
+      // ...and the banner announces the read's own error. Its envelope is
+      // retryable, so the banner offers another Reload — a GET, never a
+      // PUT.
+      const banner = saveErrorBannerOf(editor)!;
+      expect(banner.textContent).toContain("GitHub is temporarily unavailable.");
+      const retry = banner.querySelector<HTMLButtonElement>(".article-editor-save-retry");
+      expect(retry).not.toBeNull();
+      expect(retry!.textContent).toBe("Reload");
+
+      // The retry re-issues the GET — and nothing else: no write.
+      const readsBeforeRetry = made.calls.filter(
+        (call) => call.path === "alpha.md",
+      ).length;
+      await clickButton(retry!);
+
+      const readsAfterRetry = made.calls.filter(
+        (call) => call.path === "alpha.md",
+      ).length;
+      expect(readsAfterRetry).toBe(readsBeforeRetry + 1);
+      expect(made.updateCalls.length).toBe(1);
+      // The second read fails the same way: announced again, the draft and
+      // the conflict warning still intact, another Reload offered.
+      expect(statusLineOf(editor)).toBe("This file changed since you opened it.");
+      expect(title.value).toBe("Alpha: First Post (local)");
+      expect(canvas.value).toBe("# Alpha\n\nReload-failure edit that must survive.\n");
+      expect(saveErrorBannerOf(editor)!.textContent).toContain(
+        "GitHub is temporarily unavailable.",
+      );
+      expect(
+        saveErrorBannerOf(editor)!.querySelector(".article-editor-save-retry"),
+      ).not.toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a Reload started from the failure banner holds Save, Publish, and a duplicate Reload for the full lifetime of its GET", async () => {
+    window.innerWidth = 1024;
+    const opts = {
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      deferUpdate: true,
+    } as Parameters<typeof makeContentClient>[0];
+    const made = makeContentClient(opts);
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const title = titleInputOf(editor);
+      const canvas = canvasOf(editor);
+      await setField(title, "Alpha: First Post (local)");
+      await setField(canvas, "# Alpha\n\nBanner-retry edit that the reload replaces.\n");
+
+      // The save conflicts, and the first Reload fails its re-read.
+      await clickButton(saveButtonOf(editor));
+      made.rejectUpdate(SHA_CONFLICT_DETAIL);
+      await flush();
+      const dialog = conflictDialogOf(editor);
+      opts.readRejectFor = "octo/blog/alpha.md";
+      opts.readRejectDetail = GITHUB_UNAVAILABLE_DETAIL;
+      await clickButton(reloadButtonOf(dialog));
+      await flush();
+      expect(editor.querySelector(".article-editor-conflict")).toBeNull();
+      const banner = saveErrorBannerOf(editor)!;
+      expect(banner.textContent).toContain(
+        "GitHub is temporarily unavailable.",
+      );
+      const retry = banner.querySelector<HTMLButtonElement>(
+        ".article-editor-save-retry",
+      )!;
+      expect(retry.textContent).toBe("Reload");
+
+      // Disarm the rejection and hold the banner retry's GET open: it is
+      // the file's fourth read (staggered list read, open read, the
+      // failed first-reload read, then this retry).
+      opts.readRejectFor = undefined;
+      opts.readRejectDetail = undefined;
+      opts.deferReadFor = "octo/blog/alpha.md";
+      await clickButton(retry);
+      await flush();
+
+      const alphaReads = () =>
+        made.calls.filter((call) => call.path === "alpha.md").length;
+      const readsWhilePending = alphaReads();
+      expect(readsWhilePending).toBe(4);
+      expect(made.updateCalls.length).toBe(1);
+
+      // For the full lifetime of the GET: the fields and all three
+      // actions (Save, Publish, the banner's Reload) are locked...
+      expect(title.disabled).toBe(true);
+      expect(canvas.disabled).toBe(true);
+      expect(saveButtonOf(editor).disabled).toBe(true);
+      expect(publishButtonOf(editor).disabled).toBe(true);
+      expect(retry.disabled).toBe(true);
+      // ...and attempted activation — even one that bypasses the disabled
+      // attribute — causes no extra GET or PUT: the handler guards hold.
+      saveButtonOf(editor).dispatchEvent(new Event("click", { bubbles: true }));
+      publishButtonOf(editor).dispatchEvent(
+        new Event("click", { bubbles: true }),
+      );
+      retry.dispatchEvent(new Event("click", { bubbles: true }));
+      await flush();
+      expect(alphaReads()).toBe(readsWhilePending);
+      expect(made.updateCalls.length).toBe(1);
+
+      // Release the held read: normal editing resumes with the returned
+      // content and SHA.
+      opts.files["octo/blog/alpha.md"] = ALPHA_REMOTE;
+      made.resolveDeferredRead("octo/blog/alpha.md");
+      await flush();
+
+      expect(saveErrorBannerOf(editor)).toBeNull();
+      expect(editor.querySelector(".article-editor-conflict")).toBeNull();
+      expect(title.disabled).toBe(false);
+      expect(canvas.disabled).toBe(false);
+      expect(saveButtonOf(editor).disabled).toBe(false);
+      expect(publishButtonOf(editor).disabled).toBe(false);
+      expect(title.value).toBe("Alpha: First Post");
+      expect(canvas.value).toBe("# Alpha\n\nAlpha body text for excerpt.\n");
+      expect(statusLineOf(editor)).toBe("Saved ✓");
+      expect(shaLabelTextOf(editor)).toBe("Blob SHA sha-x");
+
+      // And the resumed editing serializes against the adopted SHA.
+      await setField(canvas, "# Alpha\n\nPost-reload edit.\n");
+      await clickButton(saveButtonOf(editor));
+      expect(made.updateCalls[1]!.expectedSha).toBe("sha-x");
+      expect(made.updateCalls[1]!.content).toContain("Post-reload edit.");
+      expect(made.updateCalls[1]!.content).toContain(
+        'description: "Remotely updated description."',
+      );
+      made.resolveUpdate({ path: "alpha.md", sha: "sha-after-save" });
+      await flush();
+      expect(statusLineOf(editor)).toBe("Saved ✓");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a retryable network failure keeps the draft, offers Retry, and the retry repeats the exact original request", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateReject: GITHUB_UNAVAILABLE_DETAIL,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const title = titleInputOf(editor);
+      const canvas = canvasOf(editor);
+      await setField(title, "Alpha: First Post (local)");
+      await setField(canvas, "# Alpha\n\nNetwork edit that must survive.\n");
+
+      await clickButton(saveButtonOf(editor));
+
+      expect(statusLineOf(editor)).toBe("Save failed.");
+      const banner = saveErrorBannerOf(editor)!;
+      expect(banner.textContent).toContain("GitHub is temporarily unavailable.");
+      const retry = banner.querySelector<HTMLButtonElement>(".article-editor-save-retry");
+      expect(retry).not.toBeNull();
+
+      await clickButton(retry!);
+
+      // The retry repeats the original Save: the same request, no
+      // duplicate writes.
+      expect(made.updateCalls.length).toBe(2);
+      expect(made.updateCalls[1]!.content).toBe(made.updateCalls[0]!.content);
+      expect(made.updateCalls[1]!.expectedSha).toBe(made.updateCalls[0]!.expectedSha);
+      expect(made.updateCalls[1]!.message).toBe(made.updateCalls[0]!.message);
+      expect(made.updateCalls[1]!.csrfToken).toBe(made.updateCalls[0]!.csrfToken);
+
+      // The second attempt fails again: announced, draft intact, still retryable.
+      expect(statusLineOf(editor)).toBe("Save failed.");
+      expect(title.value).toBe("Alpha: First Post (local)");
+      expect(canvas.value).toBe("# Alpha\n\nNetwork edit that must survive.\n");
+      expect(saveErrorBannerOf(editor)!.querySelector(".article-editor-save-retry")).not.toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a failed Publish leaves the publication status unchanged and Retry repeats the original publish", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateReject: GITHUB_UNAVAILABLE_DETAIL,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = canvasOf(editor);
+      await setField(canvas, "# Alpha\n\nPublish edit.\n");
+
+      await clickButton(publishButtonOf(editor));
+
+      // The failed publish did not advance the publication status.
+      expect(statusPillTextOf(editor)).toBe("Draft");
+      expect(statusLineOf(editor)).toBe("Save failed.");
+      const banner = saveErrorBannerOf(editor)!;
+      expect(banner.textContent).toContain("GitHub is temporarily unavailable.");
+      expect(canvas.value).toBe("# Alpha\n\nPublish edit.\n");
+      // A publish request writes the content without the draft status...
+      expect(made.updateCalls[0]!.content).not.toContain("draft:");
+
+      await clickButton(banner.querySelector(".article-editor-save-retry")!);
+
+      // ...and the retry repeats the original publish, not a save.
+      expect(made.updateCalls.length).toBe(2);
+      expect(made.updateCalls[1]!.message).toBe(`Publish "Alpha: First Post"`);
+      expect(made.updateCalls[1]!.expectedSha).toBe("sha-x");
+      expect(made.updateCalls[1]!.content).toBe(made.updateCalls[0]!.content);
+      expect(statusPillTextOf(editor)).toBe("Draft");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a REPO_NOT_ALLOWED write keeps the article visible with a read-only explanation and no write actions", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateReject: REPO_NOT_ALLOWED_DETAIL,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const title = titleInputOf(editor);
+      const canvas = canvasOf(editor);
+      await setField(title, "Alpha: First Post (local)");
+      await setField(canvas, "# Alpha\n\nRevocation edit that must stay visible.\n");
+
+      await clickButton(saveButtonOf(editor));
+
+      expect(statusLineOf(editor)).toBe(
+        "Read-only — Write access to this repository was revoked while you were editing. This article is now read-only.",
+      );
+      expect(saveButtonOf(editor).disabled).toBe(true);
+      expect(publishButtonOf(editor).disabled).toBe(true);
+      expect(title.readOnly).toBe(true);
+      expect(canvas.readOnly).toBe(true);
+      // The article and the unsaved text remain visible.
+      expect(title.value).toBe("Alpha: First Post (local)");
+      expect(canvas.value).toBe("# Alpha\n\nRevocation edit that must stay visible.\n");
+      // The failure banner has no Retry — a retry would issue another write.
+      const banner = saveErrorBannerOf(editor)!;
+      expect(banner.textContent).toContain("This repository is read-only for you.");
+      expect(banner.querySelector(".article-editor-save-retry")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a late Reload response never overwrites a different article or repository", async () => {
+    window.innerWidth = 1024;
+    // The mock reads `options` live, so deferReadFor is armed *after* the
+    // editor opens: the staggered list reads and the openEdit read must
+    // settle, and only the Reload's re-read (the file's third read) hangs.
+    const opts = {
+      repos: [BLOG, JOURNAL],
+      files: { ...BLOG_FILES, ...JOURNAL_FILES },
+      sessionWithToken: true,
+      deferUpdate: true,
+    } as Parameters<typeof makeContentClient>[0];
+    const made = makeContentClient(opts);
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+
+      await clickButton(saveButtonOf(editor));
+      made.rejectUpdate(SHA_CONFLICT_DETAIL);
+      await flush();
+      expect(conflictDialogOf(editor)).not.toBeNull();
+
+      // Reload starts, and its read is the one that now hangs.
+      opts.deferReadFor = "octo/blog/alpha.md";
+      await clickButton(reloadButtonOf(conflictDialogOf(editor)));
+      // Root listing, the staggered list reads, the openEdit read, and the
+      // still-pending Reload read.
+      expect(made.calls.length).toBe(7);
+      expect(made.calls[6]!.path).toBe("alpha.md");
+
+      // The draft is untouched (no edits were made), so leaving the editor
+      // for another repository needs no confirmation.
+      await selectRepo(mounted.host, "octo", "journal");
+
+      // Now the stale read resolves — it must be dropped, never applied.
+      made.resolveDeferredRead("octo/blog/alpha.md");
+      await flush();
+
+      expect(mounted.host.querySelector(".article-editor")).toBeNull();
+      expect(rowFor(mounted.host, "Journal One")).not.toBeNull();
+      expect(mounted.host.textContent).not.toContain("Alpha body text for excerpt.");
+      expect(made.updateCalls.length).toBe(1);
+    } finally {
       mounted.unmount();
     }
   });

@@ -21,7 +21,7 @@ import {
   type ArticleSortOrder,
 } from "../articles";
 import { useRepository } from "../repo-context";
-import type { ErrorDetail } from "../../shared/types";
+import type { ErrorDetail, ShaConflictErrorDetail } from "../../shared/types";
 import {
   confirmUnsavedExit,
   type UnsavedExitState,
@@ -539,6 +539,57 @@ function EditorView({
   const saveInFlightRef = useRef(false);
   // The last attempted action — the failure banner's retry repeats it.
   const lastSaveModeRef = useRef<SaveMode>("save");
+  // Task 4.4: the failure banner's retry is offered only when the
+  // server's envelope marks the failure retryable.
+  const [saveErrorRetryable, setSaveErrorRetryable] = useState(false);
+  // The 409 SHA_CONFLICT choice dialog. currentSha is the server-reported
+  // blob SHA, carried for display only — the editor never adopts it to
+  // retry the local draft against a newer file.
+  const [conflict, setConflict] = useState<{
+    currentSha: string | null;
+  } | null>(null);
+  // After "Keep editing", the visible conflict warning stays on the
+  // status line until a reload or a confirmed save clears it.
+  const [conflictWarning, setConflictWarning] = useState(false);
+  // A write refused with REPO_NOT_ALLOWED mid-edit makes the editor
+  // read-only for the rest of this visit; the article and any unsaved
+  // text stay visible, and no retry that would issue another write
+  // survives.
+  const [writeRevoked, setWriteRevoked] = useState(false);
+  // The conflict dialog's Reload is in flight (its button reads this).
+  const [reloading, setReloading] = useState(false);
+  // The full lifetime of any reload GET — kept in lockstep with the
+  // `reloading` state above. The Save and Publish handlers and every
+  // Reload path (dialog button and the failure banner's retry) consult
+  // this ref, so a save PUT or a second reload GET can never be issued
+  // while a reload read is in flight — even if a control's disabled
+  // attribute is bypassed.
+  const reloadingRef = useRef(false);
+  // Late reload responses must never apply: each Reload bumps this
+  // sequence, and a response only counts if it is still the latest one
+  // for the same article and repository.
+  const reloadSeqRef = useRef(0);
+  // Task 4.4: the file the editor serializes the next save against — the
+  // handoff content at first, and after a successful conflict reload the
+  // complete remote file that reload read (content and SHA adopted
+  // together). Saving re-emits this baseline's front matter plus the
+  // current edits, so a remote-only front-matter change survives the next
+  // save.
+  const [serializationBase, setSerializationBase] = useState(content);
+  // Task 4.4: which action the failure banner's retry repeats — a failed
+  // save retries its PUT, a failed reload retries its GET; a retry never
+  // issues a different request kind than the one that failed.
+  const [retryAction, setRetryAction] = useState<"save" | "reload">("save");
+  // Task 4.4: keyboard focus — the conflict dialog opens with focus on
+  // Keep editing (the action that preserves the local draft); dismissal
+  // returns focus to the title input so the keyboard stays usable.
+  const keepEditingRef = useRef<HTMLButtonElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  // True once a Reload has been in flight, so the settle effect below
+  // cannot steal focus on the editor's first mount.
+  const wasReloadingRef = useRef(false);
+  const conflictTitleId = useId();
+  const conflictDescId = useId();
 
   const backRef = useRef<HTMLButtonElement>(null);
   const inspectorToggleRef = useRef<HTMLButtonElement>(null);
@@ -632,6 +683,30 @@ function EditorView({
     inspectorToggleRef.current?.focus();
   }, [inspectorOpen]);
 
+  // Task 4.4: when the conflict dialog opens, keyboard focus goes to
+  // Keep editing — the action that preserves the local draft.
+  useEffect(() => {
+    if (conflict !== null) {
+      keepEditingRef.current?.focus();
+    }
+  }, [conflict]);
+
+  // Task 4.4: when a Reload settles (success, failure, or early return)
+  // and the dialog is closed, keyboard focus returns to a usable editor
+  // control. Runs after the re-render that re-enables the fields. Skips
+  // only when the inspector is an overlay — there the editor sits inert
+  // behind the overlay, so its controls are not usable.
+  useEffect(() => {
+    if (reloading) {
+      wasReloadingRef.current = true;
+      return;
+    }
+    if (!wasReloadingRef.current) return;
+    wasReloadingRef.current = false;
+    if (conflict !== null || (inspectorOpen && isOverlay)) return;
+    titleInputRef.current?.focus();
+  }, [reloading, conflict, inspectorOpen, isOverlay]);
+
   // Task 4.3: write authorization for Save/Publish. The RepositoryProvider's
   // canWrite is authoritative (read-only repositories deny it, with their
   // reason); a connected session without a usable CSRF token also denies —
@@ -645,7 +720,9 @@ function EditorView({
       ? "Saving requires a connected session with write access."
       : source.parseFailed
         ? "The front matter could not be read, so saving is unavailable."
-        : null;
+        : writeRevoked
+          ? "Write access to this repository was revoked while you were editing. This article is now read-only."
+          : null;
   const canEdit = writeBlockedReason === null;
 
   // Task 4.3: the last confirmed save's (title, body) — the baseline for
@@ -667,22 +744,22 @@ function EditorView({
       // Duplicate-submission guard plus a submit-time authorization recheck
       // (the buttons only enable when authorized; this guards against a race).
       if (saveInFlightRef.current) return;
+      // A reload GET is in flight (the conflict dialog's Reload or the
+      // failure banner's retry): a save must never race the re-read.
+      if (reloadingRef.current) return;
       if (writeBlockedReason !== null || csrfToken === undefined) return;
       const newTitle = title.trim();
-      // Clearing an existing title is never allowed silently — the file's
-      // title would vanish from the blog. A file that never had a title can
-      // stay title-less (the field is simply left untouched).
-      if (source.title.trim() !== "" && newTitle === "") {
-        lastSaveModeRef.current = mode;
-        setSaveState("error");
-        setSaveError("Enter a title before saving.");
-        return;
-      }
-      // Serialize through the shared pipeline: unrelated fields survive
-      // byte-for-byte, the draft/published state is explicit.
+      // Serialize through the shared pipeline from the current
+      // serialization baseline — the handoff content at first, and the
+      // complete remote file after a successful conflict reload — so
+      // unrelated fields (including remote-only front-matter changes)
+      // survive byte-for-byte and the draft/published state is explicit.
       let nextContent: string;
+      let baseTitle = "";
       try {
-        const post = parseFrontMatter(content);
+        const post = parseFrontMatter(serializationBase);
+        const titleField = post.fields.find((field) => field.key === "title");
+        if (typeof titleField?.value === "string") baseTitle = titleField.value;
         const edits: FrontMatterEdits = {};
         if (newTitle !== "") edits.title = newTitle;
         if (mode === "publish") {
@@ -697,17 +774,30 @@ function EditorView({
         setSaveError(
           "The front matter could not be read, so saving is unavailable.",
         );
+        setRetryAction("save");
+        return;
+      }
+      // Clearing an existing title is never allowed silently — the file's
+      // title would vanish from the blog. A file that never had a title can
+      // stay title-less (the field is simply left untouched).
+      if (baseTitle.trim() !== "" && newTitle === "") {
+        lastSaveModeRef.current = mode;
+        setSaveState("error");
+        setSaveError("Enter a title before saving.");
+        setRetryAction("save");
         return;
       }
       lastSaveModeRef.current = mode;
       saveInFlightRef.current = true;
       setSaveState("saving");
       setSaveError(null);
+      setSaveErrorRetryable(false);
       try {
         // expectedSha is the latest server-returned blob SHA; the server
-        // compares it against the current blob and answers 409 BLOB_CONFLICT
-        // when it is stale (task 4.4's conflict UX handles the result — the
-        // edits stay in memory either way).
+        // compares it against the current blob and answers 409 SHA_CONFLICT
+        // (carrying the file's currentSha in the error detail) when it is
+        // stale — the conflict dialog below handles that result, and the
+        // edits stay in memory either way.
         const result = await client.updateContent(
           repoOwner,
           repoName,
@@ -724,12 +814,33 @@ function EditorView({
         setLastSaved({ title: newTitle, body });
         setSaveState("saved");
       } catch (err) {
-        const detail =
-          err instanceof ApiError
-            ? err.detail
-            : { message: "Saving failed." };
+        const apiDetail = err instanceof ApiError ? err.detail : null;
         setSaveState("error");
-        setSaveError(detail.message);
+        setSaveError(apiDetail?.message ?? "Saving failed.");
+        // Task 4.4: the failure banner's retry follows the server's own
+        // envelope — only failures marked retryable may be retried — and
+        // re-issues this save's PUT.
+        setSaveErrorRetryable(apiDetail?.retryable === true);
+        setRetryAction("save");
+        if (apiDetail?.code === "SHA_CONFLICT") {
+          // The server answered 409 with the file's current blob SHA. The
+          // choice dialog opens; currentSha is carried for display only —
+          // it is never adopted as the draft's expectedSha.
+          const conflictDetail = apiDetail as ShaConflictErrorDetail;
+          setConflict({
+            currentSha:
+              typeof conflictDetail.currentSha === "string"
+                ? conflictDetail.currentSha
+                : null,
+          });
+          setConflictWarning(true);
+        } else if (apiDetail?.code === "REPO_NOT_ALLOWED") {
+          // Write access revoked mid-edit: the editor becomes read-only —
+          // Save, Publish, and any retry that would issue another write
+          // are all unavailable; the article and unsaved text stay
+          // visible.
+          setWriteRevoked(true);
+        }
       } finally {
         saveInFlightRef.current = false;
       }
@@ -738,9 +849,8 @@ function EditorView({
       writeBlockedReason,
       csrfToken,
       title,
-      source.title,
+      serializationBase,
       postStatus,
-      content,
       body,
       client,
       repoOwner,
@@ -749,6 +859,114 @@ function EditorView({
       baseSha,
     ],
   );
+
+  // Task 4.4: "Keep editing" closes the conflict dialog and preserves the
+  // exact local title and body, the visible conflict warning, and the
+  // original baseline SHA. Nothing is merged, and currentSha is never
+  // adopted — no automatic retry either.
+  const handleKeepEditing = useCallback(() => {
+    setConflict(null);
+    // Dismissal returns keyboard focus to a usable editor control.
+    titleInputRef.current?.focus();
+  }, []);
+
+  // Task 4.4: the conflict dialog's explicit choice to replace the local
+  // edits with the repository's current content. The read is re-issued
+  // against the same article (the remote file may have changed again
+  // since the 409); the returned content and its matching SHA are
+  // adopted together, only after a successful read. A late response —
+  // from a different article or repository, or after the editor
+  // unmounted — never applies. If the reload fails, the dialog closes
+  // but the draft and the conflict warning survive; nothing is merged or
+  // retried automatically.
+  const handleReload = useCallback(async () => {
+    // A reload GET is already in flight (dialog Reload or the banner's
+    // retry): never start a second one.
+    if (reloadingRef.current) return;
+    const seq = ++reloadSeqRef.current;
+    const reloadOwner = repoOwner;
+    const reloadRepo = repoName;
+    const reloadPath = path;
+    setReloading(true);
+    reloadingRef.current = true;
+    try {
+      const remote = await client.readContent(
+        reloadOwner,
+        reloadRepo,
+        reloadPath,
+      );
+      if (
+        seq !== reloadSeqRef.current ||
+        repoOwner !== reloadOwner ||
+        repoName !== reloadRepo ||
+        path !== reloadPath
+      ) {
+        // Stale response: a newer reload started, the article or
+        // repository changed, or the editor unmounted. Never applied.
+        return;
+      }
+      if (remote.type !== "file") {
+        // Not a file read: not a successful read of the article — keep the
+        // local draft and the conflict warning.
+        setConflict(null);
+        setSaveError(
+          "The current version could not be read, so it was not loaded. Your edits are still here.",
+        );
+        setSaveErrorRetryable(false);
+        setRetryAction("reload");
+        return;
+      }
+      const remoteSource = parseEditorSource(remote.content);
+      if (remoteSource.parseFailed) {
+        // A file that no longer parses is not a successful read: keep the
+        // local draft and the conflict warning.
+        setConflict(null);
+        setSaveError(
+          "The current version could not be read, so it was not loaded. Your edits are still here.",
+        );
+        setSaveErrorRetryable(false);
+        setRetryAction("reload");
+        return;
+      }
+      // The read succeeded: the complete remote file becomes the editor's
+      // new serialization baseline, adopted together with the SHA that
+      // this read returned — the next save serializes from this file, so
+      // remote-only front-matter changes survive it.
+      setTitle(remoteSource.title);
+      setBody(remoteSource.body);
+      setPostStatus(remoteSource.status);
+      setSerializationBase(remote.content);
+      setBaseSha(remote.sha);
+      setLastSaved({ title: remoteSource.title, body: remoteSource.body });
+      setConflict(null);
+      setConflictWarning(false);
+      setSaveError(null);
+      setSaveErrorRetryable(false);
+      setRetryAction("save");
+      setSaveState("saved");
+    } catch (err) {
+      if (seq !== reloadSeqRef.current) return;
+      // Reload failed: the dialog closes; the local draft and the
+      // conflict warning survive untouched, and the banner announces
+      // the read's own error. The banner's retry re-issues this GET —
+      // never a PUT.
+      setConflict(null);
+      setSaveState("error");
+      if (err instanceof ApiError) {
+        setSaveError(err.detail.message);
+        setSaveErrorRetryable(err.detail.retryable === true);
+      } else {
+        setSaveError("Reload failed.");
+        setSaveErrorRetryable(false);
+      }
+      setRetryAction("reload");
+    } finally {
+      if (seq === reloadSeqRef.current) {
+        reloadingRef.current = false;
+        setReloading(false);
+      }
+    }
+  }, [client, repoOwner, repoName, path]);
 
   // Minimum navigation protection (task 4.4 carries the full dialog): with
   // unsaved work, closing or reloading the browser window asks first.
@@ -762,7 +980,12 @@ function EditorView({
       }
     };
     window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      // An unmounted editor must never let a late reload response apply:
+      // reset the sequence so any in-flight response is stale.
+      reloadSeqRef.current = 0;
+    };
   }, []);
 
   // Shared unsaved-exit guard (task 4.3 follow-up): the editor's live
@@ -883,7 +1106,9 @@ function EditorView({
             : saveState === "saving"
               ? "Saving…"
               : saveState === "error"
-                ? "Save failed."
+                ? conflictWarning
+                  ? "This file changed since you opened it."
+                  : "Save failed."
                 : dirty
                   ? "Unsaved changes"
                   : saveState === "saved"
@@ -928,7 +1153,12 @@ function EditorView({
               type="button"
               className="article-editor-save"
               onClick={() => void handleSave("save")}
-              disabled={!canEdit || saveState === "saving"}
+              disabled={
+                !canEdit ||
+                saveState === "saving" ||
+                conflict !== null ||
+                reloading
+              }
               title={
                 canEdit
                   ? "Save the article, keeping its current status."
@@ -941,7 +1171,12 @@ function EditorView({
               type="button"
               className="article-editor-publish-primary"
               onClick={() => void handleSave("publish")}
-              disabled={!canEdit || saveState === "saving"}
+              disabled={
+                !canEdit ||
+                saveState === "saving" ||
+                conflict !== null ||
+                reloading
+              }
               title={
                 canEdit
                   ? "Save the article with published status."
@@ -985,19 +1220,85 @@ function EditorView({
         </div>
       </header>
 
-      {/* Task 4.3: announced failure with a usable retry. The edits remain
-          in the title/canvas state — no refetch ever replaces them (the
-          full conflict dialog and detailed error states are task 4.4). */}
+      {/* Task 4.3/4.4: announced failure with a retry only when the
+          server's envelope marks the failure retryable. The edits remain
+          in the title/canvas state — no refetch ever replaces them. */}
       {saveState === "error" && saveError !== null && (
         <div className="article-editor-save-error" role="alert">
           <span>{saveError}</span>
-          <button
-            type="button"
-            className="article-editor-save-retry"
-            onClick={() => void handleSave(lastSaveModeRef.current)}
+          {saveErrorRetryable && (
+            <button
+              type="button"
+              className="article-editor-save-retry"
+              // While this retry's reload GET is in flight, a second click
+              // would start a duplicate reload; the handler guard repeats
+              // this for the save path too.
+              disabled={reloading}
+              onClick={() => {
+                // The retry repeats the action that failed: a failed save
+                // retries its PUT; a failed reload retries its GET.
+                if (retryAction === "reload") {
+                  void handleReload();
+                } else {
+                  void handleSave(lastSaveModeRef.current);
+                }
+              }}
+            >
+              {retryAction === "reload" ? "Reload" : "Try again"}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Task 4.4: the 409 SHA_CONFLICT choice. "This file changed since
+          you opened it." — Reload is the explicit choice to replace the
+          local edits with the repository's current content (content and
+          SHA adopted together after a successful read); Keep editing
+          retains the exact local draft with this warning and the
+          original baseline SHA. There is no automatic merge, overwrite,
+          or background retry. */}
+      {conflict !== null && (
+        <div
+          className="article-editor-conflict"
+          role="alertdialog"
+          aria-labelledby={conflictTitleId}
+          aria-describedby={conflictDescId}
+        >
+          <p
+            id={conflictTitleId}
+            className="article-editor-conflict-title"
           >
-            Try again
-          </button>
+            This file changed since you opened it
+          </p>
+          <p id={conflictDescId} className="article-editor-conflict-desc">
+            The copy you are editing is older than the one in the
+            repository. Reload to replace your edits with the repository&apos;s
+            current version, or keep editing your local copy.
+          </p>
+          {conflict.currentSha !== null && (
+            <p className="article-editor-conflict-sha">
+              Repository version: {conflict.currentSha}
+            </p>
+          )}
+          <div className="article-editor-conflict-actions">
+            <button
+              type="button"
+              className="article-editor-conflict-keep"
+              ref={keepEditingRef}
+              onClick={handleKeepEditing}
+              disabled={saveState === "saving" || reloading}
+            >
+              Keep editing
+            </button>
+            <button
+              type="button"
+              className="article-editor-conflict-reload"
+              onClick={() => void handleReload()}
+              disabled={saveState === "saving" || reloading}
+            >
+              {reloading ? "Reloading…" : "Reload"}
+            </button>
+          </div>
         </div>
       )}
 
@@ -1015,10 +1316,11 @@ function EditorView({
               id={titleId}
               className="article-editor-title-input"
               type="text"
+              ref={titleInputRef}
               value={title}
               placeholder="Untitled"
               readOnly={!canEdit}
-              disabled={saveState === "saving"}
+              disabled={saveState === "saving" || reloading}
               onChange={(event) => setTitle(event.target.value)}
             />
           </div>
@@ -1081,7 +1383,7 @@ function EditorView({
                 className="article-editor-canvas"
                 value={body}
                 readOnly={!canEdit}
-                disabled={saveState === "saving"}
+                disabled={saveState === "saving" || reloading}
                 rows={18}
                 aria-label={`Markdown source for ${path} in ${repoName}`}
                 onChange={(event) => setBody(event.target.value)}
