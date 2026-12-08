@@ -1423,3 +1423,151 @@
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
+
+/* Task 4.5 — inspector Details fields. */
+.article-editor-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.article-editor-label {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.article-editor-input {
+  height: var(--touch-target-min);
+  padding: 0 var(--space-3);
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.article-editor-input:disabled {
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+
+.article-editor-note {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.article-editor-slug-row {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.article-editor-slug-input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+.article-editor-slug-generate {
+  height: var(--touch-target-min);
+  padding: 0 var(--space-3);
+  flex: 0 0 auto;
+  border: 1px solid var(--accent-strong);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.article-editor-slug-generate:disabled {
+  border-color: var(--border);
+  background: var(--surface-sunken);
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+
+/* Removable tag pills (design §5.4: each tag a pill with an × to remove). */
+.article-editor-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.article-editor-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px var(--space-2) 2px var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.article-editor-tag-remove {
+  width: var(--touch-target-min);
+  height: var(--touch-target-min);
+  margin: 0 calc(-1 * var(--space-1));
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-lg);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.article-editor-tag-remove:disabled {
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+
+.article-editor-tag-remove:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover, rgba(127, 127, 127, 0.12));
+}
+
+.article-editor-slug-generate:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.article-editor-input:focus-visible,
+.article-editor-slug-generate:focus-visible,
+.article-editor-tag-remove:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Featured image: aspect-locked placeholder, clearly disabled until the
+ * image API exists (design §5.4). */
+.article-editor-featured-image {
+  aspect-ratio: 16 / 9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+  color: var(--text-tertiary);
+}
+
+.article-editor-featured-image-label {
+  font-size: var(--text-sm);
+}
+
+/* Task 4.5 — focus-free mode: removes the chrome (toolbar + inspector)
+ * and widens the writing surface; the header (title, status, save)
+ * stays visible so the mode can be toggled back. */
+.article-editor--focus-free .article-editor-toolbar {
+  display: none;
+}
+
+.article-editor--focus-free .article-editor-canvas {
+  max-width: 85ch;
+}

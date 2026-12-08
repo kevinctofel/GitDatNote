@@ -88,6 +88,9 @@ const DOMPURIFY_ALLOWED_TAGS: string[] = [
 const DOMPURIFY_ALLOWED_ATTR: string[] = [
   // links
   "href",
+  // links — set only by the external-link hook below, never authored
+  "target",
+  "rel",
   // links and images
   "title",
   // images only (img is the only allowed tag with src)
@@ -141,6 +144,31 @@ purify.addHook("uponSanitizeAttribute", (currentNode, hookEvent) => {
     hookEvent.attrValue !== "checkbox"
   ) {
     hookEvent.keepAttr = false;
+  }
+});
+
+/**
+ * External-link behavior (task 4.5): preview links that point outside the
+ * site — absolute `http(s):` or protocol-relative `//` URLs — open in a
+ * new tab and carry `rel="noopener noreferrer"` so the new tab gets no
+ * `window.opener` reference or referrer. Links whose href is relative to
+ * the site (e.g. `/n/some-article`), a fragment, or any other scheme are
+ * left untouched, so intra-site navigation stays in-tab.
+ *
+ * The attributes are set on the node during `uponSanitizeElement` — before
+ * DOMPurify's per-attribute pass — and survive it because `target`/`rel`
+ * are on the allowlist above. The hook only ever adds them to external
+ * links; a relative link opens a new tab only if the author wrote
+ * `target` into their own Markdown (the allowlist keeps authored values on
+ * `<a>`, matching Eleventy's own rendered pages).
+ */
+purify.addHook("uponSanitizeElement", (currentNode, hookEvent) => {
+  if (hookEvent.tagName !== "a") return;
+  const node = currentNode as Element;
+  const href = node.getAttribute("href");
+  if (href && /^(?:https?:)?\/\//i.test(href)) {
+    node.setAttribute("target", "_blank");
+    node.setAttribute("rel", "noopener noreferrer");
   }
 });
 

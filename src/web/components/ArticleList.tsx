@@ -367,19 +367,23 @@ function todayIso(): string {
 }
 
 /**
- * Task 4.1 (layout stage): derive the editor's view state from the Task 3.3
- * handoff content. The shared front-matter parser splits the file into
- * metadata and body, so the canvas shows the article body and the
- * title/status reflect the actual file. A file that cannot be parsed
- * (unreachable through the list, which parses every row) is still
- * rendered honestly: no status claim, and the canvas shows the file
- * exactly as stored. The original content and SHA stay untouched in the
- * EditorDraft — this stage reads them, it never reconstructs the handoff.
+ * Task 4.1 (layout stage, extended in 4.5): derive the editor's view state
+ * from the Task 3.3 handoff content. The shared front-matter parser splits
+ * the file into metadata and body, so the canvas shows the article body
+ * and the title/status/details fields reflect the actual file. A file that
+ * cannot be parsed (unreachable through the list, which parses every row)
+ * is still rendered honestly: no status claim, and the canvas shows the
+ * file exactly as stored. The original content and SHA stay untouched in
+ * the EditorDraft — this stage reads them, it never reconstructs the
+ * handoff.
  */
 interface ParsedEditorSource {
   status: "draft" | "published" | null;
   title: string;
   body: string;
+  description: string;
+  date: string;
+  tags: string[];
   parseFailed: boolean;
 }
 
@@ -391,14 +395,34 @@ function parseEditorSource(content: string): ParsedEditorSource {
       titleField !== undefined && typeof titleField.value === "string"
         ? titleField.value
         : "";
+    const descriptionField = post.fields.find((f) => f.key === "description");
+    const dateField = post.fields.find((f) => f.key === "date");
+    const tagsField = post.fields.find((f) => f.key === "tags");
+    const tags = Array.isArray(tagsField?.value)
+      ? (tagsField.value as string[])
+      : [];
     return {
       status: getPostStatus(post),
       title,
       body: post.body,
+      description:
+        typeof descriptionField?.value === "string"
+          ? descriptionField.value
+          : "",
+      date: typeof dateField?.value === "string" ? dateField.value : "",
+      tags,
       parseFailed: false,
     };
   } catch {
-    return { status: null, title: "", body: content, parseFailed: true };
+    return {
+      status: null,
+      title: "",
+      body: content,
+      description: "",
+      date: "",
+      tags: [],
+      parseFailed: true,
+    };
   }
 }
 
@@ -446,11 +470,20 @@ function writeInspectorSetting(open: boolean): void {
 }
 
 function inspectorFocusables(root: HTMLElement): HTMLElement[] {
+  // Filter in JS rather than relying on :not([disabled]) / :not([tabindex=...])
+  // attribute selectors: happy-dom's selector engine (the test DOM) does not
+  // honor the negative attribute match, which would let disabled controls
+  // join the tab order — and focus() on a disabled control is a silent no-op.
   return Array.from(
     root.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])',
+      "button, [href], input, select, textarea, [tabindex]",
     ),
-  ).filter((el) => !el.hasAttribute("hidden"));
+  ).filter(
+    (el) =>
+      !el.hasAttribute("hidden") &&
+      !el.hasAttribute("disabled") &&
+      el.getAttribute("tabindex") !== "-1",
+  );
 }
 
 /**
@@ -530,6 +563,27 @@ function EditorView({
   const [postStatus, setPostStatus] = useState<"draft" | "published" | null>(
     source.status,
   );
+  // Task 4.5: the Details-tab fields, initialized from the shared parser's
+  // output (parseEditorSource) — never from the handoff object.
+  const [description, setDescription] = useState(source.description);
+  const [date, setDate] = useState(source.date);
+  const [tags, setTags] = useState<string[]>(source.tags);
+  // Task 4.5: the slug field shows the file's current basename. Rename is
+  // not available in this task, so saving always preserves the path;
+  // Generate proposes a slug from the title, and the field accepts edits.
+  const fileStem = path.split("/").pop() ?? path;
+  const fileSlug = fileStem.replace(/\.md$/i, "");
+  const [slugDraft, setSlugDraft] = useState(fileSlug);
+  // Honest note after a confirmed save that did not rename the file.
+  const [slugRenamedNote, setSlugRenamedNote] = useState(false);
+  // Task 4.5: the Details tab's tag-add field. Committed tags live in
+  // `tags` (pills, removable); this input only stages the next tag until
+  // Enter is pressed, so typing never mutates the article's tag list.
+  const [tagDraft, setTagDraft] = useState("");
+  // Task 4.5: distraction-free mode — hides the toolbar and inspector and
+  // widens the writing surface; the title and status stay visible.
+  const [focusFree, setFocusFree] = useState(false);
+  const canvasRef = useRef<HTMLTextAreaElement>(null);
   type SaveMode = "save" | "publish";
   type EditorSaveState = "idle" | "saving" | "saved" | "error";
   const [saveState, setSaveState] = useState<EditorSaveState>("idle");
@@ -630,14 +684,15 @@ function EditorView({
   );
 
   // Overlay mode (sub-desktop): when the inspector opens, move focus
-  // inside it so the dialog is entered, not just shown.
+  // inside it so the dialog is entered, not just shown. Skipped while
+  // focus-free mode hides the inspector.
   useEffect(() => {
-    if (!inspectorOpen || !isOverlay) return;
+    if (!inspectorOpen || !isOverlay || focusFree) return;
     const root = inspectorRef.current;
     if (root === null) return;
     const focusables = inspectorFocusables(root);
     (focusables[0] ?? root).focus();
-  }, [inspectorOpen, isOverlay]);
+  }, [inspectorOpen, isOverlay, focusFree]);
 
   // Overlay mode: while the modal dialog is open, make everything behind it
   // inert — walking up from the dialog and inerting, at each level, the
@@ -650,7 +705,7 @@ function EditorView({
   // the background.
   useEffect(() => {
     const root = inspectorRef.current;
-    if (!inspectorOpen || !isOverlay || root === null || !root.isConnected) {
+    if (!inspectorOpen || !isOverlay || focusFree || root === null || !root.isConnected) {
       return;
     }
     const inerted: HTMLElement[] = [];
@@ -673,7 +728,19 @@ function EditorView({
         element.removeAttribute("inert");
       }
     };
-  }, [inspectorOpen, isOverlay]);
+  }, [inspectorOpen, isOverlay, focusFree]);
+
+  // Task 4.5: entering focus-free mode returns keyboard focus to the
+  // writing surface. It must run after the overlay inert cleanup above —
+  // a synchronous .focus() from the toggle handler would be dropped while
+  // the editor is still inert behind the overlay inspector.
+  useEffect(() => {
+    if (!focusFree) return;
+    const canvas = canvasRef.current;
+    const target =
+      viewMode === "write" && canvas !== null ? canvas : titleInputRef.current;
+    target?.focus();
+  }, [focusFree, viewMode]);
 
   // Overlay dismissal: return focus to the trigger, running after the inert
   // cleanup above so the trigger's ancestors are no longer inert.
@@ -725,19 +792,173 @@ function EditorView({
           : null;
   const canEdit = writeBlockedReason === null;
 
-  // Task 4.3: the last confirmed save's (title, body) — the baseline for
-  // "unsaved work" once a save has succeeded; null until the first save.
+  // Task 4.3 (extended in 4.5): the last confirmed save's (title, body,
+  // status, details fields) — the baseline for "unsaved work" once a save
+  // has succeeded; null until the first save.
   const [lastSaved, setLastSaved] = useState<{
     title: string;
     body: string;
+    status: "draft" | "published";
+    description: string;
+    date: string;
+    tags: string[];
   } | null>(null);
+  // Task 4.5: the Details fields' baselines. An empty date field is a
+  // no-op (it keeps the file's date), so its baseline is the file's date
+  // whenever no date edit was sent.
+  const baselineStatus = lastSaved === null ? source.status : lastSaved.status;
+  const baselineDescription = (lastSaved === null
+    ? source.description
+    : lastSaved.description
+  ).trim();
+  const baselineDate = lastSaved === null
+    ? source.date
+    : lastSaved.date !== ""
+      ? lastSaved.date
+      : source.date;
+  const baselineTags = lastSaved === null ? source.tags : lastSaved.tags;
   // Unsaved work: the title or body differs from the handoff content — or,
   // after a confirmed save, from the saved version (the handoff content is
-  // intentionally never refetched).
+  // intentionally never refetched) — or any Details field (status,
+  // description, date, tags) differs from its baseline.
   const dirty =
-    lastSaved === null
+    (lastSaved === null
       ? title.trim() !== source.title.trim() || body !== source.body
-      : title.trim() !== lastSaved.title.trim() || body !== lastSaved.body;
+      : title.trim() !== lastSaved.title.trim() || body !== lastSaved.body) ||
+    (postStatus !== null &&
+      baselineStatus !== null &&
+      postStatus !== baselineStatus) ||
+    description.trim() !== baselineDescription ||
+    (date !== "" && date !== baselineDate) ||
+    tags.length !== baselineTags.length ||
+    tags.some((t, i) => t !== baselineTags[i]);
+
+  // Task 4.5: the toolbar's (and Ctrl/Cmd+B/I's) Markdown formatting.
+  // Wraps the current selection — or a placeholder at the caret — and
+  // reselects the wrapped text. The value update lands on the next
+  // render, so caret placement is scheduled after it commits.
+  function applyFormat(kind: "bold" | "italic") {
+    const canvas = canvasRef.current;
+    if (canvas === null) return;
+    const marker = kind === "bold" ? "**" : "*";
+    const placeholder = kind === "bold" ? "bold text" : "italic text";
+    const start = canvas.selectionStart ?? 0;
+    const end = canvas.selectionEnd ?? 0;
+    const value = canvas.value;
+    let next: string;
+    let selStart: number;
+    let selEnd: number;
+    if (end > start) {
+      const selected = value.slice(start, end);
+      next = value.slice(0, start) + marker + selected + marker + value.slice(end);
+      selStart = start + marker.length;
+      selEnd = selStart + selected.length;
+    } else {
+      next = value.slice(0, start) + marker + placeholder + marker + value.slice(end);
+      selStart = start + marker.length;
+      selEnd = selStart + placeholder.length;
+    }
+    setBody(next);
+    window.setTimeout(() => {
+      canvas.focus();
+      canvas.setSelectionRange(selStart, selEnd);
+    }, 0);
+  }
+
+  // Task 4.5: the toolbar's (and Ctrl/Cmd+K's) link insertion. Selected
+  // text becomes the link text with the URL selected for replacement;
+  // with no selection, a placeholder link text is inserted and selected.
+  // If the caret/selection already sits inside a Markdown link's URL,
+  // the key edits that link instead: the URL is selected in place, so
+  // repeated presses never nest a second link around the first.
+  function insertLink() {
+    const canvas = canvasRef.current;
+    if (canvas === null) return;
+    const start = canvas.selectionStart ?? 0;
+    const end = canvas.selectionEnd ?? 0;
+    const value = canvas.value;
+
+    // Edit branch: a Markdown link whose URL range contains the caret or
+    // the selection start (never a match that merely wraps the selection
+    // text — the URL itself must be touched).
+    for (const m of value.matchAll(/\[([^\]]*)\]\(([^()\s]+)\)/g)) {
+      const urlStart = m.index! + m[0].length - m[2].length;
+      const urlEnd = urlStart + m[2].length;
+      if (start >= urlStart && start <= urlEnd && end >= urlStart && end <= urlEnd) {
+        window.setTimeout(() => {
+          canvas.focus();
+          canvas.setSelectionRange(urlStart, urlEnd);
+        }, 0);
+        return;
+      }
+    }
+
+    const url = "https://";
+    let next: string;
+    let selStart: number;
+    let selEnd: number;
+    if (end > start) {
+      const selected = value.slice(start, end);
+      next = value.slice(0, start) + `[${selected}](${url})` + value.slice(end);
+      selStart = start + 1 + selected.length + 2;
+      selEnd = selStart + url.length;
+    } else {
+      const placeholder = "link text";
+      next = value.slice(0, start) + `[${placeholder}](${url})` + value.slice(end);
+      selStart = start + 1;
+      selEnd = selStart + placeholder.length;
+    }
+    setBody(next);
+    window.setTimeout(() => {
+      canvas.focus();
+      canvas.setSelectionRange(selStart, selEnd);
+    }, 0);
+  }
+
+  // Task 4.5: editor keyboard shortcuts, scoped to the editor root so the
+  // shell's shortcuts elsewhere are unaffected. Ctrl/Cmd+S saves,
+  // Ctrl/Cmd+Shift+D toggles focus-free, and Ctrl/Cmd+B / I / K apply
+  // Markdown formatting to the canvas (write mode only).
+  function handleEditorKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const key = event.key.toLowerCase();
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+    if (event.shiftKey) {
+      if (key === "d" && canEdit) {
+        event.preventDefault();
+        setFocusFree(!focusFree);
+      }
+      return;
+    }
+    if (!canEdit) return;
+    if (key === "s") {
+      // Always swallow the browser's save dialog inside the editor: when
+      // there is nothing to save (clean, saving, conflicted, read-only),
+      // the key is a deliberate no-op rather than a page-save prompt.
+      event.preventDefault();
+      if (
+        dirty &&
+        saveState !== "saving" &&
+        conflict === null &&
+        !reloading &&
+        writeBlockedReason === null &&
+        csrfToken !== undefined
+      ) {
+        void handleSave("save");
+      }
+      return;
+    }
+    if (viewMode !== "write") return;
+    if (key === "b") {
+      event.preventDefault();
+      applyFormat("bold");
+    } else if (key === "i") {
+      event.preventDefault();
+      applyFormat("italic");
+    } else if (key === "k") {
+      event.preventDefault();
+      insertLink();
+    }
+  }
 
   const handleSave = useCallback(
     async (mode: SaveMode) => {
@@ -756,18 +977,39 @@ function EditorView({
       // survive byte-for-byte and the draft/published state is explicit.
       let nextContent: string;
       let baseTitle = "";
+      let statusForSave: "draft" | "published";
+      let nextDescription = "";
+      let edits: FrontMatterEdits | null = null;
       try {
         const post = parseFrontMatter(serializationBase);
         const titleField = post.fields.find((field) => field.key === "title");
         if (typeof titleField?.value === "string") baseTitle = titleField.value;
-        const edits: FrontMatterEdits = {};
-        if (newTitle !== "") edits.title = newTitle;
-        if (mode === "publish") {
-          edits.status = "published";
-        } else if (postStatus === "draft") {
-          edits.status = "draft";
+        const fieldEdits: FrontMatterEdits = {};
+        if (newTitle !== "") fieldEdits.title = newTitle;
+        // Task 4.5: the status is always explicit — the Details tab's
+        // select (or the Publish button) is the source of truth, so both
+        // draft and published saves carry the current status.
+        statusForSave =
+          mode === "publish" ? "published" : postStatus ?? "published";
+        fieldEdits.status = statusForSave;
+        // Task 4.5: the Details fields are sent only when they differ from
+        // their baseline — unchanged fields keep their original bytes.
+        nextDescription = description.trim();
+        if (nextDescription !== baselineDescription) {
+          fieldEdits.description =
+            nextDescription === "" ? null : nextDescription;
         }
-        nextContent = serializeEditedContent(post, edits, body);
+        if (date !== "" && date !== baselineDate) {
+          fieldEdits.date = date;
+        }
+        if (
+          tags.length !== baselineTags.length ||
+          tags.some((t, i) => t !== baselineTags[i])
+        ) {
+          fieldEdits.tags = tags;
+        }
+        edits = fieldEdits;
+        nextContent = serializeEditedContent(post, fieldEdits, body);
       } catch {
         lastSaveModeRef.current = mode;
         setSaveState("error");
@@ -798,6 +1040,14 @@ function EditorView({
         // (carrying the file's currentSha in the error detail) when it is
         // stale — the conflict dialog below handles that result, and the
         // edits stay in memory either way.
+        // The commit message names the flip, not the state: "Publish"
+        // when the save sets a draft to published (via the Publish
+        // control or the Details status select); a plain save of an
+        // already-published post is an "Update".
+        const previousStatus = postStatus ?? "published";
+        const isPublish =
+          mode === "publish" ||
+          (statusForSave === "published" && previousStatus === "draft");
         const result = await client.updateContent(
           repoOwner,
           repoName,
@@ -805,13 +1055,27 @@ function EditorView({
           nextContent,
           baseSha,
           csrfToken,
-          mode === "publish" ? `Publish "${newTitle}"` : `Update "${newTitle}"`,
+          isPublish ? `Publish "${newTitle}"` : `Update "${newTitle}"`,
         );
         // The displayed status, SHA, and save baseline advance only after
         // the server confirms the write.
         setBaseSha(result.sha);
-        if (mode === "publish") setPostStatus("published");
-        setLastSaved({ title: newTitle, body });
+        // Task 4.5: the status display advances to what the save wrote.
+        setPostStatus(statusForSave);
+        // Task 4.5: a slug edit is not a rename — the path is preserved.
+        // Re-sync the field and note the unapplied edit honestly.
+        const requestedRename = slugDraft !== fileSlug;
+        setSlugDraft(fileSlug);
+        if (requestedRename) setSlugRenamedNote(true);
+        setLastSaved({
+          title: newTitle,
+          body,
+          status: statusForSave,
+          description: nextDescription,
+          date: edits?.date ?? "",
+          tags:
+            edits?.tags ?? (lastSaved === null ? source.tags : lastSaved.tags),
+        });
         setSaveState("saved");
       } catch (err) {
         const apiDetail = err instanceof ApiError ? err.detail : null;
@@ -857,6 +1121,16 @@ function EditorView({
       repoName,
       path,
       baseSha,
+      description,
+      baselineDescription,
+      date,
+      baselineDate,
+      tags,
+      baselineTags,
+      slugDraft,
+      fileSlug,
+      lastSaved,
+      source,
     ],
   );
 
@@ -932,12 +1206,27 @@ function EditorView({
       // new serialization baseline, adopted together with the SHA that
       // this read returned — the next save serializes from this file, so
       // remote-only front-matter changes survive it.
+      const remoteStatus = remoteSource.status ?? "published";
       setTitle(remoteSource.title);
       setBody(remoteSource.body);
-      setPostStatus(remoteSource.status);
+      setPostStatus(remoteStatus);
+      // Task 4.5: the remote file's Details fields replace the local
+      // edits — the file on disk is the source of truth after a reload.
+      setDescription(remoteSource.description);
+      setDate(remoteSource.date);
+      setTags(remoteSource.tags);
+      setSlugDraft(fileSlug);
+      setSlugRenamedNote(false);
       setSerializationBase(remote.content);
       setBaseSha(remote.sha);
-      setLastSaved({ title: remoteSource.title, body: remoteSource.body });
+      setLastSaved({
+        title: remoteSource.title,
+        body: remoteSource.body,
+        status: remoteStatus,
+        description: remoteSource.description,
+        date: remoteSource.date,
+        tags: remoteSource.tags,
+      });
       setConflict(null);
       setConflictWarning(false);
       setSaveError(null);
@@ -966,7 +1255,7 @@ function EditorView({
         setReloading(false);
       }
     }
-  }, [client, repoOwner, repoName, path]);
+  }, [client, repoOwner, repoName, path, fileSlug]);
 
   // Minimum navigation protection (task 4.4 carries the full dialog): with
   // unsaved work, closing or reloading the browser window asks first.
@@ -1044,8 +1333,13 @@ function EditorView({
   };
 
   return (
-    <div className="article-editor">
-      {inspectorOpen && isOverlay ? (
+    <div
+      className={`article-editor${
+        focusFree ? " article-editor--focus-free" : ""
+      }`}
+      onKeyDown={handleEditorKeyDown}
+    >
+      {inspectorOpen && isOverlay && !focusFree ? (
         // Full-viewport modal backdrop: sits between the shell (z <= 50)
         // and the inspector panel (z 100) and absorbs every pointer event
         // aimed at the editor or shell behind the open dialog. Dismissal
@@ -1141,6 +1435,22 @@ function EditorView({
               onClick={() => setViewMode("preview")}
             >
               Preview
+            </button>
+            {/* Task 4.5: focus-free writing mode — the inspector is hidden
+                and focus returns to the editor (Esc also exits). */}
+            <button
+              type="button"
+              className="article-editor-mode-button"
+              aria-pressed={focusFree}
+              title="Focus-free writing: hide the inspector. Ctrl/Cmd+Shift+D toggles; Esc exits."
+              onClick={() => {
+                setFocusFree(!focusFree);
+                // Close the inspector without returning focus to its trigger —
+                // entering focus-free returns focus to the canvas instead.
+                setInspector(false, false);
+              }}
+            >
+              Focus
             </button>
           </div>
           <span className="article-editor-publish-split">
@@ -1344,29 +1654,44 @@ function EditorView({
               <div
                 className="article-editor-toolbar"
                 role="toolbar"
-                aria-label="Formatting shortcuts (arrive in a later update)"
+                aria-label="Formatting shortcuts"
               >
                 <button
                   type="button"
                   className="article-editor-tool"
-                  disabled
-                  title="Formatting shortcuts arrive in a later update."
+                  disabled={!canEdit || viewMode !== "write"}
+                  title={
+                    canEdit
+                      ? "Wrap the selection in **bold** markers (Ctrl/Cmd+B)."
+                      : (writeBlockedReason ?? undefined)
+                  }
+                  onClick={() => applyFormat("bold")}
                 >
                   Bold
                 </button>
                 <button
                   type="button"
                   className="article-editor-tool"
-                  disabled
-                  title="Formatting shortcuts arrive in a later update."
+                  disabled={!canEdit || viewMode !== "write"}
+                  title={
+                    canEdit
+                      ? "Wrap the selection in *italic* markers (Ctrl/Cmd+I)."
+                      : (writeBlockedReason ?? undefined)
+                  }
+                  onClick={() => applyFormat("italic")}
                 >
                   Italic
                 </button>
                 <button
                   type="button"
                   className="article-editor-tool"
-                  disabled
-                  title="Formatting shortcuts arrive in a later update."
+                  disabled={!canEdit || viewMode !== "write"}
+                  title={
+                    canEdit
+                      ? "Turn the selection into a link (Ctrl/Cmd+K)."
+                      : (writeBlockedReason ?? undefined)
+                  }
+                  onClick={insertLink}
                 >
                   Insert Link
                 </button>
@@ -1380,6 +1705,7 @@ function EditorView({
                 </button>
               </div>
               <textarea
+                ref={canvasRef}
                 className="article-editor-canvas"
                 value={body}
                 readOnly={!canEdit}
@@ -1405,7 +1731,9 @@ function EditorView({
           role={isOverlay ? "dialog" : "complementary"}
           aria-label="Article inspector"
           aria-modal={isOverlay ? true : undefined}
-          hidden={!inspectorOpen}
+          // Task 4.5: focus-free mode hides the inspector entirely (it is
+          // not a dialog then), so the editor fills the viewport.
+          hidden={focusFree || !inspectorOpen}
           onKeyDown={onInspectorKeyDown}
         >
           <div className="article-editor-inspector-top">
@@ -1461,10 +1789,155 @@ function EditorView({
             aria-labelledby={`${detailsPanelId}-tab`}
             hidden={inspectorTab !== "details"}
           >
-            <p className="article-editor-inspector-placeholder">
-              Detailed fields — description, date, slug, tags, and featured
-              image — arrive in a later update.
-            </p>
+            {/* Task 4.5 (design §5.4 inspector Details, MVP): the Details
+             * fields are the front-matter surface the server persists —
+             * status, description, date, slug, tags, and the (still
+             * disabled) featured-image control. Title lives in the header. */}
+            <div className="article-editor-field">
+              <label className="article-editor-label" htmlFor="article-editor-status">
+                Status
+              </label>
+              <select
+                id="article-editor-status"
+                className="article-editor-input"
+                value={postStatus ?? ""}
+                onChange={(e) => setPostStatus(e.target.value as "draft" | "published")}
+                disabled={!canEdit}
+              >
+                <option value="" disabled>
+                  {postStatus === null ? "Status unknown — front matter unreadable" : "Choose status"}
+                </option>
+                <option value="draft">Draft</option>
+                <option value="published">Published</option>
+              </select>
+            </div>
+
+            <div className="article-editor-field">
+              <label className="article-editor-label" htmlFor="article-editor-description">
+                Description
+              </label>
+              <input
+                id="article-editor-description"
+                className="article-editor-input"
+                type="text"
+                value={description}
+                placeholder="Add a description"
+                onChange={(e) => setDescription(e.target.value)}
+                disabled={!canEdit}
+              />
+            </div>
+
+            <div className="article-editor-field">
+              <label className="article-editor-label" htmlFor="article-editor-date">
+                Article date
+              </label>
+              <input
+                id="article-editor-date"
+                className="article-editor-input"
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                disabled={!canEdit}
+              />
+            </div>
+
+            <div className="article-editor-field">
+              <label className="article-editor-label" htmlFor="article-editor-slug">
+                Slug
+              </label>
+              <div className="article-editor-slug-row">
+                <input
+                  id="article-editor-slug"
+                  className="article-editor-input article-editor-slug-input"
+                  type="text"
+                  value={slugDraft}
+                  spellCheck={false}
+                  onChange={(e) => setSlugDraft(e.target.value)}
+                  disabled={!canEdit}
+                />
+                <button
+                  type="button"
+                  className="article-editor-slug-generate"
+                  disabled={!canEdit || !title.trim()}
+                  onClick={() => setSlugDraft(generateSlug(title))}
+                >
+                  Generate
+                </button>
+              </div>
+              <p className="article-editor-note" role="note">
+                {slugRenamedNote
+                  ? "Saved — the slug edit was not applied; the file kept its current path."
+                  : slugDraft.trim() !== fileSlug
+                    ? "The slug will change, but saving does not rename the file — the article keeps its current path."
+                    : `Current slug: ${fileSlug}`}
+              </p>
+            </div>
+
+            <div className="article-editor-field">
+              <span className="article-editor-label" id="article-editor-tags-label">
+                Tags
+              </span>
+              <div
+                className="article-editor-tag-list"
+                aria-labelledby="article-editor-tags-label"
+              >
+                {tags.map((tag, index) => (
+                  <span
+                    key={`${tag}-${index}`}
+                    className="article-editor-tag-pill"
+                  >
+                    {tag}
+                    <button
+                      type="button"
+                      className="article-editor-tag-remove"
+                      aria-label={`Remove tag ${tag}`}
+                      disabled={!canEdit}
+                      onClick={() =>
+                        setTags((current) => current.filter((_, i) => i !== index))
+                      }
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <input
+                className="article-editor-input"
+                type="text"
+                value={tagDraft}
+                placeholder="Add a tag (Enter to add)"
+                aria-label="Add a tag"
+                onChange={(e) => setTagDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter" || !canEdit) return;
+                  const candidate = tagDraft.trim();
+                  if (!candidate) return;
+                  setTags((current) =>
+                    current.some((t) => t.toLowerCase() === candidate.toLowerCase())
+                      ? current
+                      : [...current, candidate],
+                  );
+                  setTagDraft("");
+                }}
+                disabled={!canEdit}
+              />
+            </div>
+
+            {/* Featured image: the image API does not exist yet, so this
+             * control is clearly disabled (design §5.4) rather than
+             * faking upload affordances. */}
+            <div className="article-editor-field">
+              <span className="article-editor-label">Featured image</span>
+              <div
+                className="article-editor-featured-image"
+                role="img"
+                aria-label="Featured image placeholder — image upload is not available yet"
+              >
+                <span className="article-editor-featured-image-label">
+                  Available when image upload is available
+                </span>
+              </div>
+            </div>
           </div>
           <div
             role="tabpanel"

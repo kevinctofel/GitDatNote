@@ -3418,8 +3418,11 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
       expect(panelOf(editor, "SEO").hasAttribute("hidden")).toBe(true);
       expect(panelOf(editor, "Options").hasAttribute("hidden")).toBe(true);
 
-      // Each placeholder is clearly labeled structural.
-      expect(panelOf(editor, "Details").textContent).toContain("later update");
+      // Details hosts the live task 4.5 fields; SEO/Options remain
+      // clearly labeled structural placeholders.
+      expect(panelOf(editor, "Details").textContent).toContain("Description");
+      expect(panelOf(editor, "Details").textContent).toContain("Slug");
+      expect(panelOf(editor, "Details").textContent).toContain("Tags");
       expect(panelOf(editor, "SEO").textContent).toContain("later update");
       expect(panelOf(editor, "Options").textContent).toContain("later update");
 
@@ -3519,8 +3522,12 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
       const close = inspector.querySelector<HTMLButtonElement>(
         ".article-editor-inspector-close",
       );
+      // Read-only fixture: the Details fields are disabled, so the last
+      // focusable in the dialog is the Options tab (last placeholder).
       const optionsTab = tabOf(editor, "Options");
-      if (close === null) throw new Error("no Close control");
+      if (close === null || optionsTab === null) {
+        throw new Error("inspector controls missing");
+      }
 
       // Desktop: inline inspector, open.
       expect(inspector.hasAttribute("hidden")).toBe(false);
