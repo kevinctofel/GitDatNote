@@ -5305,3 +5305,674 @@ Alpha body text for excerpt.
     }
   });
 });
+
+
+// Task 4.5: behavioral coverage for the metadata dirty-tracking,
+// failure/reload preservation, shortcut input scope, status truthfulness,
+// focus-mode chrome/state restoration, and the read-only existing-article
+// slug. Each test drives the real App through the list's Edit flow against a
+// mocked content client (no fake assertions about the App's wiring).
+describe("article editor - Task 4.5 metadata, focus, and shortcut contract", () => {
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+      setItem: (key: string, value: string) => { store.set(key, String(value)); },
+      removeItem: (key: string) => { store.delete(key); },
+      clear: () => store.clear(),
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() { return store.size; },
+    };
+    Object.defineProperty(window, "localStorage", { value: storage, configurable: true, writable: true });
+  });
+  const GITHUB_UNAVAILABLE_DETAIL: ErrorDetail = {
+    code: "GITHUB_UNAVAILABLE",
+    message: "GitHub is temporarily unavailable.",
+    retryable: true,
+    status: 502,
+  };
+
+
+  async function focusElement(element: HTMLElement): Promise<void> {
+    await act(async () => { element.focus(); });
+  }
+
+  function setValue(input: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+    const proto =
+      input instanceof HTMLTextAreaElement
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (setter !== undefined) setter.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  async function pressKey(element: HTMLElement, key: string, opts: { metaKey?: boolean; shiftKey?: boolean } = {}): Promise<void> {
+    await act(async () => {
+      element.dispatchEvent(new KeyboardEvent("keydown", { key, metaKey: opts.metaKey ?? false, shiftKey: opts.shiftKey ?? false, bubbles: true }));
+    });
+    await flush();
+  }
+
+  async function openEditor(host: HTMLElement, title: string): Promise<HTMLElement> {
+    const row = rowFor(host, title);
+    if (row === null) throw new Error(`no row titled ${title}`);
+    const primary = row.querySelector<HTMLButtonElement>(".article-row-action");
+    if (primary === null) throw new Error("row has no primary action");
+    await act(async () => { primary.click(); });
+    await flush();
+    const editor = host.querySelector<HTMLElement>(".article-editor");
+    if (editor === null) throw new Error("editor did not render");
+    return editor;
+  }
+
+  function statusPill(editor: HTMLElement): HTMLElement | null {
+    return editor.querySelector<HTMLElement>(".article-editor-status-pill");
+  }
+
+  function editorInput(editor: HTMLElement, id: string): HTMLInputElement {
+    const input = editor.querySelector<HTMLInputElement>(`#${id}`);
+    if (input === null) throw new Error(`no #${id} rendered`);
+    return input;
+  }
+
+  function statusSelect(editor: HTMLElement): HTMLSelectElement {
+    const select = editor.querySelector<HTMLSelectElement>("#article-editor-status");
+    if (select === null) throw new Error("no #article-editor-status rendered");
+    return select;
+  }
+
+  function focusToggleButton(editor: HTMLElement): HTMLButtonElement {
+    const button = Array.from(editor.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.trim() === "Focus");
+    if (button === undefined) throw new Error("no Focus button rendered");
+    return button;
+  }
+
+  function saveButton(editor: HTMLElement): HTMLButtonElement {
+    const button = editor.querySelector<HTMLButtonElement>(".article-editor-save");
+    if (button === null) throw new Error("no save button rendered");
+    return button;
+  }
+
+  it("the status pill tracks the confirmed status while the select tracks the intended status", async () => {
+    window.innerWidth = 1024; // desktop: the inspector opens by default
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      // Alpha's front matter is draft: the confirmed pill says Draft.
+      expect(statusPill(editor)?.textContent).toBe("Draft");
+      // Move the intended status to published: the select reflects it, but
+      // the confirmed pill stays Draft until the write is confirmed.
+      const select = statusSelect(editor);
+      await act(async () => {
+        select.value = "published";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await flush();
+      expect(select.value).toBe("published");
+      expect(statusPill(editor)?.textContent).toBe("Draft");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("focus-free hides the inspector and restores its prior state and tab", async () => {
+    window.innerWidth = 1024; // desktop: the inspector is a side panel, open by default
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Beta: Second Post");
+      // The inspector is open by default on desktop (Details tab active).
+      const inspector = editor.querySelector<HTMLElement>(".article-editor-inspector");
+      if (inspector === null) throw new Error("inspector did not render");
+      expect(inspector.hasAttribute("hidden")).toBe(false);
+      // Move to the Options tab so restoration is observable.
+      const optionsTab = Array.from(editor.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((t) => t.textContent?.trim() === "Options");
+      if (optionsTab === null) throw new Error("no Options tab rendered");
+      await act(async () => { optionsTab.click(); });
+      await flush();
+      // Enter focus-free: the editor gains the focus-free class and the
+      // inspector is hidden (its open/closed state and tab are preserved).
+      const focusBtn = focusToggleButton(editor);
+      await act(async () => { focusBtn.click(); });
+      await flush();
+      expect(editor.classList.contains("article-editor--focus-free")).toBe(true);
+      expect(editor.querySelector(".article-editor-inspector")?.hasAttribute("hidden")).toBe(true);
+      // Exit focus-free: the inspector returns on the prior tab.
+      await act(async () => { focusBtn.click(); });
+      await flush();
+      expect(editor.classList.contains("article-editor--focus-free")).toBe(false);
+      const restored = editor.querySelector<HTMLElement>(".article-editor-inspector");
+      if (restored === null) throw new Error("inspector was not restored");
+      expect(restored.hasAttribute("hidden")).toBe(false);
+      const selected = Array.from(restored.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((t) => t.getAttribute("aria-selected") === "true");
+      expect(selected?.textContent?.trim()).toBe("Options");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("the existing-article slug is read-only and cannot be changed", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const slug = editorInput(editor, "article-editor-slug");
+      expect(slug.readOnly).toBe(true);
+      expect(slug.value).toBe("alpha");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("only changed Details fields are sent on save; unchanged fields keep their bytes", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      // Change only the description (baseline "The very first article.").
+      const desc = editorInput(editor, "article-editor-description");
+      await act(async () => {
+        setValue(desc, "A revised description.");
+      });
+      await flush();
+      await act(async () => { saveButton(editor).click(); });
+      await flush();
+      expect(made.updateCalls.length).toBe(1);
+      const sent = made.updateCalls[0].content;
+      // The changed field is sent...
+      expect(sent).toContain("A revised description.");
+      // ...and the untouched fields keep their original bytes.
+      expect(sent).toContain("2026-01-05");
+      expect(sent).toContain("Alpha: First Post");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a failed save preserves the in-memory edit instead of resetting it", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateReject: GITHUB_UNAVAILABLE_DETAIL,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const title = editor.querySelector<HTMLInputElement>(".article-editor-title-input");
+      if (title === null) throw new Error("no title input rendered");
+      await act(async () => {
+        setValue(title, "Alpha: Revised Title");
+      });
+      await flush();
+      await act(async () => { saveButton(editor).click(); });
+      await flush();
+      // The write failed...
+      expect(made.updateCalls.length).toBe(1);
+      // ...and the entered title survives in the form (not reset to the file).
+      expect(title.value).toBe("Alpha: Revised Title");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("shortcut guards: formatting keys are scoped to the body canvas, not the title input", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      if (canvas === null) throw new Error("no canvas rendered");
+      const title = editor.querySelector<HTMLInputElement>(".article-editor-title-input");
+      if (title === null) throw new Error("no title input rendered");
+      const bodyBefore = canvas.value;
+      // Cmd+B fired from the title input must not touch the body canvas.
+      await focusElement(title);
+      await pressKey(title, "b", { metaKey: true });
+      expect(canvas.value).toBe(bodyBefore);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Ctrl/Cmd+Shift+D toggles focus-free from the body canvas, preserving the draft and the inspector tab", async () => {
+    window.innerWidth = 1024; // desktop: the inspector is a side panel, open by default
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      if (canvas === null) throw new Error("no canvas rendered");
+      const inspector = editor.querySelector<HTMLElement>(".article-editor-inspector");
+      if (inspector === null) throw new Error("inspector did not render");
+      expect(inspector.hasAttribute("hidden")).toBe(false);
+      // Move to the Options tab so restoration is observable.
+      const optionsTab = Array.from(editor.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((t) => t.textContent?.trim() === "Options");
+      if (optionsTab === null) throw new Error("no Options tab rendered");
+      await act(async () => { optionsTab.click(); });
+      await flush();
+      // A local draft edit to prove the toggle preserves unsaved text.
+      await focusElement(canvas);
+      await setValue(canvas, "# Alpha\n\nAlpha body, locally edited.\n");
+      const editedBody = canvas.value;
+      // Enter focus-free from the focused canvas.
+      await focusElement(canvas);
+      await pressKey(canvas, "d", { metaKey: true, shiftKey: true });
+      expect(editor.classList.contains("article-editor--focus-free")).toBe(true);
+      expect(inspector.hasAttribute("hidden")).toBe(true);
+      expect(canvas.value).toBe(editedBody);
+      // Exit focus-free from the canvas: the inspector returns on the prior tab.
+      await focusElement(canvas);
+      await pressKey(canvas, "d", { metaKey: true, shiftKey: true });
+      expect(editor.classList.contains("article-editor--focus-free")).toBe(false);
+      const restored = editor.querySelector<HTMLElement>(".article-editor-inspector");
+      if (restored === null) throw new Error("inspector was not restored");
+      expect(restored.hasAttribute("hidden")).toBe(false);
+      const selected = Array.from(restored.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((t) => t.getAttribute("aria-selected") === "true");
+      expect(selected?.textContent?.trim()).toBe("Options");
+      expect(canvas.value).toBe(editedBody);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Ctrl/Cmd+S from the focused canvas issues exactly one PUT and confirms the save", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      if (canvas === null) throw new Error("no canvas rendered");
+      await focusElement(canvas);
+      await setValue(canvas, "# Alpha\n\nSaved via the keyboard shortcut.\n");
+      // The shortcut issues exactly one update.
+      await pressKey(canvas, "s", { metaKey: true });
+      expect(made.updateCalls.length).toBe(1);
+      expect(made.updateCalls[0]!.content).toContain("Saved via the keyboard shortcut.");
+      await flush();
+      expect(editor.querySelector(".article-editor-save-status")?.textContent).toContain("Saved");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("during an active conflict, Ctrl/Cmd+S issues no additional PUT", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true, deferUpdate: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      if (canvas === null) throw new Error("no canvas rendered");
+      await focusElement(canvas);
+      await setValue(canvas, "# Alpha\n\nConflicting local edit.\n");
+      // The first save (via the button) hits a 409 conflict.
+      await act(async () => { saveButton(editor).click(); });
+      made.rejectUpdate({
+        code: "SHA_CONFLICT",
+        message: "The file changed after it was loaded. Please reload and try again.",
+        retryable: false,
+        status: 409,
+        currentSha: "sha-remote-new",
+      } as ErrorDetail & { currentSha: string });
+      await flush();
+      expect(editor.querySelector(".article-editor-conflict")).not.toBeNull();
+      // The shortcut must not issue a second PUT while the conflict is open.
+      await focusElement(canvas);
+      await pressKey(canvas, "s", { metaKey: true });
+      expect(made.updateCalls.length).toBe(1);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("after write access is revoked, Ctrl/Cmd+S issues no additional PUT", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true, deferUpdate: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      if (canvas === null) throw new Error("no canvas rendered");
+      await focusElement(canvas);
+      await setValue(canvas, "# Alpha\n\nEdit made while writing was allowed.\n");
+      // The first save (via the button) is refused: access revoked.
+      await act(async () => { saveButton(editor).click(); });
+      made.rejectUpdate({
+        code: "REPO_NOT_ALLOWED",
+        message: "This repository is read-only for you.",
+        retryable: false,
+        status: 403,
+      } as ErrorDetail);
+      await flush();
+      expect(saveButton(editor).disabled).toBe(true);
+      // The shortcut must not issue a second PUT once access is gone.
+      await focusElement(canvas);
+      await pressKey(canvas, "s", { metaKey: true });
+      expect(made.updateCalls.length).toBe(1);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("with a save in flight, Ctrl/Cmd+S issues no additional PUT", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      deferUpdate: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(
+        ".article-editor-canvas",
+      );
+      if (canvas === null) throw new Error("no canvas rendered");
+      await focusElement(canvas);
+      await setValue(canvas, "# Alpha\n\nSave-in-flight edit.\n");
+      // The first save starts; its PUT is held open (deferUpdate) so
+      // saveState stays "saving".
+      await act(async () => {
+        saveButton(editor).click();
+      });
+      expect(made.updateCalls.length).toBe(1);
+      // The shortcut must not issue a second PUT while a save is in flight.
+      await focusElement(canvas);
+      await pressKey(canvas, "s", { metaKey: true });
+      expect(made.updateCalls.length).toBe(1);
+      // Settle the held save so unmount is clean.
+      made.resolveUpdate({ path: "octo/blog/alpha.md", sha: "sha-after-save" });
+      await flush();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("with a Reload GET in flight, Ctrl/Cmd+S issues no additional PUT", async () => {
+    window.innerWidth = 1024;
+    const opts = {
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      deferUpdate: true,
+    };
+    const made = makeContentClient(opts);
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(
+        ".article-editor-canvas",
+      );
+      if (canvas === null) throw new Error("no canvas rendered");
+      await focusElement(canvas);
+      await setValue(canvas, "# Alpha\n\nReload-in-flight edit.\n");
+      // The first save conflicts; the conflict dialog's Reload GET is the
+      // file's second read, so arm the deferred read before clicking it.
+      await act(async () => {
+        saveButton(editor).click();
+      });
+      made.rejectUpdate({
+        code: "SHA_CONFLICT",
+        message:
+          "The file changed after it was loaded. Please reload and try again.",
+        retryable: false,
+        status: 409,
+        currentSha: "sha-remote-new",
+      } as ErrorDetail & { currentSha: string });
+      await flush();
+      const dialog = editor.querySelector(".article-editor-conflict");
+      if (dialog === null) throw new Error("no conflict dialog rendered");
+      opts.deferReadFor = "octo/blog/alpha.md";
+      const reload = dialog.querySelector<HTMLButtonElement>(
+        ".article-editor-conflict-reload",
+      );
+      if (reload === null) throw new Error("no Reload button in the dialog");
+      // The Reload issues exactly one GET (the file's second read). Capture
+      // the read count so we assert the delta; the staggered list reads and
+      // the openEdit read also push to `calls`, so an absolute count is
+      // unreliable here.
+      const readsBeforeReload = made.calls.length;
+      await act(async () => {
+        reload.click();
+      });
+      expect(made.calls.length - readsBeforeReload).toBe(1);
+      // The shortcut must not issue a second PUT while the reload is in
+      // flight. The canvas is disabled during a reload, but the guard reads
+      // event.target, so dispatch directly on the canvas.
+      await pressKey(canvas, "s", { metaKey: true });
+      expect(made.updateCalls.length).toBe(1);
+      // Settle the held GET (the reload adopts the remote bytes) so unmount
+      // is clean.
+      made.resolveDeferredRead("octo/blog/alpha.md");
+      await flush();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Ctrl/Cmd+B from the canvas bolds the selection and reselects the wrapped text", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      if (canvas === null) throw new Error("no canvas rendered");
+      const body = canvas.value;
+      const start = body.indexOf("body text");
+      if (start < 0) throw new Error("selection target not found");
+      await focusElement(canvas);
+      await act(async () => { canvas.setSelectionRange(start, start + "body text".length); });
+      await pressKey(canvas, "b", { metaKey: true });
+      // applyFormat reselects the wrapped text via a 0ms timer; let it run.
+      await act(async () => { await new Promise<void>((r) => setTimeout(r, 0)); });
+      await flush();
+      expect(canvas.value).toBe(body.slice(0, start) + "**body text**" + body.slice(start + "body text".length));
+      expect(canvas.selectionStart).toBe(start + 2);
+      expect(canvas.selectionEnd).toBe(start + 2 + "body text".length);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Ctrl/Cmd+I from the canvas italicizes the selection and reselects the wrapped text", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      if (canvas === null) throw new Error("no canvas rendered");
+      const body = canvas.value;
+      const start = body.indexOf("body text");
+      if (start < 0) throw new Error("selection target not found");
+      await focusElement(canvas);
+      await act(async () => { canvas.setSelectionRange(start, start + "body text".length); });
+      await pressKey(canvas, "i", { metaKey: true });
+      await act(async () => { await new Promise<void>((r) => setTimeout(r, 0)); });
+      await flush();
+      expect(canvas.value).toBe(body.slice(0, start) + "*body text*" + body.slice(start + "body text".length));
+      expect(canvas.selectionStart).toBe(start + 1);
+      expect(canvas.selectionEnd).toBe(start + 1 + "body text".length);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Ctrl/Cmd+K from the canvas wraps the selection in a link and selects the URL", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      if (canvas === null) throw new Error("no canvas rendered");
+      const body = canvas.value;
+      const start = body.indexOf("body text");
+      if (start < 0) throw new Error("selection target not found");
+      await focusElement(canvas);
+      await act(async () => { canvas.setSelectionRange(start, start + "body text".length); });
+      await pressKey(canvas, "k", { metaKey: true });
+      await act(async () => { await new Promise<void>((r) => setTimeout(r, 0)); });
+      await flush();
+      expect(canvas.value).toBe(body.slice(0, start) + "[body text](https://)" + body.slice(start + "body text".length));
+      expect(canvas.selectionStart).toBe(start + 1 + "body text".length + 2);
+      expect(canvas.selectionEnd).toBe(start + 1 + "body text".length + 2 + 8);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Ctrl/Cmd+B from an inspector input does not edit the canvas", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      if (canvas === null) throw new Error("no canvas rendered");
+      const before = canvas.value;
+      const description = editorInput(editor, "article-editor-description");
+      await focusElement(description);
+      await pressKey(description, "b", { metaKey: true });
+      expect(canvas.value).toBe(before);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a failed save keeps the intended status while the pill keeps the confirmed state, and a retry makes both agree", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true, deferUpdate: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const select = statusSelect(editor);
+      const pill = statusPill(editor);
+      if (pill === null) throw new Error("no status pill rendered");
+      // Alpha is a draft: the confirmed pill says Draft and the select mirrors it.
+      expect(pill.textContent).toBe("Draft");
+      expect(select.value).toBe("draft");
+      // Intend to publish.
+      await act(async () => {
+        select.value = "published";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await flush();
+      expect(select.value).toBe("published");
+      expect(pill.textContent).toBe("Draft");
+      // The first save fails (transient).
+      await act(async () => { saveButton(editor).click(); });
+      made.rejectUpdate({
+        code: "GITHUB_UNAVAILABLE",
+        message: "GitHub is temporarily unavailable.",
+        retryable: true,
+        status: 502,
+      } as ErrorDetail);
+      await flush();
+      // The intended status is retained in the select; the pill keeps the confirmed draft.
+      expect(select.value).toBe("published");
+      expect(pill.textContent).toBe("Draft");
+      // The retry succeeds: both the select and the confirmed pill agree.
+      const retry = editor.querySelector<HTMLButtonElement>(".article-editor-save-retry");
+      if (retry === null) throw new Error("no retry button rendered");
+      await act(async () => { retry.click(); });
+      made.resolveUpdate({ path: "octo/blog/alpha.md", sha: "sha-retry" });
+      await flush();
+      expect(select.value).toBe("published");
+      expect(pill.textContent).toBe("Published");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("changing description, date, and tags marks the article dirty and sends the outgoing metadata, which survives a failed save", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true, deferUpdate: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const saveStatus = () => editor.querySelector(".article-editor-save-status");
+      if (saveStatus() === null) throw new Error("no save-status line rendered");
+      // The freshly loaded article is clean (not dirty).
+      expect(saveStatus()!.classList.contains("article-editor-save-status--dirty")).toBe(false);
+      const description = editorInput(editor, "article-editor-description");
+      const date = editorInput(editor, "article-editor-date");
+      const tagAdd = editor.querySelector<HTMLInputElement>('input[aria-label="Add a tag"]');
+      if (tagAdd === null) throw new Error("no tag-add input rendered");
+      // Change description, date, and the tags (add a new tag).
+      await setValue(description, "A revised description.");
+      await setValue(date, "2026-02-01");
+      await setValue(tagAdd, "journal");
+      await pressKey(tagAdd, "Enter");
+      // The metadata change marks the article dirty.
+      expect(saveStatus()!.classList.contains("article-editor-save-status--dirty")).toBe(true);
+      // The save sends the outgoing metadata; it then fails.
+      await act(async () => { saveButton(editor).click(); });
+      made.rejectUpdate({
+        code: "GITHUB_UNAVAILABLE",
+        message: "GitHub is temporarily unavailable.",
+        retryable: true,
+        status: 502,
+      } as ErrorDetail);
+      await flush();
+      const call = made.updateCalls[0]!;
+      expect(call.content).toContain('description: "A revised description."');
+      expect(call.content).toContain("date: 2026-02-01");
+      expect(call.content).toContain('tags: ["journal"]');
+      // The failed save leaves the edited metadata in the form.
+      expect(description.value).toBe("A revised description.");
+      expect(date.value).toBe("2026-02-01");
+      expect(tagAdd.value).toBe(""); // the added tag was committed, not left as a draft
+      const pillTexts = Array.from(editor.querySelectorAll(".article-editor-tag-pill")).map((p) => p.textContent ?? "");
+      expect(pillTexts.some((t) => t.startsWith("journal"))).toBe(true);
+    } finally {
+      mounted.unmount();
+    }
+  });
+});

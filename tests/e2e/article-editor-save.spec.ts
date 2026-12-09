@@ -935,4 +935,167 @@ First real save.
     await expect(statusLine(page)).toHaveText("Saved ✓");
     await expect(shaLabel(page)).toContainText("sha-after-save");
   });
+
+  // Review fix, issue 1: the complete serialization baseline must advance on
+  // every confirmed save. A body-only save after a Details change must
+  // serialize from the file the previous save already wrote (which carries
+  // the new description), never from the original bytes.
+  test("two consecutive saves: a body-only save serializes from the file that already carries the saved description, not the original bytes", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const puts: CapturedPut[] = [];
+    let updateCount = 0;
+    await routeSession(page, true);
+    await routeRepos(page, true);
+    await routeContent(page, BLOG_FILES);
+    await page.route(`**/api/repos/${OWNER}/${BLOG}/content`, (route) => {
+      if (!capturePut(route, puts)) return route.fallback();
+      updateCount += 1;
+      return route.fulfill(okUpdate(`sha-after-${updateCount}`));
+    });
+    await openArticlesAndSelectBlog(page);
+    await openEditorFor(page, "Alpha: First Post");
+
+    // Save #1: change the description (a Details field) and save.
+    await page.locator("#article-editor-description").fill("A new description.");
+    await saveButton(page).click();
+    await expect.poll(() => puts.length).toBe(1);
+    const sent1 = JSON.parse(puts[0].body ?? "null");
+    expect(sent1.content).toContain('description: "A new description."');
+    expect(sent1.content).not.toContain("The very first article.");
+    expect(sent1.expectedSha).toBe("sha-x");
+
+    // Save #2: change only the body. The serialization base advanced to the
+    // file written by save #1, so this PUT must still carry the new
+    // description — never the original bytes.
+    await canvas(page).fill("# Alpha\n\nBrand new body.\n");
+    await saveButton(page).click();
+    await expect.poll(() => puts.length).toBe(2);
+    const sent2 = JSON.parse(puts[1].body ?? "null");
+    expect(sent2.content).toContain('description: "A new description."');
+    expect(sent2.content).not.toContain("The very first article.");
+    expect(sent2.content).toContain("Brand new body.");
+    expect(sent2.expectedSha).toBe("sha-after-1");
+  });
+
+  // Review fix, issue 5: editing an existing Markdown link must select exactly
+  // the URL. The offset m.index + m[0].length - m[2].length lands one character
+  // early (it counts the trailing ")" into the span), so subtract one more.
+  test("Ctrl/Cmd+K inside an existing Markdown link selects exactly the URL (no parens, no link text)", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await routeSession(page, true);
+    await routeRepos(page, true);
+    await routeContent(page, BLOG_FILES);
+    await openArticlesAndSelectBlog(page);
+    await openEditorFor(page, "Alpha: First Post");
+
+    const body = "# Alpha\n\n[Example](https://example.com)\n";
+    await canvas(page).fill(body);
+
+    // "https://example.com" occupies indices 19..38 in this body; place the
+    // caret inside it (index 25).
+    await page.evaluate((sel) => {
+      const c = document.querySelector(
+        ".article-editor-canvas",
+      ) as HTMLTextAreaElement;
+      c.focus();
+      c.setSelectionRange(sel, sel);
+    }, 25);
+
+    await page.keyboard.press("Control+KeyK");
+
+    // insertLink's edit branch sets the selection inside a 0ms timeout, so
+    // wait a tick before reading it.
+    await page.waitForTimeout(50);
+    const sel = await page.evaluate(() => {
+      const c = document.querySelector(
+        ".article-editor-canvas",
+      ) as HTMLTextAreaElement;
+      const s = c.selectionStart ?? 0;
+      const e = c.selectionEnd ?? 0;
+      return { start: s, end: e, selected: c.value.slice(s, e) };
+    });
+    expect(sel.selected).toBe("https://example.com");
+    expect(sel.selected).not.toContain("(");
+    expect(sel.selected).not.toContain(")");
+    expect(sel.selected).not.toContain("]");
+    expect(sel.selected).not.toContain("Example");
+  });
+});
+
+test.describe("article editor focus-free toggle (task 4.5)", () => {
+  test("Ctrl/Cmd+Shift+D from the canvas toggles focus-free, preserves the edit, restores the inspector tab, and leaves usable focus", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await routeSession(page, true);
+    await routeRepos(page, true);
+    await routeContent(page, BLOG_FILES);
+    await openArticlesAndSelectBlog(page);
+    await openEditorFor(page, "Alpha: First Post");
+
+    // Make a body edit (the canvas stays focused after fill) and remember
+    // the exact value to assert it survives the toggle.
+    const edited = "# Alpha\n\nFocus-free preserved edit.\n";
+    await canvas(page).fill(edited);
+    const before = await canvas(page).inputValue();
+    expect(before).toBe(edited);
+
+    // Move to the Options tab so the restored tab is observable.
+    await page
+      .locator(".article-editor-inspector-tabs button[role='tab']", {
+        hasText: "Options",
+      })
+      .click();
+
+    // Focus-free from the focused canvas: the inspector is hidden and the
+    // editor gains the focus-free class.
+    await canvas(page).focus();
+    await page.keyboard.press("Control+Shift+KeyD");
+
+    await expect(page.locator(".article-editor")).toHaveClass(
+      /article-editor--focus-free/,
+    );
+    expect(
+      await page.evaluate(() => {
+        const el = document.querySelector(".article-editor-inspector");
+        return el ? el.hidden : null;
+      }),
+    ).toBe(true);
+    // The edit is preserved and focus returns to the writing surface.
+    expect(await canvas(page).inputValue()).toBe(edited);
+    expect(
+      await page.evaluate(() => {
+        const c = document.querySelector(".article-editor-canvas");
+        return document.activeElement === c;
+      }),
+    ).toBe(true);
+
+    // Toggle back from the canvas: the inspector is restored on the prior
+    // (Options) tab and the focus-free class is removed.
+    await canvas(page).focus();
+    await page.keyboard.press("Control+Shift+KeyD");
+
+    await expect(page.locator(".article-editor")).not.toHaveClass(
+      /article-editor--focus-free/,
+    );
+    expect(
+      await page.evaluate(() => {
+        const el = document.querySelector(".article-editor-inspector");
+        return el ? el.hidden : null;
+      }),
+    ).toBe(false);
+    // The edit still survives, and the inspector returns to the Options tab.
+    expect(await canvas(page).inputValue()).toBe(edited);
+    expect(
+      await page.evaluate(() => {
+        const tabs = Array.from(
+          document.querySelectorAll(
+            ".article-editor-inspector-tabs button[role='tab']",
+          ),
+        );
+        const sel = tabs.find(
+          (t) => t.getAttribute("aria-selected") === "true",
+        );
+        return sel ? sel.textContent?.trim() : null;
+      }),
+    ).toBe("Options");
+  });
 });
