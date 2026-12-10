@@ -273,6 +273,8 @@ export function createApp(options: AppOptions = {}): Server {
           const contentEndpointPath = `/api/repos/${contentRef.owner}/${contentRef.repo}/content`;
           const isContentCreate = method === 'POST' && pathname === contentEndpointPath;
           const isContentUpdate = method === 'PUT' && pathname === contentEndpointPath;
+          const isContentRename =
+            method === 'POST' && pathname === `${contentEndpointPath}/rename`;
           void enforceContentBoundary(req, res, contentRef, 'write', authDeps, logger).then(
             (outcome) => {
               if (!outcome.authorized) {
@@ -291,6 +293,16 @@ export function createApp(options: AppOptions = {}): Server {
               }
               if (isContentUpdate) {
                 void handleContentUpdate(req, res, contentRef, outcome.session, {
+                  authDeps,
+                  logger,
+                  contentClientFactory,
+                }).catch((err: unknown) => {
+                  sendUnexpectedError(res, logger, err);
+                });
+                return;
+              }
+              if (isContentRename) {
+                void handleContentRename(req, res, contentRef, outcome.session, {
                   authDeps,
                   logger,
                   contentClientFactory,
@@ -932,6 +944,125 @@ async function handleContentUpdate(
       ref.repo,
       path,
       content,
+      expectedSha,
+      message,
+    );
+  } catch (err) {
+    if (err instanceof ContentAdapterError) {
+      if (err.detail.code === 'UNAUTHORIZED') {
+        if (authDeps.session !== null) {
+          authDeps.session.storage.deleteSession(session.sessionId);
+        }
+        logger.warn({ event: 'session_invalidated', reason: 'github_401' });
+      }
+      sendJsonError(res, err.detail);
+      return;
+    }
+    sendUnexpectedError(res, logger, err);
+    return;
+  }
+
+  res.writeHead(200, JSON_HEADERS);
+  res.end(JSON.stringify(result));
+}
+
+/**
+ * Task 4.7 — handler for `POST /api/repos/{owner}/{repo}/content/rename`.
+ *
+ * Invoked only after the centralized CSRF gate and the Task 3.4/3.5 write
+ * boundary returned an authorized outcome, so `session` is the exact session
+ * state the authorization decision was made against. Request body (JSON):
+ *
+ *   { "fromPath": "2026/note.md", "toPath": "2026/rename-note.md", "expectedSha": "a1b2…", "message": "…" }
+ *
+ * `fromPath` and `toPath` are relative to the configured content root (the
+ * root is applied exactly once inside the adapter); `expectedSha` is the SHA
+ * the source file currently has. `message` is optional (the adapter defaults
+ * it to `Rename {fromPath} to {toPath}`). Success is 200 with the moved file's
+ * `{ path, sha }`.
+ *
+ * The handler performs only request-body handling. The atomic rename
+ * (validating both paths, the source SHA match, destination absence, the
+ * single atomic tree/commit/ref update, and the bounded non-force retry) all
+ * happens inside the Task 4.1 content adapter (`renameContent`). The adapter
+ * reports a missing source as `404 FILE_NOT_FOUND`, a source SHA mismatch as
+ * `409 SHA_CONFLICT` carrying the current source SHA, and an existing
+ * destination as `422 FILE_EXISTS`.
+ *
+ * Body-shape failures (unparseable JSON, a non-object payload, a missing or
+ * non-string `fromPath`/`toPath`/`expectedSha`, or a present non-string
+ * `message` — including explicit null) are rejected with 422 `PATH_INVALID`
+ * before any client is constructed. A malformed `expectedSha` is additionally
+ * rejected by the adapter's `isBlobSha` validation (422) before any GitHub
+ * request. A body over the size cap is rejected with 422 `CONTENT_TOO_LARGE`.
+ *
+ * Error contract mirrors `handleContentUpdate`: adapter failures are the
+ * shared safe `ErrorDetail` envelope (no Octokit text, tokens, or file
+ * content); a definitive GitHub 401 invalidates the session; 403 and 429
+ * never do.
+ */
+async function handleContentRename(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ref: ContentRepositoryRef,
+  session: StoredSession,
+  deps: {
+    readonly authDeps: AuthRouteDeps;
+    readonly logger: Logger;
+    readonly contentClientFactory: (accessToken: string) => ContentClient;
+  },
+): Promise<void> {
+  const { authDeps, logger, contentClientFactory } = deps;
+
+  const raw = await readCreateBody(req);
+  if (!raw.ok) {
+    if (raw.reason === 'too_large') {
+      sendJsonError(res, errorDetail('CONTENT_TOO_LARGE'));
+      res.once('finish', () => req.destroy());
+    }
+    // 'aborted': the client hung up mid-body; the socket is already gone.
+    return;
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(raw.text);
+  } catch {
+    sendJsonError(res, errorDetail('PATH_INVALID'));
+    return;
+  }
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    sendJsonError(res, errorDetail('PATH_INVALID'));
+    return;
+  }
+  const fields = payload as Record<string, unknown>;
+  const fromPath = fields.fromPath;
+  const toPath = fields.toPath;
+  const expectedSha = fields.expectedSha;
+  const message = fields.message;
+  if (
+    typeof fromPath !== 'string' ||
+    typeof toPath !== 'string' ||
+    typeof expectedSha !== 'string'
+  ) {
+    sendJsonError(res, errorDetail('PATH_INVALID'));
+    return;
+  }
+  if (message !== undefined && typeof message !== 'string') {
+    sendJsonError(res, errorDetail('PATH_INVALID'));
+    return;
+  }
+
+  const client = contentClientFactory(session.credentials.accessToken);
+  const adapter = createContentAdapter({ client, contentRoot: DEFAULT_CONTENT_ROOT });
+
+  let result: { path: string; sha: string };
+  try {
+    result = await adapter.renameContent(
+      ref.owner,
+      ref.repo,
+      fromPath,
+      toPath,
       expectedSha,
       message,
     );

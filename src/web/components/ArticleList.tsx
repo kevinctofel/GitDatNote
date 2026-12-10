@@ -40,6 +40,7 @@ import { generateSlug } from "../../shared/slug";
 import { validateContentPath } from "../../shared/validate";
 import type { SessionState } from "../types";
 import { SelectedRepositoryLabel } from "./RepositoryArea";
+import { isSessionLost } from "./use-disconnect";
 
 /**
  * Articles screen (task 3.1, design §5.2, spec "Article list").
@@ -137,6 +138,94 @@ interface EditorDraft {
    * belong to and fire a request for it.
    */
   repoKey: string;
+  /**
+   * Task 4.7: a unique identity per editor mount (bumped every time a new
+   * draft opens, a repository switch closes one, or a rename remounts). A
+   * rename response can only be adopted by the editor instance that
+   * initiated it — even when the reopened article has the same path in a
+   * different repository (see handleEditorRename).
+   */
+  instanceId: number;
+}
+
+/**
+ * Task 4.7: the identity a rename response must match to be adopted. The
+ * parent records it when a rename starts (onRenameStart) and checks every
+ * field against the current editor and selection before adopting the
+ * response — so a late response for a different repository, path, editor
+ * instance, or superseded operation is dropped rather than applied.
+ */
+interface RenameStartBinding {
+  operationToken: number;
+  repoKey: string;
+  editorInstanceId: number;
+  initiatingPath: string;
+}
+
+/**
+ * The identifying fields of a rename response. A rename response is only
+ * ever adopted by the editor instance that initiated it; these fields carry
+ * that identity so the adoption check can run as a pure decision.
+ */
+export interface RenameResponseIdentity {
+  operationToken: number;
+  repoKey: string;
+  editorInstanceId: number;
+  initiatingPath: string;
+}
+
+export type RenameAdoptionDecision =
+  | { kind: "adopt" }
+  | { kind: "drop"; clearBinding: boolean };
+
+/**
+ * Task 4.7: decide whether a rename response is adopted by the current editor
+ * and whether the pending rename binding is cleared.
+ *
+ * A response is adopted only when it matches the pending operation, the
+ * current editor, and the selected repository. Any other response is stale
+ * (it belongs to an older rename, a closed editor, or a different repository)
+ * and is dropped.
+ *
+ * "Belongs to the current pending operation" means it matches ALL FOUR
+ * identity fields — operationToken, repoKey, editorInstanceId, and
+ * initiatingPath. A shared operationToken alone is NOT enough: a response from
+ * a different editor instance, repository, or path is a different operation,
+ * and dropping it must leave the pending operation's binding untouched
+ * (clearBinding: false). The same complete match gates adoption, so a foreign
+ * response can neither be adopted nor clear the current operation's binding.
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- exported so the rename-adoption race (task 4.7) can be unit-tested directly; its types live in this module, so a separate file would import circularly.
+export function decideRenameAdoption(args: {
+  pending: RenameStartBinding | null;
+  response: RenameResponseIdentity;
+  currentEditor:
+    | Pick<EditorDraft, "path" | "instanceId" | "repoKey">
+    | null;
+  selectedRepoKey: string | null;
+}): RenameAdoptionDecision {
+  const { pending, response, currentEditor, selectedRepoKey } = args;
+  // The operation is identified by ALL FOUR identity fields, not the token
+  // alone. A response that shares only the operationToken with the pending
+  // operation but belongs to a different editor instance, repository, or path
+  // is a different operation, so it must not clear this one's binding.
+  const isCurrentOperation =
+    pending !== null &&
+    pending.operationToken === response.operationToken &&
+    pending.repoKey === response.repoKey &&
+    pending.editorInstanceId === response.editorInstanceId &&
+    pending.initiatingPath === response.initiatingPath;
+  const isAdoptable =
+    isCurrentOperation &&
+    currentEditor !== null &&
+    currentEditor.path === response.initiatingPath &&
+    currentEditor.instanceId === response.editorInstanceId &&
+    currentEditor.repoKey === response.repoKey &&
+    selectedRepoKey === response.repoKey;
+  if (isAdoptable) {
+    return { kind: "adopt" };
+  }
+  return { kind: "drop", clearBinding: isCurrentOperation };
 }
 
 interface ArticleListProps {
@@ -170,6 +259,11 @@ type ListState =
   // stale or partial rows must never be shown as current (task 3.4,
   // design §5.2).
   | { kind: "revoked"; repoKey: string };
+
+// Rename control state (finding 4): the slug is held until a rename result
+// resolves (or the control is cancelled/dismissed); a late result may only
+// apply to its originating operation (see handleRenameResult).
+type RenameState = "idle" | "renaming" | "error";
 
 function detailFromError(err: unknown): ErrorDetail {
   if (err instanceof ApiError) return err.detail;
@@ -501,6 +595,104 @@ function inspectorFocusables(root: HTMLElement): HTMLElement[] {
  * inspector is an inline column on desktop (>=1024px) and a full-height,
  * focus-trapped overlay below it.
  */
+/**
+ * Task 4.7 — the rename control: the slug input with its "Generate from
+ * title" helper, the independently-styled Rename button, and the rename
+ * status/error note. Extracted as a standalone component so the rename flow
+ * has a single, directly testable component reachable through the editor's
+ * normal entry points (and so the button can be independently styled).
+ */
+function RenameControl({
+  slug,
+  onSlugChange,
+  fileSlug,
+  canEdit,
+  canRename,
+  renameState,
+  onRename,
+  onGenerateSlug,
+  saving,
+  reloading,
+  conflictOpen,
+  renameError,
+}: {
+  slug: string;
+  onSlugChange: (value: string) => void;
+  fileSlug: string;
+  canEdit: boolean;
+  canRename: boolean;
+  renameState: RenameState;
+  onRename: () => void;
+  onGenerateSlug: () => void;
+  saving: boolean;
+  reloading: boolean;
+  conflictOpen: boolean;
+  renameError: string | null;
+}) {
+  const validSlug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug.trim());
+  // Task 4.7: while a rename is in flight the slug field and its
+  // generate action are locked, so the target path can't be changed under
+  // the request and no duplicate rename can be triggered.
+  const renaming = renameState === "renaming";
+  return (
+    <>
+      <div className="article-editor-slug-row">
+        <input
+          id="article-editor-slug"
+          className="article-editor-input article-editor-slug-input"
+          type="text"
+          value={slug}
+          onChange={(event) => {
+            if (renaming) return;
+            onSlugChange(event.target.value);
+          }}
+          disabled={!canEdit || !canRename || saving || reloading || renaming}
+        />
+        {canEdit && canRename && (
+          <button
+            type="button"
+            className="article-editor-slug-generate"
+            title="Use the article title as the slug"
+            onClick={() => {
+              if (renaming) return;
+              onGenerateSlug();
+            }}
+            disabled={!canEdit || saving || reloading || renaming}
+          >
+            Generate from title
+          </button>
+        )}
+      </div>
+      {canEdit && canRename && (
+        <button
+          type="button"
+          className="article-editor-slug-rename"
+          onClick={onRename}
+          disabled={
+            !canEdit ||
+            renameState === "renaming" ||
+            saving ||
+            reloading ||
+            conflictOpen ||
+            !validSlug ||
+            slug.trim() === fileSlug
+          }
+        >
+          {renameState === "renaming" ? "Renaming…" : "Rename"}
+        </button>
+      )}
+      <p
+        className="article-editor-note"
+        role={renameError !== null ? "alert" : "note"}
+      >
+        {renameError !== null
+          ? renameError
+          : "The slug is the article's file name. Edit it and press Rename to move the file — the content is unchanged."}
+      </p>
+    </>
+  );
+}
+
 function EditorView({
   path,
   content,
@@ -514,6 +706,9 @@ function EditorView({
   csrfToken,
   fallbackTitle,
   registerExitGuard,
+  onRename,
+  onRenameStart,
+  editorInstanceId = 0,
   onBack,
 }: {
   path: string;
@@ -542,6 +737,35 @@ function EditorView({
    * abandon an in-flight save.
    */
   registerExitGuard?: (get: (() => UnsavedExitState) | null) => void;
+  /**
+   * Task 4.7: confirm a successful rename. The response is bound to the
+   * initiating repository (`repoKey`), article path (`initiatingPath`),
+   * editor instance (`editorInstanceId`), and operation token
+   * (`operationToken`); the parent adopts it only when all four match the
+   * current editor and selection — a late response for a different
+   * repository, path, instance, or superseded operation is dropped, even
+   * when the reopened article has the same path.
+   */
+  onRename?: (
+    initiatingPath: string,
+    repoKey: string,
+    editorInstanceId: number,
+    operationToken: number,
+    newPath: string,
+    newSha: string,
+    content: string,
+  ) => void;
+  /**
+   * Task 4.7: called at the moment a rename starts (before the request),
+   * so the parent can record the binding the response must later match.
+   */
+  onRenameStart?: (binding: RenameStartBinding) => void;
+  /**
+   * Task 4.7: this editor's unique mount identity (EditorDraft.instanceId),
+   * handed to rename responses so a late result can only be adopted by the
+   * editor instance that initiated it. Defaults to 0 for test mounts.
+   */
+  editorInstanceId?: number;
   onBack: () => void;
 }) {
   const layout = useShellLayout();
@@ -628,6 +852,24 @@ function EditorView({
   // sequence, and a response only counts if it is still the latest one
   // for the same article and repository.
   const reloadSeqRef = useRef(0);
+  // Task 4.7: rename state. Renaming moves the file (bytes unchanged); it is
+  // available only when writing is permitted. A successful rename adopts the
+  // returned path and blob SHA together (see the parent's onRename). On
+  // failure the attempted slug stays in the slug field for a truthful retry,
+  // and the editor never adopts another article's state.
+  const [renameState, setRenameState] = useState<RenameState>("idle");
+  const [renameError, setRenameError] = useState<string | null>(null);
+  // Duplicate-submission guard for the rename (mirrors saveInFlightRef).
+  const renameInFlightRef = useRef(false);
+  // Task 4.7: monotonic operation token for this editor instance. Each
+  // rename starts with a fresh token, so a response can only be adopted
+  // for the operation that issued it — a late result from a superseded or
+  // different operation is dropped (see the parent's handleEditorRename).
+  const renameOperationSeqRef = useRef(0);
+  // Task 4.7: true while a rename request is in flight. Guards the editing
+  // controls' handlers (applyFormat, insertLink, Save) and the parent's
+  // exit guard, so no edit or duplicate action can race the rename.
+  const renaming = renameState === "renaming";
   // Task 4.4: the file the editor serializes the next save against — the
   // handoff content at first, and after a successful conflict reload the
   // complete remote file that reload read (content and SHA adopted
@@ -847,7 +1089,15 @@ function EditorView({
     // save or Reload is in flight, while a conflict dialog is open, or when
     // write access is unavailable — the body must not be mutated behind a
     // pending operation (covers the toolbar buttons and the keyboard).
-    if (!canEdit || saveState === "saving" || reloading || conflict !== null)
+    // `renaming` blocks body writes during an in-flight rename, so the body
+    // can't be mutated behind the rename's single atomic commit.
+    if (
+      !canEdit ||
+      saveState === "saving" ||
+      reloading ||
+      conflict !== null ||
+      renaming
+    )
       return;
     const canvas = canvasRef.current;
     if (canvas === null) return;
@@ -886,7 +1136,15 @@ function EditorView({
     // Task 4.5: same body-write protection as applyFormat — a link edit must
     // not race a save or Reload, happen during a conflict, or occur without
     // write access.
-    if (!canEdit || saveState === "saving" || reloading || conflict !== null)
+    // `renaming` blocks body writes during an in-flight rename, so the body
+    // can't be mutated behind the rename's single atomic commit.
+    if (
+      !canEdit ||
+      saveState === "saving" ||
+      reloading ||
+      conflict !== null ||
+      renaming
+    )
       return;
     const canvas = canvasRef.current;
     if (canvas === null) return;
@@ -1003,6 +1261,9 @@ function EditorView({
       // A reload GET is in flight (the conflict dialog's Reload or the
       // failure banner's retry): a save must never race the re-read.
       if (reloadingRef.current) return;
+      // Task 4.7: a rename is in flight — a save must not race the rename
+      // (they would both move/serialize the same file).
+      if (renameInFlightRef.current) return;
       // Task 4.5: a conflict dialog must not be written through — the same
       // guard the Save/Publish buttons and the keyboard shortcut apply, kept
       // here so every entry point into handleSave is protected.
@@ -1183,6 +1444,158 @@ function EditorView({
     ],
   );
 
+  // Task 4.7: rename the article file to the proposed slug. The bytes are
+  // unchanged — only the path moves (the server does one atomic commit).
+  // Requirements: writing permitted, a valid proposed slug that differs from
+  // the current one, no save/reload in flight, no conflict open, and a clean
+  // article (a dirty one must be saved first so the rename never moves a file
+  // that lacks the user's edits). On success the parent adopts the returned
+  // path and blob SHA together (onRename), and the editor remounts from the
+  // new handoff — the confirmed content, metadata, and inspector carry over.
+  // On SHA_CONFLICT / FILE_EXISTS the slug proposal is retained
+  // (pendingSlug) and the user is told exactly what collided; a reload of
+  // the source does NOT resolve a destination collision. currentSha from a
+  // stale rename is never adopted, and a lost success response is never
+  // re-applied blindly — a retry reissues against the same source and the
+  // server rejects it if the source has moved.
+  const handleRename = useCallback(async () => {
+    if (renameInFlightRef.current || saveInFlightRef.current) return;
+    if (reloadingRef.current) return;
+    if (conflict !== null) return;
+    if (writeBlockedReason !== null || csrfToken === undefined) return;
+    const proposed = slugDraft.trim();
+    const validSlug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(proposed);
+    if (!validSlug || proposed === fileSlug) return;
+    if (dirty) {
+      setRenameState("error");
+      setRenameError(
+        "Save the article before renaming it. Your slug change is kept — it will be applied after you save.",
+      );
+      return;
+    }
+    renameInFlightRef.current = true;
+    setRenameState("renaming");
+    setRenameError(null);
+    // Task 4.7: record the binding the response must match before the
+    // request goes out — the initiating repository, this editor instance,
+    // the initiating path, and a fresh operation token. The parent stores
+    // it and checks every field against the current editor and selection
+    // before adopting the response.
+    const repoKey = `${repoOwner}/${repoName}`;
+    const operationToken = ++renameOperationSeqRef.current;
+    onRenameStart?.({
+      repoKey,
+      editorInstanceId,
+      initiatingPath: path,
+      operationToken,
+    });
+    // Keep the directory and the .md extension; only the filename stem
+    // (the slug) changes.
+    const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    const toPath = dir === "" ? `${proposed}.md` : `${dir}/${proposed}.md`;
+    try {
+      const result = await client.renameContent(
+        repoOwner,
+        repoName,
+        path,
+        toPath,
+        baseSha,
+        csrfToken,
+      );
+      // Adopt the returned blob SHA; the parent binds the response to this
+      // article (`path`) and adopts the confirmed content (the bytes the
+      // server moved — unchanged by the rename), so the remounted editor
+      // shows the complete confirmed article, not the stale pre-rename
+      // state. The editor remounts keyed by the new path, so future
+      // Save/Publish/Reload and the preview images resolve against it.
+      setRenameState("idle");
+      setRenameError(null);
+      setBaseSha(result.sha);
+      // Bind the result to the initiating repository, path, this editor
+      // instance, and operation token. The parent adopts it only when all
+      // four still match the current editor and selection; a late result
+      // for a different editor (even with the same path) is dropped.
+      onRename?.(
+        path,
+        repoKey,
+        editorInstanceId,
+        operationToken,
+        result.path,
+        result.sha,
+        serializationBase,
+      );
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : null;
+      setRenameState("error");
+      if (detail?.code === "SHA_CONFLICT") {
+        // The source changed since the client opened it (or a retry raced a
+        // concurrent change): offer the same conflict choices as a save —
+        // reload the current version (resyncing the SHA) and retry, or keep
+        // editing. The currentSha from the stale rename is carried for
+        // display only and never adopted; the rename is not re-issued.
+        const conflictDetail = detail as ShaConflictErrorDetail;
+        setConflict({
+          currentSha:
+            typeof conflictDetail.currentSha === "string"
+              ? conflictDetail.currentSha
+              : null,
+        });
+        setConflictWarning(true);
+        setRenameError(null);
+        setRenameState("idle");
+      } else if (detail?.code === "FILE_EXISTS") {
+        // A different file already occupies the destination slug: the rename
+        // was not applied. Keep the attempted slug so the user can pick a
+        // different one and retry — never overwrite the destination.
+        setRenameError(
+          `An article already uses the name "${toPath}". Choose a different slug — this article is unchanged.`,
+        );
+      } else if (detail?.code === "REPO_NOT_ALLOWED") {
+        // Write access revoked mid-rename: the editor goes read-only; the
+        // result is never adopted and no retry that would issue another
+        // write survives.
+        setWriteRevoked(true);
+        setRenameError(
+          "Write access to this repository was revoked. The rename was not applied.",
+        );
+      } else if (detail !== null && isSessionLost(detail)) {
+        // The session is gone: never adopt the result; the user must
+        // reconnect before any further rename.
+        setRenameError("Your session ended — reconnect to continue.");
+      } else {
+        // The rename result is unknown (network failure, GITHUB_UNAVAILABLE,
+        // or any other failure without a decisive detail): be truthful — do
+        // not claim success or a definite failure. The attempted slug stays
+        // available, and a retry re-validates against the source (the server
+        // rejects it if the source has already moved).
+        setRenameError(
+          "The rename result is unknown — it may or may not have been applied. Go back to the article list to confirm, then retry or pick a new name if needed.",
+        );
+      }
+    } finally {
+      renameInFlightRef.current = false;
+    }
+  }, [
+    renameInFlightRef,
+    saveInFlightRef,
+    reloadingRef,
+    conflict,
+    writeBlockedReason,
+    csrfToken,
+    slugDraft,
+    fileSlug,
+    dirty,
+    client,
+    repoOwner,
+    repoName,
+    path,
+    baseSha,
+    serializationBase,
+    onRename,
+    onRenameStart,
+    editorInstanceId,
+  ]);
+
   // Task 4.4: "Keep editing" closes the conflict dialog and preserves the
   // exact local title and body, the visible conflict warning, and the
   // original baseline SHA. Nothing is merged, and currentSha is never
@@ -1206,6 +1619,10 @@ function EditorView({
     // A reload GET is already in flight (dialog Reload or the banner's
     // retry): never start a second one.
     if (reloadingRef.current) return;
+    // Task 4.7: a rename is in flight — a reload must not race it (a reload
+    // of the source does not resolve a destination collision, and reading
+    // mid-rename would read a file whose path is in flux).
+    if (renameInFlightRef.current) return;
     const seq = ++reloadSeqRef.current;
     const reloadOwner = repoOwner;
     const reloadRepo = repoName;
@@ -1340,7 +1757,7 @@ function EditorView({
     if (register === undefined) return;
     register(() => ({
       dirty: dirtyRef.current,
-      inFlight: saveInFlightRef.current,
+      inFlight: saveInFlightRef.current || renameInFlightRef.current,
     }));
     return () => register(null);
   }, [registerExitGuard]);
@@ -1352,7 +1769,7 @@ function EditorView({
     if (
       !confirmUnsavedExit({
         dirty: dirtyRef.current,
-        inFlight: saveInFlightRef.current,
+        inFlight: saveInFlightRef.current || renameInFlightRef.current,
       })
     ) {
       return;
@@ -1515,7 +1932,8 @@ function EditorView({
                 !canEdit ||
                 saveState === "saving" ||
                 conflict !== null ||
-                reloading
+                reloading ||
+                renameState === "renaming"
               }
               title={
                 canEdit
@@ -1533,7 +1951,8 @@ function EditorView({
                 !canEdit ||
                 saveState === "saving" ||
                 conflict !== null ||
-                reloading
+                reloading ||
+                renameState === "renaming"
               }
               title={
                 canEdit
@@ -1678,7 +2097,7 @@ function EditorView({
               value={title}
               placeholder="Untitled"
               readOnly={!canEdit}
-              disabled={saveState === "saving" || reloading}
+              disabled={saveState === "saving" || reloading || renaming}
               onChange={(event) => setTitle(event.target.value)}
             />
           </div>
@@ -1711,7 +2130,8 @@ function EditorView({
                     !canEdit ||
                     viewMode !== "write" ||
                     saveState === "saving" ||
-                    reloading
+                    reloading ||
+                    renaming
                   }
                   title={
                     canEdit
@@ -1729,7 +2149,8 @@ function EditorView({
                     !canEdit ||
                     viewMode !== "write" ||
                     saveState === "saving" ||
-                    reloading
+                    reloading ||
+                    renaming
                   }
                   title={
                     canEdit
@@ -1747,7 +2168,8 @@ function EditorView({
                     !canEdit ||
                     viewMode !== "write" ||
                     saveState === "saving" ||
-                    reloading
+                    reloading ||
+                    renaming
                   }
                   title={
                     canEdit
@@ -1772,7 +2194,7 @@ function EditorView({
                 className="article-editor-canvas"
                 value={body}
                 readOnly={!canEdit}
-                disabled={saveState === "saving" || reloading}
+                disabled={saveState === "saving" || reloading || renaming}
                 rows={18}
                 aria-label={`Markdown source for ${path} in ${repoName}`}
                 onChange={(event) => setBody(event.target.value)}
@@ -1865,7 +2287,7 @@ function EditorView({
                 className="article-editor-input"
                 value={statusDraft ?? postStatus ?? ""}
                 onChange={(e) => setStatusDraft(e.target.value as "draft" | "published")}
-                disabled={!canEdit || saveState === "saving" || reloading}
+                disabled={!canEdit || saveState === "saving" || reloading || renaming}
               >
                 <option value="" disabled>
                   {postStatus === null ? "Status unknown — front matter unreadable" : "Choose status"}
@@ -1886,7 +2308,7 @@ function EditorView({
                 value={description}
                 placeholder="Add a description"
                 onChange={(e) => setDescription(e.target.value)}
-                disabled={!canEdit || saveState === "saving" || reloading}
+                disabled={!canEdit || saveState === "saving" || reloading || renaming}
               />
             </div>
 
@@ -1900,7 +2322,7 @@ function EditorView({
                 type="date"
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
-                disabled={!canEdit || saveState === "saving" || reloading}
+                disabled={!canEdit || saveState === "saving" || reloading || renaming}
               />
             </div>
 
@@ -1908,20 +2330,22 @@ function EditorView({
               <label className="article-editor-label" htmlFor="article-editor-slug">
                 Slug
               </label>
-              <div className="article-editor-slug-row">
-                <input
-                  id="article-editor-slug"
-                  className="article-editor-input article-editor-slug-input"
-                  type="text"
-                  value={slugDraft}
-                  readOnly
-                  disabled={!canEdit || saveState === "saving" || reloading}
-                />
-              </div>
-              <p className="article-editor-note" role="note">
-                The slug is the file name of the article. Renaming an article
-                is not available in the editor.
-              </p>
+              <RenameControl
+                slug={slugDraft}
+                onSlugChange={setSlugDraft}
+                fileSlug={fileSlug}
+                canEdit={canEdit}
+                canRename={onRename !== undefined}
+                renameState={renameState}
+                onRename={() => {
+                  void handleRename();
+                }}
+                onGenerateSlug={() => setSlugDraft(generateSlug(title))}
+                saving={saveState === "saving"}
+                reloading={reloading}
+                conflictOpen={conflict !== null}
+                renameError={renameError}
+              />
             </div>
 
             <div className="article-editor-field">
@@ -1942,7 +2366,7 @@ function EditorView({
                       type="button"
                       className="article-editor-tag-remove"
                       aria-label={`Remove tag ${tag}`}
-                      disabled={!canEdit || saveState === "saving" || reloading}
+                      disabled={!canEdit || saveState === "saving" || reloading || renaming}
                       onClick={() =>
                         setTags((current) => current.filter((_, i) => i !== index))
                       }
@@ -1960,7 +2384,14 @@ function EditorView({
                 aria-label="Add a tag"
                 onChange={(e) => setTagDraft(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key !== "Enter" || !canEdit || saveState === "saving" || reloading) return;
+                  if (
+                    e.key !== "Enter" ||
+                    !canEdit ||
+                    saveState === "saving" ||
+                    reloading ||
+                    renaming
+                  )
+                    return;
                   const candidate = tagDraft.trim();
                   if (!candidate) return;
                   setTags((current) =>
@@ -1970,7 +2401,7 @@ function EditorView({
                   );
                   setTagDraft("");
                 }}
-                disabled={!canEdit || saveState === "saving" || reloading}
+                disabled={!canEdit || saveState === "saving" || reloading || renaming}
               />
             </div>
 
@@ -2081,7 +2512,95 @@ export function ArticleList({
   const [editBusyFor, setEditBusyFor] = useState<string | null>(null);
   const [editNotice, setEditNotice] = useState<string | null>(null);
   const editGenRef = useRef(0);
+  // Task 4.7: rename. The editor reports a successful rename with the
+  // initiating repository, article path, editor instance, operation token,
+  // returned path, blob SHA, and confirmed content (the bytes the server
+  // moved — unchanged by the rename). The parent adopts it only when all
+  // four binding fields still match the current editor and selection, so a
+  // late response for a different repository, path, editor instance, or
+  // superseded operation is dropped — even when the reopened article has the
+  // same path. On adoption the editor handoff advances (the editor remounts
+  // keyed by the new path showing the complete confirmed article, and future
+  // Save/Publish/Reload + the preview images target it) and the renamed
+  // article's list row moves to the new path (title/status carry over).
+  const editorRef = useRef<EditorDraft | null>(null);
+  editorRef.current = editor;
   const selectedKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    selectedKeyRef.current =
+      selected !== null ? `${selected.owner}/${selected.name}` : null;
+  }, [selected]);
+  // Task 4.7: the binding the current in-flight rename must match before its
+  // response is adopted — recorded at rename start (onRenameStart) and
+  // cleared on adoption or rejection.
+  const pendingRenameRef = useRef<RenameStartBinding | null>(null);
+  // Task 4.7: monotonic editor-instance counter — bumped whenever a fresh
+  // draft opens (or a rename remounts) so a rename response can only be
+  // adopted by the editor instance that initiated it.
+  const editorInstanceSeqRef = useRef(0);
+  const handleRenameStart = useCallback((binding: RenameStartBinding) => {
+    pendingRenameRef.current = binding;
+  }, []);
+  const handleEditorRename = useCallback(
+    (
+      initiatingPath: string,
+      repoKey: string,
+      editorInstanceId: number,
+      operationToken: number,
+      newPath: string,
+      newSha: string,
+      content: string,
+    ) => {
+      // Task 4.7: bind the response to the rename that initiated it. A stale
+      // response (older operation, closed editor, or different repository) is
+      // dropped; the pending binding is cleared only when the dropped response
+      // belongs to the current operation, so a stale response from an older
+      // rename leaves a newer rename's binding untouched.
+      const decision = decideRenameAdoption({
+        pending: pendingRenameRef.current,
+        response: {
+          operationToken,
+          repoKey,
+          editorInstanceId,
+          initiatingPath,
+        },
+        currentEditor: editorRef.current,
+        selectedRepoKey: selectedKeyRef.current,
+      });
+      if (decision.kind === "drop") {
+        if (decision.clearBinding) {
+          pendingRenameRef.current = null;
+        }
+        return;
+      }
+      // Adopt: the editor that initiated this rename is still mounted.
+      // Advance its handoff (path, blob SHA, confirmed content) and bump its
+      // instance so the remount is a fresh identity.
+      pendingRenameRef.current = null;
+      const nextInstanceId = ++editorInstanceSeqRef.current;
+      setEditor((prev) =>
+        prev === null ||
+        prev.path !== initiatingPath ||
+        prev.instanceId !== editorInstanceId
+          ? prev
+          : {
+              ...prev,
+              path: newPath,
+              sha: newSha,
+              content,
+              instanceId: nextInstanceId,
+            },
+      );
+      setState((prev) => {
+        if (prev.kind !== "ready") return prev;
+        const rows = prev.rows.map((row) =>
+          row.path === initiatingPath ? { ...row, path: newPath } : row,
+        );
+        return { ...prev, rows };
+      });
+    },
+    [],
+  );
 
   // Task 3.5: row primary-action elements in display order — arrow keys
   // move focus between the currently visible rows, and "Back to articles"
@@ -2091,11 +2610,6 @@ export function ArticleList({
     { kind: "row"; path: string } | { kind: "fallback" } | null
   >(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    selectedKeyRef.current =
-      selected !== null ? `${selected.owner}/${selected.name}` : null;
-  }, [selected]);
 
   const load = useCallback(() => {
     if (selected === null) return;
@@ -2338,6 +2852,7 @@ export function ArticleList({
             title,
             originPath: created.path,
             repoKey: `${selected.owner}/${selected.name}`,
+            instanceId: ++editorInstanceSeqRef.current,
           });
           load();
         })
@@ -2393,6 +2908,7 @@ export function ArticleList({
               title: row.title,
               originPath: row.path,
               repoKey: key,
+              instanceId: ++editorInstanceSeqRef.current,
             });
           } else {
             setEditNotice(
@@ -2745,6 +3261,9 @@ export function ArticleList({
             csrfToken={csrfToken}
             fallbackTitle={editor.title}
             registerExitGuard={registerExitGuard}
+            onRename={handleEditorRename}
+            onRenameStart={handleRenameStart}
+            editorInstanceId={editor.instanceId}
             onBack={handleBack}
           />
         ) : (
@@ -2943,6 +3462,17 @@ export function ArticleEditorForTest(props: {
   writeDeniedReason: string | null;
   csrfToken: string | undefined;
   fallbackTitle: string;
+  onRename?: (
+    initiatingPath: string,
+    repoKey: string,
+    editorInstanceId: number,
+    operationToken: number,
+    newPath: string,
+    newSha: string,
+    content: string,
+  ) => void;
+  onRenameStart?: (binding: RenameStartBinding) => void;
+  editorInstanceId?: number;
   onBack: () => void;
 }) {
   return <EditorView {...props} />;

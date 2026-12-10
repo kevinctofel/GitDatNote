@@ -53,7 +53,10 @@ import { buildFrontMatter } from "../../src/shared/frontMatter";
 import { generateSlug } from "../../src/shared/slug";
 import { App } from "../../src/web/App";
 import { ThemeProvider } from "../../src/web/theme/theme-provider";
-import { ArticleEditorForTest } from "../../src/web/components/ArticleList";
+import {
+  ArticleEditorForTest,
+  decideRenameAdoption,
+} from "../../src/web/components/ArticleList";
 import { flush, mount, rerender } from "./test-utils";
 
 const CONNECTED: SessionOutcome = {
@@ -168,6 +171,12 @@ interface ContentClientOptions {
   updateReject?: ErrorDetail;
   /** Task 4.3: updateContent never settles until resolveUpdate() is called. */
   deferUpdate?: boolean;
+  /** Task 4.7: renameContent resolves with this result (default: toPath + "sha-renamed"). */
+  renameResult?: { path: string; sha: string };
+  /** Task 4.7: renameContent rejects with this detail. */
+  renameReject?: ErrorDetail;
+  /** Task 4.7: renameContent never settles until resolveRename()/rejectRename() is called. */
+  deferRename?: boolean;
 }
 
 interface CreateCall {
@@ -189,11 +198,22 @@ interface UpdateCall {
   message?: string;
 }
 
+interface RenameCall {
+  owner: string;
+  repo: string;
+  fromPath: string;
+  toPath: string;
+  expectedSha: string;
+  csrfToken: string;
+  message?: string;
+}
+
 interface ContentClient {
   client: ApiClient;
   calls: Array<{ owner: string; repo: string; path: string }>;
   createCalls: CreateCall[];
   updateCalls: UpdateCall[];
+  renameCalls: RenameCall[];
   resolveDeferredListing: (key: string) => void;
   /** Reject the deferred root listing with an optional error detail. */
   rejectDeferredListing: (key: string, detail?: ErrorDetail) => void;
@@ -204,6 +224,10 @@ interface ContentClient {
   resolveUpdate: (value: { path: string; sha: string }) => void;
   /** Reject the deferred update with an optional error detail. */
   rejectUpdate: (detail?: ErrorDetail) => void;
+  /** Task 4.7: resolve the deferred rename with an explicit result. */
+  resolveRename: (value: { path: string; sha: string }) => void;
+  /** Task 4.7: reject the deferred rename with an optional error detail. */
+  rejectRename: (detail?: ErrorDetail) => void;
   resolveDeferredRead: (key: string) => void;
 }
 
@@ -226,6 +250,10 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
   let updateResolve: ((value: { path: string; sha: string }) => void) | null =
     null;
   let updateRejectFn: ((error: Error) => void) | null = null;
+  const renameCalls: RenameCall[] = [];
+  let renameResolve: ((value: { path: string; sha: string }) => void) | null =
+    null;
+  let renameRejectFn: ((error: Error) => void) | null = null;
 
   const client = {
     getSession: () =>
@@ -357,6 +385,37 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
         options.updateResult ?? { path, sha: "sha-updated" },
       );
     },
+    renameContent(
+      owner: string,
+      repo: string,
+      fromPath: string,
+      toPath: string,
+      expectedSha: string,
+      csrfToken: string,
+      message?: string,
+    ): Promise<{ path: string; sha: string }> {
+      renameCalls.push({
+        owner,
+        repo,
+        fromPath,
+        toPath,
+        expectedSha,
+        csrfToken,
+        message,
+      });
+      if (options.renameReject !== undefined) {
+        return Promise.reject(new ApiError(options.renameReject));
+      }
+      if (options.deferRename) {
+        return new Promise<{ path: string; sha: string }>((resolve, reject) => {
+          renameResolve = resolve;
+          renameRejectFn = reject;
+        });
+      }
+      return Promise.resolve(
+        options.renameResult ?? { path: toPath, sha: "sha-renamed" },
+      );
+    },
   } as unknown as ApiClient;
 
   return {
@@ -364,6 +423,7 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
     calls,
     createCalls,
     updateCalls,
+    renameCalls,
     resolveCreate(): void {
       const last = createCalls[createCalls.length - 1];
       const result =
@@ -405,6 +465,24 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
       updateRejectFn?.(error);
       updateResolve = null;
       updateRejectFn = null;
+    },
+    resolveRename(value: { path: string; sha: string }): void {
+      renameResolve?.(value);
+      renameResolve = null;
+      renameRejectFn = null;
+    },
+    rejectRename(detail?: ErrorDetail): void {
+      const error = new ApiError(
+        detail ?? {
+          code: "GITHUB_UNAVAILABLE",
+          message: "GitHub is temporarily unavailable.",
+          retryable: true,
+          status: 502,
+        },
+      );
+      renameRejectFn?.(error);
+      renameResolve = null;
+      renameRejectFn = null;
     },
     resolveDeferredRead(key: string): void {
       const rel = key.slice(key.lastIndexOf("/") + 1);
@@ -449,6 +527,171 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
     },
   };
 }
+
+/**
+ * Task 4.7 review finding 1: a stale rename response must leave the pending
+ * operation alone when it belongs to a newer rename. The ownership decision is
+ * extracted into `decideRenameAdoption` so this race can be exercised directly
+ * (the editor's in-flight guard prevents two concurrent renames through the
+ * editor UI).
+ */
+describe("rename adoption ownership (task 4.7 stale-response race)", () => {
+  const editor = { path: "alpha.md", instanceId: 10, repoKey: "o/r" };
+  const selectedRepo = "o/r";
+
+  it("drops a stale response from an older rename while a newer rename is pending, preserving the newer binding", () => {
+    // Rename A (older) started, then rename B (newer) started while A was
+    // still in flight. B is the current pending operation.
+    const responseA = {
+      operationToken: 1,
+      repoKey: selectedRepo,
+      editorInstanceId: 10,
+      initiatingPath: "alpha.md",
+    };
+    const bindingB = {
+      operationToken: 2,
+      repoKey: selectedRepo,
+      editorInstanceId: 10,
+      initiatingPath: "alpha.md",
+    };
+
+    // A's stale response arrives while B is pending. It must be dropped and
+    // must NOT clear B's binding, so B can still be adopted.
+    const decisionA = decideRenameAdoption({
+      pending: bindingB,
+      response: responseA,
+      currentEditor: editor,
+      selectedRepoKey: selectedRepo,
+    });
+    expect(decisionA).toEqual({ kind: "drop", clearBinding: false });
+
+    // B's response arrives. It matches the current pending operation and the
+    // editor, so it is adopted (its path/SHA are committed to the editor).
+    const decisionB = decideRenameAdoption({
+      pending: bindingB,
+      response: bindingB,
+      currentEditor: editor,
+      selectedRepoKey: selectedRepo,
+    });
+    expect(decisionB).toEqual({ kind: "adopt" });
+  });
+
+  it("clears the pending binding when the dropped response belongs to the current operation", () => {
+    const binding = {
+      operationToken: 1,
+      repoKey: selectedRepo,
+      editorInstanceId: 10,
+      initiatingPath: "alpha.md",
+    };
+    // The editor's path/instance changed (the user navigated away), so the
+    // response is stale but belongs to the current pending operation. The
+    // binding must be cleared because the operation can never be adopted.
+    const decision = decideRenameAdoption({
+      pending: binding,
+      response: binding,
+      currentEditor: { path: "beta.md", instanceId: 11, repoKey: selectedRepo },
+      selectedRepoKey: selectedRepo,
+    });
+    expect(decision).toEqual({ kind: "drop", clearBinding: true });
+  });
+
+  it("adopts a response that matches the pending operation, editor, and selection", () => {
+    const binding = {
+      operationToken: 7,
+      repoKey: selectedRepo,
+      editorInstanceId: 22,
+      initiatingPath: "alpha.md",
+    };
+    const decision = decideRenameAdoption({
+      pending: binding,
+      response: binding,
+      currentEditor: { path: "alpha.md", instanceId: 22, repoKey: selectedRepo },
+      selectedRepoKey: selectedRepo,
+    });
+    expect(decision).toEqual({ kind: "adopt" });
+  });
+
+  it("leaves a newer operation's binding intact when a same-token response arrives from a different editor instance, then adopts the newer operation", () => {
+    // Rename A (older) and rename B (newer) share operationToken 1 but come
+    // from different editor instances, same repository, same path. B is the
+    // current pending operation; A's editor has since been replaced by B's.
+    const responseA = {
+      operationToken: 1,
+      repoKey: selectedRepo,
+      editorInstanceId: 10,
+      initiatingPath: "alpha.md",
+    };
+    const bindingB = {
+      operationToken: 1,
+      repoKey: selectedRepo,
+      editorInstanceId: 20,
+      initiatingPath: "alpha.md",
+    };
+    const editorB = { path: "alpha.md", instanceId: 20, repoKey: selectedRepo };
+
+    // A's stale response arrives while B is pending. It shares only the
+    // operationToken with B (a different editorInstanceId), so it is a
+    // different operation: it must be dropped WITHOUT clearing B's binding.
+    const decisionA = decideRenameAdoption({
+      pending: bindingB,
+      response: responseA,
+      currentEditor: editorB,
+      selectedRepoKey: selectedRepo,
+    });
+    expect(decisionA).toEqual({ kind: "drop", clearBinding: false });
+
+    // B's response arrives. It matches the current pending operation, the
+    // current editor, and the selection, so it is adopted (path/SHA committed).
+    const decisionB = decideRenameAdoption({
+      pending: bindingB,
+      response: bindingB,
+      currentEditor: editorB,
+      selectedRepoKey: selectedRepo,
+    });
+    expect(decisionB).toEqual({ kind: "adopt" });
+  });
+
+  it("leaves a newer operation's binding intact when a same-token response arrives from a different repository, then adopts the newer operation", () => {
+    // Rename A (older) and rename B (newer) share operationToken 1 but come
+    // from different repositories. B is the current pending operation; the
+    // editor is showing B's repository.
+    const repoB = "o/r2";
+    const responseA = {
+      operationToken: 1,
+      repoKey: selectedRepo,
+      editorInstanceId: 10,
+      initiatingPath: "alpha.md",
+    };
+    const bindingB = {
+      operationToken: 1,
+      repoKey: repoB,
+      editorInstanceId: 20,
+      initiatingPath: "alpha.md",
+    };
+    const editorB = { path: "alpha.md", instanceId: 20, repoKey: repoB };
+
+    // A's stale response arrives from the other repository while B is
+    // pending. It shares only the operationToken with B (a different
+    // repoKey), so it is a different operation: it must be dropped WITHOUT
+    // clearing B's binding.
+    const decisionA = decideRenameAdoption({
+      pending: bindingB,
+      response: responseA,
+      currentEditor: editorB,
+      selectedRepoKey: repoB,
+    });
+    expect(decisionA).toEqual({ kind: "drop", clearBinding: false });
+
+    // B's response arrives and is adopted (path/SHA committed).
+    const decisionB = decideRenameAdoption({
+      pending: bindingB,
+      response: bindingB,
+      currentEditor: editorB,
+      selectedRepoKey: repoB,
+    });
+    expect(decisionB).toEqual({ kind: "adopt" });
+  });
+});
 
 function renderApp(client: ApiClient) {
   return mount(
@@ -5394,6 +5637,23 @@ describe("article editor - Task 4.5 metadata, focus, and shortcut contract", () 
     return button;
   }
 
+  /** Task 4.7: the editor's slug Rename button. */
+  function renameButton(editor: HTMLElement): HTMLButtonElement {
+    const button = editor.querySelector<HTMLButtonElement>(".article-editor-slug-rename");
+    if (button === null) throw new Error("no rename button rendered");
+    return button;
+  }
+
+  function slugInput(editor: HTMLElement): HTMLInputElement {
+    return editorInput(editor, "article-editor-slug");
+  }
+
+  async function clickButton(el: HTMLButtonElement): Promise<void> {
+    await act(async () => {
+      el.click();
+    });
+  }
+
   it("the status pill tracks the confirmed status while the select tracks the intended status", async () => {
     window.innerWidth = 1024; // desktop: the inspector opens by default
     const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
@@ -5457,7 +5717,7 @@ describe("article editor - Task 4.5 metadata, focus, and shortcut contract", () 
     }
   });
 
-  it("the existing-article slug is read-only and cannot be changed", async () => {
+  it("the existing-article slug is editable when write access permits renaming", async () => {
     window.innerWidth = 1024;
     const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
     const mounted = await renderApp(made.client);
@@ -5466,9 +5726,197 @@ describe("article editor - Task 4.5 metadata, focus, and shortcut contract", () 
       await selectRepo(mounted.host, "octo", "blog");
       const editor = await openEditor(mounted.host, "Alpha: First Post");
       const slug = editorInput(editor, "article-editor-slug");
-      expect(slug.readOnly).toBe(true);
+      // Task 4.7: the slug is a live edit (no readOnly attribute) and is
+      // enabled because the repo is writable and the editor has a rename
+      // adopter (onRename) wired in.
+      expect(slug.readOnly).toBe(false);
+      expect(slug.disabled).toBe(false);
       expect(slug.value).toBe("alpha");
     } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("renaming adopts the returned path and blob SHA, remounts the editor, and the next save PUT is bound to them", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      // Change the slug to a new valid slug, then press Rename.
+      setValue(slugInput(editor), "alpha-v2");
+      await flush();
+      await clickButton(renameButton(editor));
+      await flush();
+      // The rename request carries from/to path, the base blob SHA, and the
+      // session CSRF token.
+      expect(made.renameCalls).toHaveLength(1);
+      expect(made.renameCalls[0]).toMatchObject({
+        owner: "octo",
+        repo: "blog",
+        fromPath: "alpha.md",
+        toPath: "alpha-v2.md",
+        csrfToken: TEST_CSRF,
+      });
+      // Success remounts the editor keyed by the new path — re-query it.
+      const remounted = mounted.host.querySelector<HTMLElement>(".article-editor");
+      expect(remounted).not.toBeNull();
+      const r = remounted!;
+      // The editor now sits on the adopted path; the body is preserved
+      // byte-for-byte (only the slug changed).
+      expect(slugInput(r).value).toBe("alpha-v2");
+      const canvas = r.querySelector<HTMLTextAreaElement>(".article-editor-canvas");
+      expect(canvas?.value ?? "").toContain("Alpha body text for excerpt.");
+      // The next save PUT is bound to the new path AND the adopted blob SHA.
+      const before = canvas!.value;
+      setValue(canvas!, before + "\n\nA small edit.");
+      await flush();
+      await clickButton(saveButton(r));
+      await flush();
+      expect(made.updateCalls).toHaveLength(1);
+      expect(made.updateCalls[0].path).toBe("alpha-v2.md");
+      expect(made.updateCalls[0].expectedSha).toBe("sha-renamed");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a held rename disables every editing control and blocks competing save/rename until it settles", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES, sessionWithToken: true, deferRename: true });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const bodyBefore =
+        editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!.value;
+      setValue(slugInput(editor), "alpha-v2");
+      await flush();
+      await clickButton(renameButton(editor));
+      await flush();
+      expect(made.renameCalls).toHaveLength(1);
+      // While the rename holds, every editing control is disabled.
+      expect(renameButton(editor).disabled).toBe(true);
+      expect(renameButton(editor).textContent).toContain("Renaming");
+      expect(slugInput(editor).disabled).toBe(true);
+      expect(
+        editor.querySelector<HTMLInputElement>(".article-editor-title-input")!.disabled,
+      ).toBe(true);
+      expect(
+        editor.querySelector<HTMLInputElement>("#article-editor-description").disabled,
+      ).toBe(true);
+      expect(
+        editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!.disabled,
+      ).toBe(true);
+      expect(saveButton(editor).disabled).toBe(true);
+      // A duplicate rename and a save are both rejected: no second request is
+      // issued while the rename is in flight.
+      await clickButton(renameButton(editor));
+      await clickButton(saveButton(editor));
+      await flush();
+      expect(made.renameCalls).toHaveLength(1);
+      expect(made.updateCalls).toHaveLength(0);
+      // On success the content is preserved exactly and the editor remounts
+      // on the new path.
+      made.resolveRename({ path: "alpha-v2.md", sha: "sha-renamed" });
+      await flush();
+      const remounted = mounted.host.querySelector<HTMLElement>(".article-editor")!;
+      expect(slugInput(remounted).value).toBe("alpha-v2");
+      expect(
+        remounted.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!.value,
+      ).toBe(bodyBefore);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("an in-flight rename cannot be abandoned by switching repositories; after it settles, reopening the same path in another repository yields a fresh editor bound to that repository", async () => {
+    const wiki: Repository = {
+      owner: "octo",
+      name: "wiki",
+      contentRoot: "",
+      canRead: true,
+      canWrite: true,
+      private: false,
+    };
+    const wikiFiles: Record<string, string> = {
+      "octo/wiki/alpha.md": `---
+title: "Alpha: First Post"
+description: "Wiki copy."
+date: 2026-01-05
+draft: true
+---
+# Alpha
+
+Wiki alpha body.
+`,
+    };
+    const made = makeContentClient({
+      repos: [BLOG, wiki],
+      files: { ...BLOG_FILES, ...wikiFiles },
+      sessionWithToken: true,
+      deferRename: true,
+    });
+    const mounted = await renderApp(made.client);
+    const originalConfirm = window.confirm;
+    let confirmCalls = 0;
+    window.confirm = () => {
+      confirmCalls += 1;
+      return true;
+    };
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      setValue(slugInput(editor), "alpha-v2");
+      await flush();
+      await clickButton(renameButton(editor));
+      await flush();
+      expect(made.renameCalls).toHaveLength(1);
+      // The rename is in flight. Switching to the identical-path repository
+      // consults the shared exit guard: even a confirm does not proceed, so
+      // the in-flight rename can never be abandoned and a stale result for
+      // another repository can never be adopted.
+      await selectRepo(mounted.host, "octo", "wiki");
+      await flush();
+      expect(confirmCalls).toBe(1);
+      // Still on the original repository; the editor is still open and the
+      // rename is still pending (not adopted).
+      const stillEditor = mounted.host.querySelector<HTMLElement>(".article-editor");
+      expect(stillEditor).not.toBeNull();
+      expect(slugInput(stillEditor!).value).toBe("alpha-v2");
+      expect(made.renameCalls).toHaveLength(1);
+      expect(made.updateCalls).toHaveLength(0);
+      // Settle the rename: it adopts in the ORIGINAL repository.
+      made.resolveRename({ path: "alpha-v2.md", sha: "sha-renamed" });
+      await flush();
+      const adopted = mounted.host.querySelector<HTMLElement>(".article-editor")!;
+      expect(slugInput(adopted).value).toBe("alpha-v2");
+      // Now clean: switching to the identical-path repository proceeds without
+      // a second prompt, and reopening the same article yields a fresh
+      // editor bound to that repository (slug "alpha", the wiki copy).
+      await selectRepo(mounted.host, "octo", "wiki");
+      await flush();
+      expect(confirmCalls).toBe(1);
+      const reopened = await openEditor(mounted.host, "Alpha: First Post");
+      expect(slugInput(reopened).value).toBe("alpha");
+      // A rename here is bound to the WIKI repository, not the original.
+      setValue(slugInput(reopened), "alpha-v2");
+      await flush();
+      await clickButton(renameButton(reopened));
+      await flush();
+      expect(made.renameCalls).toHaveLength(2);
+      expect(made.renameCalls[1]).toMatchObject({
+        owner: "octo",
+        repo: "wiki",
+        fromPath: "alpha.md",
+        toPath: "alpha-v2.md",
+      });
+    } finally {
+      window.confirm = originalConfirm;
       mounted.unmount();
     }
   });

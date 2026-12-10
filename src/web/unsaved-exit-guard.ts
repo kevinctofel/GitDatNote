@@ -25,7 +25,7 @@
 export interface UnsavedExitState {
   /** The editor holds edits that differ from the last confirmed values. */
   dirty: boolean;
-  /** A save request is in flight. */
+  /** A save or rename request is in flight (task 4.7 added renames). */
   inFlight: boolean;
 }
 
@@ -39,7 +39,7 @@ export const UNSAVED_EXIT_MESSAGE =
   "You have unsaved changes. Leaving now will discard them.";
 
 export const IN_FLIGHT_EXIT_MESSAGE =
-  "A save is in progress. Please wait for it to finish before leaving.";
+  "A save or rename is in progress. Please wait for it to finish before leaving.";
 
 /**
  * Decide whether a user-initiated in-app exit may proceed. Returns true

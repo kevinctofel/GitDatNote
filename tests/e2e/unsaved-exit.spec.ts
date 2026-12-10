@@ -352,7 +352,7 @@ test.describe("unsaved-edit exit guard (real browser)", () => {
     await navButton(page, "Drafts").click();
     await page.waitForTimeout(50);
     expect(nav.messages).toEqual([
-      "A save is in progress. Please wait for it to finish before leaving.",
+      "A save or rename is in progress. Please wait for it to finish before leaving.",
     ]);
     await expect(editor(page)).toBeVisible();
     expect(await statusLine(page).innerText()).toBe("Saving…");
@@ -363,7 +363,7 @@ test.describe("unsaved-edit exit guard (real browser)", () => {
     await repoSelect(page).selectOption("octo/journal");
     await page.waitForTimeout(50);
     expect(repo.messages).toEqual([
-      "A save is in progress. Please wait for it to finish before leaving.",
+      "A save or rename is in progress. Please wait for it to finish before leaving.",
     ]);
     expect(await repoSelect(page).inputValue()).toBe("octo/blog");
     await expect(editor(page)).toBeVisible();

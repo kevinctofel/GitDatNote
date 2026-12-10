@@ -102,6 +102,29 @@ const MAX_COMMIT_MESSAGE_LENGTH = 200;
 const MAX_IMAGE_BYTES = 1024 * 1024;
 
 /**
+ * Task 4.7 review finding 2 — the supported Markdown extension for article
+ * files. Renames are filename-only: the destination must sit in the same
+ * content-root-relative directory as the source and retain this extension, so
+ * a directory move or an extension change is rejected before any upstream
+ * Git write.
+ */
+const MARKDOWN_EXTENSION = '.md';
+
+/** The content-root-relative directory that contains the given path. */
+function parentDirectory(relativePath: string): string {
+  const idx = relativePath.lastIndexOf('/');
+  return idx === -1 ? '' : relativePath.slice(0, idx);
+}
+
+/** Whether the path carries the supported Markdown extension. */
+function hasMarkdownExtension(relativePath: string): boolean {
+  return (
+    relativePath.length > MARKDOWN_EXTENSION.length &&
+    relativePath.toLowerCase().endsWith(MARKDOWN_EXTENSION)
+  );
+}
+
+/**
  * Detect the image content type from the PAYLOAD (magic bytes), never from
  * the file name — an attacker-controlled name must not be able to set the
  * served Content-Type. Returns null for anything that is not a supported
@@ -347,10 +370,11 @@ async function fetchExistingEntry(
   owner: string,
   repo: string,
   repositoryPath: string,
+  ref?: string,
 ): Promise<ExistingEntry> {
   let response;
   try {
-    response = await client.rest.repos.getContent({ owner, repo, path: repositoryPath });
+    response = await client.rest.repos.getContent({ owner, repo, path: repositoryPath, ref });
   } catch (err) {
     const mapped = upstreamError(err);
     if (mapped.detail.code === 'FILE_NOT_FOUND') {
@@ -389,6 +413,58 @@ function readWriteResultSha(response: { data: unknown }): string | null {
   }
   const sha = (content as Record<string, unknown>).sha;
   return isBlobSha(sha) ? sha : null;
+}
+
+/**
+ * Read and validate a git-data-API object id from a `data.sha` field.
+ * Malformed shapes fail closed (`unexpected` / INTERNAL_ERROR) rather than
+ * being passed to a downstream write.
+ */
+function readObjectId(data: unknown): string {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    throw unexpected();
+  }
+  const sha = (data as Record<string, unknown>).sha;
+  if (!isBlobSha(sha)) {
+    throw unexpected();
+  }
+  return sha;
+}
+
+/** Read and validate a git commit's tree id (`data.tree.sha`). */
+function readTreeId(data: unknown): string {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    throw unexpected();
+  }
+  const tree = (data as Record<string, unknown>).tree;
+  if (typeof tree !== 'object' || tree === null || Array.isArray(tree)) {
+    throw unexpected();
+  }
+  return readObjectId(tree);
+}
+
+/** Read and validate a ref's object id (`data.object.sha`). */
+function readRefObject(data: unknown): string {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    throw unexpected();
+  }
+  const object = (data as Record<string, unknown>).object;
+  if (typeof object !== 'object' || object === null || Array.isArray(object)) {
+    throw unexpected();
+  }
+  return readObjectId(object);
+}
+
+/** Read and validate a repository's default branch name. */
+function readDefaultBranch(data: unknown): string {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    throw unexpected();
+  }
+  const branch = (data as Record<string, unknown>).default_branch;
+  if (typeof branch !== 'string' || branch.length === 0) {
+    throw unexpected();
+  }
+  return branch;
 }
 
 /**
@@ -856,6 +932,192 @@ export function createContentAdapter(deps: ContentAdapterDeps): ContentAdapter {
     };
   };
 
+  /**
+   * Task 4.7 — rename an existing file without changing its bytes, atomically
+   * at the commit/ref level.
+   *
+   * Both paths are relative to the configured content root (applied exactly
+   * once); the shared validator rejects absolute paths, backslashes, control
+   * characters, and traversal outside the root before any upstream request.
+   * The source must exist and match `expectedSha` (a mismatch is a
+   * `SHA_CONFLICT` carrying the current source SHA), and the destination must
+   * be absent (`FILE_EXISTS` otherwise). Renames are filename-only: the
+   * destination must sit in the same content-root-relative directory as the
+   * source and keep the supported Markdown extension; a directory move or an
+   * extension change is rejected as `PATH_INVALID` before any upstream write.
+   *
+   * The move is a single atomic commit: a tree built on the current branch
+   * tip's tree that adds the destination (pointing at the source blob — bytes
+   * unchanged) and deletes the source; a commit on that tree with the branch
+   * tip as its only parent; and a NON-force branch update. A 409 on the ref
+   * update (the branch moved concurrently) triggers exactly ONE bounded retry
+   * that revalidates the source SHA and destination absence against the latest
+   * branch tip before re-issuing the commit — never a force update and never a
+   * destination overwrite. A failed rename leaves the source and destination
+   * exactly as found (the atomic commit is all-or-nothing).
+   */
+  const renameContent = async (
+    owner: string,
+    repo: string,
+    fromPath: string,
+    toPath: string,
+    expectedSha: string,
+    message?: string,
+  ): Promise<WriteResult> => {
+    const refError = validateRepoRef(owner, repo);
+    if (refError !== null) {
+      throw refError;
+    }
+    const from = validateContentPath(contentRoot, fromPath, 'file');
+    if (!from.ok) {
+      throw new ContentAdapterError(from.error);
+    }
+    const to = validateContentPath(contentRoot, toPath, 'file');
+    if (!to.ok) {
+      throw new ContentAdapterError(to.error);
+    }
+    if (!isBlobSha(expectedSha)) {
+      throw new ContentAdapterError(
+        errorDetail('PATH_INVALID', 'A valid expected blob SHA is required.'),
+      );
+    }
+    if (from.repositoryPath === to.repositoryPath) {
+      // A no-op rename: the source and destination are the same path.
+      throw new ContentAdapterError(
+        errorDetail('PATH_INVALID', 'The source and destination must differ.'),
+      );
+    }
+    // Task 4.7 review finding 2: renames are filename-only. Both canonical
+    // paths are relative to the configured content root (the root is applied
+    // exactly once by `validateContentPath` above), so compare their
+    // content-root-relative directories and extensions: the destination must
+    // sit in the same directory as the source and keep the supported Markdown
+    // extension. A directory move or an extension change is rejected with the
+    // shared `PATH_INVALID` contract before any upstream Git write.
+    if (
+      !hasMarkdownExtension(from.relativePath) ||
+      !hasMarkdownExtension(to.relativePath) ||
+      parentDirectory(from.relativePath) !== parentDirectory(to.relativePath)
+    ) {
+      throw new ContentAdapterError(
+        errorDetail(
+          'PATH_INVALID',
+          'A rename must keep the article in the same directory and keep its Markdown extension.',
+        ),
+      );
+    }
+    const git = client.rest.git;
+    if (git === undefined) {
+      // The client does not expose the git data API: the move cannot be made
+      // atomic, so fail safely (never fall back to a two-write create/delete
+      // that could leave duplicates or lose data).
+      throw unexpected();
+    }
+
+    const commitMessage = normalizeCommitMessage(
+      message ?? `Rename ${from.relativePath} to ${to.relativePath}`,
+    );
+
+    // The branch the Contents API targets by default is also the branch the
+    // atomic rename commits to.
+    const reposGet = client.rest.repos.get;
+    if (reposGet === undefined) {
+      // The client does not expose the repository API: the rename cannot
+      // resolve the target branch, so fail safely.
+      throw unexpected();
+    }
+    const branch = readDefaultBranch((await reposGet({ owner, repo })).data);
+    const ref = 'heads/' + branch;
+
+    // Build the atomic move against a given branch tip: read the tip's tree,
+    // create a tree that adds the destination (the source blob — bytes
+    // unchanged) and deletes the source, commit it on that tree, and move the
+    // ref (non-force).
+    const commitAndMoveRef = async (
+      headCommit: string,
+      sourceSha: string,
+    ): Promise<void> => {
+      const headTree = readTreeId(
+        (await git.getCommit({ owner, repo, commit_sha: headCommit })).data,
+      );
+      // The real GitHub tree contract: an entry carrying the destination's
+      // existing blob SHA adds it (bytes unchanged); an entry with `sha: null`
+      // deletes the source path. One tree → one atomic commit.
+      const treeEntries: {
+        path: string;
+        mode?: '100644';
+        type?: 'blob';
+        sha: string | null;
+      }[] = [
+        // Add the destination, pointing at the source blob: bytes unchanged.
+        { path: to.repositoryPath, mode: '100644', type: 'blob', sha: sourceSha },
+        // Delete the source (GitHub tree deletion: `sha: null`).
+        { path: from.repositoryPath, sha: null },
+      ];
+      const nextTree = await git.createTree({
+        owner,
+        repo,
+        base_tree: headTree,
+        tree: treeEntries,
+      });
+      const treeSha = readObjectId(nextTree.data);
+      const commit = await git.createCommit({
+        owner,
+        repo,
+        message: commitMessage,
+        tree: treeSha,
+        parents: [headCommit],
+      });
+      const commitSha = readObjectId(commit.data);
+      await git.updateRef({ owner, repo, ref, sha: commitSha, force: false });
+    };
+
+    // Capture the branch tip FIRST, then pin BOTH reads to that immutable
+    // commit — so the source/destination checks and the atomic commit all
+    // describe one consistent snapshot, never a shifting live branch.
+    let headCommit = readRefObject((await git.getRef({ owner, repo, ref })).data);
+
+    // Validate the source (exists, is a file, matches expectedSha) and the
+    // destination (absent) against the given tip commit. Both reads are
+    // pinned to `tipCommit`, an immutable snapshot.
+    const validateAtTip = async (tipCommit: string): Promise<string> => {
+      const existing = await fetchExistingEntry(
+        client, owner, repo, from.repositoryPath, tipCommit,
+      );
+      if (existing === 'not_found' || existing.type !== 'file') {
+        throw new ContentAdapterError(errorDetail('FILE_NOT_FOUND'));
+      }
+      if (existing.sha.toLowerCase() !== expectedSha.toLowerCase()) {
+        throw new ContentAdapterError(shaConflictDetail(existing.sha));
+      }
+      const dest = await fetchExistingEntry(
+        client, owner, repo, to.repositoryPath, tipCommit,
+      );
+      if (dest !== 'not_found') {
+        throw new ContentAdapterError(errorDetail('FILE_EXISTS'));
+      }
+      return existing.sha;
+    };
+
+    let sourceSha = await validateAtTip(headCommit);
+    try {
+      await commitAndMoveRef(headCommit, sourceSha);
+    } catch (err) {
+      // A concurrent branch move surfaces as a 409 on the non-force ref
+      // update. Re-capture the NEW tip and re-pin BOTH reads to it — every
+      // bounded retry validates against a fresh immutable commit — then
+      // revalidate and retry exactly once. A second 409 propagates.
+      if (!isHttpError(err, 409)) {
+        throw upstreamError(err);
+      }
+      headCommit = readRefObject((await git.getRef({ owner, repo, ref })).data);
+      sourceSha = await validateAtTip(headCommit);
+      await commitAndMoveRef(headCommit, sourceSha);
+    }
+
+    return { path: to.relativePath, sha: sourceSha };
+  };
+
   return {
     contentRoot,
     getContent,
@@ -863,6 +1125,7 @@ export function createContentAdapter(deps: ContentAdapterDeps): ContentAdapter {
     readContent,
     createContent,
     updateContent,
+    renameContent,
     readImage,
   };
 }

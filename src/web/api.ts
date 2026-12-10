@@ -265,6 +265,43 @@ export class ApiClient {
     throw new ApiError(await errorDetailFromResponse(res));
   }
 
+  /**
+   * Task 4.7 — rename an existing article file (a safe move: bytes
+   * unchanged). `POST .../content/rename` with `{ fromPath, toPath,
+   * expectedSha }` and the session `X-CSRF-Token` header. `fromPath`/`toPath`
+   * are relative to the configured content root. Returns the moved file's
+   * `{ path, sha }`.
+   */
+  async renameContent(
+    owner: string,
+    repo: string,
+    fromPath: string,
+    toPath: string,
+    expectedSha: string,
+    csrfToken: string,
+    message?: string,
+  ): Promise<{ path: string; sha: string }> {
+    if (!CSRF_TOKEN_PATTERN.test(csrfToken)) {
+      throw new ApiError(errorDetail("CSRF_INVALID"));
+    }
+    const body: Record<string, unknown> = { fromPath, toPath, expectedSha };
+    if (message !== undefined) {
+      body.message = message;
+    }
+    return this.request<{ path: string; sha: string }>(
+      `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/content/rename`,
+      createResultSchema,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken,
+        },
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
   private async request<T>(
     path: string,
     schema?: Validator,

@@ -88,6 +88,12 @@ export interface ContentReposApi {
     readonly owner: string;
     readonly repo: string;
     readonly path: string;
+    /**
+     * Pin the read to a specific commit SHA (an immutable snapshot). Task
+     * 4.7's rename captures the branch tip first and pins BOTH source and
+     * destination reads to it, so the checks describe one consistent commit.
+     */
+    readonly ref?: string;
   }): Promise<{ readonly data: unknown }>;
   createOrUpdateFileContents(params: {
     readonly owner: string;
@@ -99,11 +105,76 @@ export interface ContentReposApi {
     /** Expected blob SHA for SHA-protected updates; omitted for creates. */
     readonly sha?: string;
   }): Promise<{ readonly data: unknown }>;
+  /**
+   * `GET /repos/{owner}/{repo}` — the repository object. Task 4.7's atomic
+   * rename reads its `default_branch` (the branch the Contents API targets by
+   * default, and the one the rename commits to).
+   */
+  get?(params: {
+    readonly owner: string;
+    readonly repo: string;
+  }): Promise<{ readonly data: unknown }>;
+}
+
+/**
+ * The minimal git-data-API surface Task 4.7's atomic rename needs. The
+ * installed Octokit (`octokit@3.x`) satisfies this directly under `rest.git`;
+ * tests supply mocks.
+ *
+ * - `createTree` — `POST .../git/trees` (build a tree on a base; an empty
+ *   entry `sha` deletes that path).
+ * - `getCommit` — `GET .../git/commits/{commit_sha}` (exposes the commit's tree).
+ * - `createCommit` — `POST .../git/commits` (a commit on a tree with explicit
+ *   parents).
+ * - `getRef` — `GET .../git/ref/{ref}` (resolve a ref to its object).
+ * - `updateRef` — `POST .../git/refs/{ref}` (move a ref; `force` is always
+ *   false here — a rename never force-updates a branch).
+ */
+export interface ContentGitApi {
+  createTree(params: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly base_tree: string;
+    readonly tree: {
+      readonly path?: string;
+      readonly mode?: '100644' | '100755' | '040000' | '160000' | '120000';
+      readonly type?: 'tree' | 'blob' | 'commit';
+      readonly sha?: string | null;
+      readonly content?: string;
+    }[];
+  }): Promise<{ readonly data: unknown }>;
+  getCommit(params: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly commit_sha: string;
+  }): Promise<{ readonly data: unknown }>;
+  createCommit(params: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly message: string;
+    readonly tree: string;
+    readonly parents: string[];
+  }): Promise<{ readonly data: unknown }>;
+  getRef(params: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly ref: string;
+  }): Promise<{ readonly data: unknown }>;
+  updateRef(params: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly ref: string;
+    readonly sha: string;
+    readonly force: boolean;
+  }): Promise<{ readonly data: unknown }>;
 }
 
 /** A GitHub client (real Octokit or test mock) carrying the user's token. */
 export interface ContentClient {
-  readonly rest: { readonly repos: ContentReposApi };
+  readonly rest: {
+    readonly repos: ContentReposApi;
+    readonly git?: ContentGitApi;
+  };
 }
 
 /**
@@ -195,6 +266,29 @@ export interface ContentAdapter {
    * format (PNG, JPEG, GIF, WebP).
    */
   readImage(owner: string, repo: string, path: string): Promise<ImageFile>;
+
+  /**
+   * Task 4.7 — rename an existing file without changing its bytes.
+   *
+   * `fromPath`/`toPath` are relative to the configured content root (the root
+   * is applied exactly once); both must stay within it. Fails with
+   * `FILE_NOT_FOUND` when the source is missing, `SHA_CONFLICT` (carrying the
+   * current source SHA) when the source no longer matches `expectedSha`, and
+   * `FILE_EXISTS` when anything already exists at the destination. The move
+   * is atomic at the commit/ref level — one commit adds the destination (same
+   * blob, bytes unchanged) and removes the source, then a NON-force branch
+   * update — so a partial failure never leaves duplicates or loses data.
+   * Returns the new path (relative to the content root) and the unchanged
+   * blob SHA.
+   */
+  renameContent(
+    owner: string,
+    repo: string,
+    fromPath: string,
+    toPath: string,
+    expectedSha: string,
+    message?: string,
+  ): Promise<WriteResult>;
 }
 
 /**
