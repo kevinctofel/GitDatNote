@@ -67,6 +67,12 @@ interface ConnectedViewProps {
    * context, which serves the labeled fixtures (no network request).
    */
   preview?: boolean;
+  /**
+   * Task 5.1: optional callback that opens the four-step site-setup wizard,
+   * offered in the no-repository state. Omitted by preview usage, so the
+   * demo banner is unaffected.
+   */
+  onOpenSetup?: () => void;
 }
 
 /**
@@ -88,6 +94,7 @@ interface ConnectedViewProps {
 export function ConnectedView({
   session,
   preview = false,
+  onOpenSetup,
 }: ConnectedViewProps) {
   const { status, repositories, detail, selected, retry } = useRepository();
 
@@ -124,7 +131,19 @@ export function ConnectedView({
         {status === "ready" && repositories.length > 0 && (
           <>
             {selected === null && (
-              <p>Select a repository to view its content.</p>
+              <>
+                <p>Select a repository to view its content.</p>
+                {/* Task 5.1: reach the four-step site setup from the
+                    no-repository state; the shell's selector remains the
+                    primary repository control. */}
+                {onOpenSetup && (
+                  <p className="connect-setup-hint">
+                    <button type="button" onClick={onOpenSetup}>
+                      Set up your site
+                    </button>
+                  </p>
+                )}
+              </>
             )}
             {selected !== null && (
               <div>

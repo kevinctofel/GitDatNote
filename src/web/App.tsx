@@ -6,12 +6,17 @@ import type { NavTarget } from "./components/AppShell";
 import { AppShell } from "./components/AppShell";
 import { ApiErrorRecovery } from "./components/ApiErrorRecovery";
 import { ArticleList } from "./components/ArticleList";
+import { OnboardingWizard } from "./components/OnboardingWizard";
 import { ConnectedView } from "./components/ConnectedView";
 import { DisconnectedView } from "./components/DisconnectedView";
 import { ErrorView } from "./components/ErrorView";
 import { HelpScreen, PlaceholderScreen } from "./components/Screens";
 import { SettingsHub } from "./components/settings/SettingsHub";
 import { RepositoryProvider } from "./repo-context";
+import {
+  clearOnboardingIntent,
+  readOnboardingIntent,
+} from "./onboarding-intent";
 import {
   CLEAN_EXIT_STATE,
   confirmUnsavedExit,
@@ -50,6 +55,10 @@ export function App({ client: clientProp }: AppProps = {}) {
   // Settings hub (UI Task 1.4): the hub replaces the main content while
   // open; leaving the hub returns to the view the user came from.
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Task 5.1: the four-step onboarding wizard is a full-screen takeover,
+  // reached from the disconnected and no-repository entry points. It is
+  // laid out in the main content area; leaving it returns to the shell.
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
 
   // Shared unsaved-edit exit guard (task 4.3 follow-up). The open editor
   // registers a getter over its live unsaved state (unsaved edits / save
@@ -168,6 +177,26 @@ export function App({ client: clientProp }: AppProps = {}) {
     );
   }, [connection.status]);
 
+  // Task 5.1: a short-lived onboarding intent (set when the wizard's Connect
+  // button starts the OAuth navigation) lets us resume the wizard at
+  // "Choose a repository" on return, using the server-confirmed session —
+  // without reopening the wizard manually. The intent is consumed here; it
+  // stores no credentials or proposed configuration.
+  useEffect(() => {
+    if (connection.status === "connected" && !onboardingOpen && readOnboardingIntent()) {
+      clearOnboardingIntent();
+      setActiveScreen(null);
+      setOnboardingOpen(true);
+    }
+  }, [connection.status, onboardingOpen]);
+
+  // Task 5.1: closing the wizard is a cancel — clear any pending onboarding
+  // intent so it is not resumed on a later return.
+  const closeOnboarding = useCallback(() => {
+    clearOnboardingIntent();
+    setOnboardingOpen(false);
+  }, []);
+
   // Backend auth failures redirect the browser to
   // `/error?reason=<safe-code>`; render that path with fixed, safe copy
   // (never raw query values). Deliberately NOT the application shell — a
@@ -235,7 +264,10 @@ export function App({ client: clientProp }: AppProps = {}) {
   } else if (connection.status === "disconnected") {
     content = (
       <>
-        <DisconnectedView client={client} />
+        <DisconnectedView
+          client={client}
+          onOpenSetup={() => setOnboardingOpen(true)}
+        />
         <section aria-label="Connected layout preview">
           <p>
             <button
@@ -252,7 +284,12 @@ export function App({ client: clientProp }: AppProps = {}) {
       </>
     );
   } else {
-    content = <ConnectedView session={connection.session} />;
+    content = (
+      <ConnectedView
+        session={connection.session}
+        onOpenSetup={() => setOnboardingOpen(true)}
+      />
+    );
   }
 
   return (
@@ -266,21 +303,31 @@ export function App({ client: clientProp }: AppProps = {}) {
       // unmounts the open editor).
       exitGuard={unsavedExitState}
     >
-      <AppShell
-        connection={connection}
-        activeScreen={activeScreen}
-        settingsOpen={settingsOpen}
-        onNavigate={handleNavigate}
-        client={client}
-        onDisconnected={handleDisconnected}
-        // Recovery for a CSRF-rejected logout from the shell's Disconnect:
-        // re-probe the session so a still-valid session can supply its
-        // stored (possibly fresh) CSRF token; a gone session reconciles to
-        // the disconnected view.
-        onRecheckSession={loadConnection}
-      >
-        {content}
-      </AppShell>
+      {onboardingOpen ? (
+        // Task 5.1: the onboarding wizard is a full-screen takeover (no app
+        // sidebar behind it); leaving it returns to the shell.
+        <OnboardingWizard
+          client={client}
+          connection={connection}
+          onClose={closeOnboarding}
+        />
+      ) : (
+        <AppShell
+          connection={connection}
+          activeScreen={activeScreen}
+          settingsOpen={settingsOpen}
+          onNavigate={handleNavigate}
+          client={client}
+          onDisconnected={handleDisconnected}
+          // Recovery for a CSRF-rejected logout from the shell's Disconnect:
+          // re-probe the session so a still-valid session can supply its
+          // stored (possibly fresh) CSRF token; a gone session reconciles to
+          // the disconnected view.
+          onRecheckSession={loadConnection}
+        >
+          {content}
+        </AppShell>
+      )}
     </RepositoryProvider>
   );
 }

@@ -2,6 +2,7 @@ import type { ApiClient } from "../api";
 
 interface DisconnectedViewProps {
   client: ApiClient;
+  onOpenSetup?: () => void;
 }
 
 /**
@@ -14,7 +15,7 @@ interface DisconnectedViewProps {
  * the browser to `/error?reason=<safe-code>`; the app renders that path
  * with fixed, safe copy (see `ErrorView`), never raw query values.
  */
-export function DisconnectedView({ client }: DisconnectedViewProps) {
+export function DisconnectedView({ client, onOpenSetup }: DisconnectedViewProps) {
   function handleConnect(): void {
     client.connectGithub();
   }
@@ -34,6 +35,15 @@ export function DisconnectedView({ client }: DisconnectedViewProps) {
       <button type="button" onClick={handleConnect}>
         Connect GitHub
       </button>
+      {/* Task 5.1: reach the four-step site setup from the disconnected state
+          (Connect GitHub above remains the primary action). */}
+      {onOpenSetup && (
+        <p className="connect-setup-hint">
+          <button type="button" onClick={onOpenSetup}>
+            Set up your site
+          </button>
+        </p>
+      )}
     </section>
   );
 }
