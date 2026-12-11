@@ -1,6 +1,13 @@
 interface ErrorViewProps {
   /** The raw `window.location.search` for the current page. */
   search: string;
+  /**
+   * When provided, renders a working retry action (re-enter the connect
+   * flow) instead of the plain "Return to GitDatNote" link. Used by the
+   * onboarding/app recovery paths (task 5.2) so a canceled or failed
+   * authorization can be retried in place.
+   */
+  retry?: () => void;
 }
 
 /**
@@ -39,18 +46,28 @@ const GENERIC_ERROR_MESSAGE =
  * displays fixed copy for each; arbitrary query-string values are never
  * shown as messages.
  */
-export function ErrorView({ search }: ErrorViewProps) {
+export function ErrorView({ search, retry }: ErrorViewProps) {
   const reason = new URLSearchParams(search).get("reason");
   const message =
-    reason !== null ? (ERROR_MESSAGES[reason] ?? GENERIC_ERROR_MESSAGE) : GENERIC_ERROR_MESSAGE;
+    reason !== null
+      ? (ERROR_MESSAGES[reason] ?? GENERIC_ERROR_MESSAGE)
+      : GENERIC_ERROR_MESSAGE;
 
   return (
     <section aria-label="Sign-in problem" className="view">
       <h1>GitHub sign-in problem</h1>
       <p role="alert">{message}</p>
-      <p>
-        <a href="/">Return to GitDatNote</a>
-      </p>
+      {typeof retry === "function" ? (
+        <p>
+          <button type="button" onClick={retry}>
+            Try connecting again
+          </button>
+        </p>
+      ) : (
+        <p>
+          <a href="/">Return to GitDatNote</a>
+        </p>
+      )}
     </section>
   );
 }

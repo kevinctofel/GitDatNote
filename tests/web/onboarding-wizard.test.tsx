@@ -6,13 +6,14 @@
  * and a real `RepositoryProvider`, asserting the server-confirmed
  * progression, the truthful repository listing, the shared-path-rule
  * validation, and the honest proposed-versus-active settings (with no
- * invented persistence). The full app-level flow (OAuth return, returning
- * users, the error-state matrix) is covered by the Playwright spec and
- * Task 5.2.
+ * invented persistence). The app-level flow (OAuth return, the
+ * /error?reason= retry path, empty-list recovery) is covered by the
+ * Playwright specs.
  */
+import { useEffect } from "react";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RepositoryProvider } from "../../src/web/repo-context";
+import { RepositoryProvider, useRepository } from "../../src/web/repo-context";
 import { OnboardingWizard } from "../../src/web/components/OnboardingWizard";
 import { validateContentPath } from "../../src/shared/validate";
 import type { ApiClient } from "../../src/web/api";
@@ -48,6 +49,16 @@ function makeClient(seed: ClientSeed): ApiClient {
 }
 
 const noop = () => undefined;
+
+/** Test probe: captures the provider's `retry` callback so a refresh can be
+ * triggered from the test (the same re-fetch the wizard's Retry buttons use). */
+function RetryProbe({ onRetry }: { onRetry: (retry: () => void) => void }) {
+  const { retry } = useRepository();
+  useEffect(() => {
+    onRetry(retry);
+  }, [onRetry, retry]);
+  return null;
+}
 
 const CONNECTED_SESSION: SessionState = {
   connected: true,
@@ -205,9 +216,12 @@ describe("OnboardingWizard (task 5.1)", () => {
       // The image directory defaults to "Images/" (a valid relative path).
       expect(imageInput.value).toBe("Images/");
 
-      // An empty content root blocks progression with a prompt.
-      expect(nextDisabled()).toBe(true);
-      expect(rootHelp()).toBe("Enter the folder that holds your Markdown files.");
+      // The content root is pre-filled with the repository's server-confirmed
+      // active content root (returning-user pre-fill, Task 5.2), so the
+      // existing configuration is presented for confirmation or editing.
+      expect(rootInput.value).toBe(WRITABLE.contentRoot);
+      expect(rootHelp()).toBe("This is the repository's current content root on the server.");
+      expect(nextDisabled()).toBe(false);
 
       // An absolute path is rejected by the shared rules.
       typeInto(rootInput, "/etc");
@@ -348,6 +362,437 @@ describe("OnboardingWizard (task 5.1)", () => {
       expect(h2(mounted.host, "Configure the publishing site")).toBe(false);
       expect(h2(mounted.host, "You're ready")).toBe(false);
       expect(button(mounted.host, "Next")?.disabled).toBe(true);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("explains an empty repository list and offers a retry (possible missing installation)", async () => {
+    // A connected user with an empty authoritative repository list lands on
+    // the repository step. The empty list cannot distinguish a missing
+    // GitHub App installation from no repository granting read access, so
+    // the state says so and offers a retry to re-check (Task 5.2).
+    const mounted = await mount(connectedElement(connectedClient([])));
+    try {
+      await flush();
+      expect(h2(mounted.host, "Choose a repository")).toBe(true);
+      expect(byText(mounted.host, "No repositories are available for your account.")).toBe(true);
+      expect(byText(mounted.host, "The GitDatNote GitHub App may not be installed")).toBe(true);
+      expect(byText(mounted.host, "no repository grants it read access")).toBe(true);
+      const retry = button(mounted.host, "Retry");
+      expect(retry).toBeDefined();
+      expect(retry!.disabled).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("retries an empty repository list without a duplicate fetch, then recovers", async () => {
+    // Strengthened empty-list recovery (Task 5.2): clicking Retry must issue
+    // exactly one additional authorized repository fetch; while that fetch
+    // is pending the step shows loading and offers no second retry control
+    // (no duplicate fetch); resolving with a repository recovers the list.
+    let fetchCalls = 0;
+    let resolveEmpty: (repos: Repository[]) => void = () => undefined;
+    const held = new Promise<Repository[]>((resolve) => {
+      resolveEmpty = resolve;
+    });
+    const client = connectedClient([], {
+      listRepositories: () => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) return Promise.resolve([]);
+        return held; // hold the retry's fetch pending
+      },
+    });
+    const mounted = await mount(connectedElement(client));
+    try {
+      await flush();
+      expect(h2(mounted.host, "Choose a repository")).toBe(true);
+      expect(byText(mounted.host, "No repositories are available for your account.")).toBe(true);
+      const retry = button(mounted.host, "Retry");
+      expect(retry).toBeDefined();
+      expect(fetchCalls).toBe(1);
+
+      // Click Retry: exactly one additional authorized repository fetch is
+      // issued.
+      retry!.click();
+      await flush();
+      expect(fetchCalls).toBe(2);
+
+      // While that fetch is still pending the step shows loading and offers
+      // no second retry control (no duplicate fetch is triggered).
+      expect(byText(mounted.host, "Loading repositories…")).toBe(true);
+      expect(button(mounted.host, "Retry")).toBeUndefined();
+      expect(byText(mounted.host, "No repositories are available for your account.")).toBe(false);
+
+      // Resolve the held fetch with a repository: the list recovers.
+      resolveEmpty([WRITABLE]);
+      await flush();
+      expect(fetchCalls).toBe(2);
+      expect(byText(mounted.host, "octo-tester/writable-repo")).toBe(true);
+      expect(byText(mounted.host, "Select a repository to continue.")).toBe(true);
+      expect(byText(mounted.host, "No repositories are available for your account.")).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("prefills the content root from the server-confirmed active root and lets the user's edit win", async () => {
+    // Task 5.2 (returning users / previously configured sites): the existing
+    // server-confirmed configuration is presented for confirmation or
+    // editing instead of re-entry, and the pre-fill never overrides typed
+    // user input.
+    const client = connectedClient([WRITABLE]);
+    const mounted = await mount(connectedElement(client));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      expect(rootInput.value).toBe(WRITABLE.contentRoot);
+
+      // The user's edit wins over the pre-fill.
+      typeInto(rootInput, "src/blog");
+      await flush();
+      expect(rootInput.value).toBe("src/blog");
+
+      // Going back and re-selecting the same repository never clobbers the
+      // typed value (the pre-fill does not overwrite user input).
+      button(mounted.host, "Back")!.click();
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      expect(rootInput.value).toBe("src/blog");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("proceeds with read-only expectations when a read-only repository is selected", async () => {
+    // Task 5.2 (read-only access): onboarding proceeds with read-only
+    // expectations — the limitation is stated in the Configure step and the
+    // summary, and no write capability is implied. A writable selection
+    // carries no such note.
+    const client = connectedClient([WRITABLE, READONLY]);
+    const mounted = await mount(connectedElement(client));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/read-only-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      expect(
+        byText(
+          mounted.host,
+          "This repository is read-only for your account: GitDatNote can browse its contents, but it cannot write or publish to it until GitHub grants write access.",
+        ),
+      ).toBe(true);
+
+      // The summary repeats the expectation and still makes no success claim.
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "You're ready")).toBe(true);
+      expect(byText(mounted.host, "This repository is read-only for your account")).toBe(true);
+      expect(byText(mounted.host, "saved to your repository")).toBe(false);
+
+      // A writable selection carries no such note.
+      button(mounted.host, "Back")!.click();
+      await flush();
+      button(mounted.host, "Back")!.click();
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      expect(byText(mounted.host, "This repository is read-only for your account")).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("updates read-only expectations when write permission is revoked during onboarding", async () => {
+    // Task 5.2 (revoked permissions): a refreshed list reports the selected
+    // repository as read-only (e.g. GitHub App permissions were revoked). The
+    // selection is retained, the read-only expectation updates in place, and
+    // the summary never claims the write permission was granted.
+    let repos: Repository[] = [WRITABLE];
+    let retryFn: (() => void) | null = null;
+    const client = connectedClient([], {
+      listRepositories: () => Promise.resolve(repos),
+    });
+    const mounted = await mount(
+      <RepositoryProvider client={client} active={true} onDisconnected={noop}>
+        <RetryProbe onRetry={(fn) => { retryFn = fn; }} />
+        <OnboardingWizard client={client} connection={{ status: "connected", session: CONNECTED_SESSION }} />
+      </RepositoryProvider>,
+    );
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      expect(byText(mounted.host, "This repository is read-only for your account")).toBe(false);
+
+      // GitHub revokes write access: the server's refreshed list reports the
+      // same repository as read-only. A refresh re-reconciles the selection.
+      repos = [{ ...WRITABLE, canWrite: false }];
+      expect(retryFn).not.toBeNull();
+      retryFn!();
+      await flush();
+
+      // The expectation updates in place; the selection is retained.
+      expect(byText(mounted.host, "This repository is read-only for your account")).toBe(true);
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+
+      // The summary still distinguishes proposed from active: no success
+      // claim for the revoked write permission.
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "You're ready")).toBe(true);
+      expect(byText(mounted.host, "octo-tester/writable-repo")).toBe(true);
+      expect(byText(mounted.host, "saved to your repository")).toBe(false);
+      expect(byText(mounted.host, "setup complete")).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+describe("OnboardingWizard (task 5.2 — returning user and repository-scoped configuration)", () => {
+  /** A connected wizard with the app's guarded paths wired in: the cancel
+   * (onClose) and the dedicated dashboard continuation
+   * (onSkipToDashboard). */
+  function connectedElementWithClose(
+    client: ApiClient,
+    close: () => void,
+    skipToDashboard: () => void,
+  ): ReactElement {
+    return (
+      <RepositoryProvider client={client} active={true} onDisconnected={noop}>
+        <OnboardingWizard
+          client={client}
+          connection={{ status: "connected", session: CONNECTED_SESSION }}
+          onClose={close}
+          onSkipToDashboard={skipToDashboard}
+        />
+      </RepositoryProvider>
+    );
+  }
+
+  it("offers a returning user a guarded skip to the dashboard and keeps explicit setup reachable", async () => {
+    // The session is server-confirmed and the selection is readable and
+    // already carries a server-confirmed content root, so the wizard offers
+    // a skip. The skip is the app's dedicated guarded dashboard
+    // continuation (onSkipToDashboard — separate from the cancel,
+    // onClose); no persistence endpoint is called and no persistence is
+    // claimed.
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const client = connectedClient([WRITABLE]);
+    const mounted = await mount(
+      connectedElementWithClose(client, close, skipToDashboard),
+    );
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+
+      // The skip is offered for the configured readable selection.
+      expect(byText(mounted.host, "This repository already has a content root of")).toBe(true);
+      expect(byText(mounted.host, "confirmed on the server.")).toBe(true);
+      const skip = button(mounted.host, "Continue to the dashboard");
+      expect(skip).toBeDefined();
+      expect(skip!.disabled).toBe(false);
+
+      // Explicit setup stays reachable: Next is still offered.
+      expect(button(mounted.host, "Next")?.disabled).toBe(false);
+
+      // The skip opens the real Articles dashboard through the dedicated
+      // continuation: it invokes onSkipToDashboard exactly once and never
+      // the cancel path — and calls no persistence endpoint and claims
+      // nothing is saved.
+      skip!.click();
+      await flush();
+      expect(skipToDashboard).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
+      expect(client.createContent).not.toHaveBeenCalled();
+      expect(client.updateContent).not.toHaveBeenCalled();
+      expect(client.renameContent).not.toHaveBeenCalled();
+      expect(byText(mounted.host, "saved to your repository")).toBe(false);
+      expect(byText(mounted.host, "setup complete")).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("does not offer the dashboard skip for a readable selection without a confirmed content root", async () => {
+    // Invalid-selection boundary: a readable selection whose server-
+    // confirmed content root is empty is not a returning user — no skip is
+    // offered, the normal setup flow continues, and nothing is prefilled.
+    const UNCONFIGURED: Repository = {
+      owner: "octo-tester",
+      name: "unconfigured-repo",
+      contentRoot: "",
+      canRead: true,
+      canWrite: true,
+      private: false,
+    };
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const client = connectedClient([UNCONFIGURED]);
+    const mounted = await mount(
+      connectedElementWithClose(client, close, skipToDashboard),
+    );
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/unconfigured-repo");
+      await flush();
+      expect(button(mounted.host, "Continue to the dashboard")).toBeUndefined();
+      expect(byText(mounted.host, "confirmed on the server.")).toBe(false);
+
+      // The normal setup flow continues with an empty proposed root.
+      expect(button(mounted.host, "Next")?.disabled).toBe(false);
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      expect(rootInput.value).toBe("");
+      expect(close).not.toHaveBeenCalled();
+      expect(skipToDashboard).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("does not offer the dashboard skip for a selection without read access", async () => {
+    // Invalid-selection boundary: without read access the selection cannot
+    // be the dashboard's content source, so no skip is offered.
+    const NO_ACCESS: Repository = {
+      owner: "octo-tester",
+      name: "locked-repo",
+      contentRoot: "content/",
+      canRead: false,
+      canWrite: false,
+      private: true,
+    };
+    const client = connectedClient([NO_ACCESS]);
+    const mounted = await mount(connectedElement(client));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/locked-repo");
+      await flush();
+      expect(button(mounted.host, "Continue to the dashboard")).toBeUndefined();
+      expect(byText(mounted.host, "confirmed on the server.")).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("scopes the proposed content root to repository identity (repo A's edit never appears as repo B's)", async () => {
+    // Regression for the repository-identity scoping: the user edits repo
+    // A's content root, returns to selection, and chooses repo B. B's
+    // configuration must be B's own server-confirmed root — never A's
+    // draft — and returning to A restores A's draft.
+    const client = connectedClient([WRITABLE, READONLY]);
+    const mounted = await mount(connectedElement(client));
+    try {
+      await flush();
+      // Repo A: replace its server-confirmed root with an edit.
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      const rootA = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      expect(rootA.value).toBe(WRITABLE.contentRoot);
+      typeInto(rootA, "custom/");
+      await flush();
+      expect(rootA.value).toBe("custom/");
+
+      // Back to selection and choose repo B.
+      button(mounted.host, "Back")!.click();
+      await flush();
+      selectRadio(mounted.host, "octo-tester/read-only-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+
+      // Repo B's configuration is B's own server-confirmed root — never
+      // A's "custom/" draft.
+      const rootB = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      expect(rootB.value).toBe(READONLY.contentRoot);
+      expect(byText(mounted.host, "This is the repository's current content root on the server.")).toBe(true);
+      expect(rootB.value).not.toBe("custom/");
+
+      // Returning to A restores A's own draft.
+      button(mounted.host, "Back")!.click();
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      expect(mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!.value).toBe("custom/");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("drops the dashboard skip when a refresh removes the selected repository from the authoritative list", async () => {
+    // Invalid-selection boundary: the selection is readable and configured
+    // (the skip is offered), then a refreshed authoritative list no longer
+    // contains the repository. The provider's reconciliation clears the
+    // selection and the skip disappears; the wizard returns to the
+    // select-a-repository prompt and progression is blocked.
+    let repos: Repository[] = [WRITABLE];
+    let retryFn: (() => void) | null = null;
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const client = connectedClient([], {
+      listRepositories: () => Promise.resolve(repos),
+    });
+    const mounted = await mount(
+      <RepositoryProvider client={client} active={true} onDisconnected={noop}>
+        <RetryProbe onRetry={(fn) => { retryFn = fn; }} />
+        <OnboardingWizard
+          client={client}
+          connection={{ status: "connected", session: CONNECTED_SESSION }}
+          onClose={close}
+          onSkipToDashboard={skipToDashboard}
+        />
+      </RepositoryProvider>,
+    );
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      expect(button(mounted.host, "Continue to the dashboard")).toBeDefined();
+
+      // The refreshed authoritative list no longer contains the selection
+      // (a different repository remains, so the list is not empty).
+      repos = [READONLY];
+      expect(retryFn).not.toBeNull();
+      retryFn!();
+      await flush();
+
+      // The selection is cleared: the skip disappears, the selection prompt
+      // returns, and progression is blocked until a new selection is made.
+      expect(button(mounted.host, "Continue to the dashboard")).toBeUndefined();
+      expect(byText(mounted.host, "Select a repository to continue.")).toBe(true);
+      expect(button(mounted.host, "Next")?.disabled).toBe(true);
+      expect(close).not.toHaveBeenCalled();
+      expect(skipToDashboard).not.toHaveBeenCalled();
     } finally {
       mounted.unmount();
     }

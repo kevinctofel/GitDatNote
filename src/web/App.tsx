@@ -197,19 +197,47 @@ export function App({ client: clientProp }: AppProps = {}) {
     setOnboardingOpen(false);
   }, []);
 
+  // Task 5.2 (returning user): the wizard's "Continue to the dashboard" —
+  // a dedicated continuation, separate from the cancel (closeOnboarding).
+  // It revalidates the connected session, clears the pending intent,
+  // closes the wizard, and activates the real Articles screen through the
+  // existing guarded navigation path (handleNavigate: the session gate
+  // plus the unsaved-editor exit guard). The shared repository context
+  // (owned by the provider that wraps both the wizard and the shell)
+  // retains the selected repository, so Articles loads under it.
+  const continueToDashboard = useCallback(() => {
+    // Session revalidation: only a connected session can reach the
+    // Articles dashboard (handleNavigate's canNavigateTo gate enforces
+    // the same rule).
+    if (connection.status !== "connected") return;
+    clearOnboardingIntent();
+    setOnboardingOpen(false);
+    handleNavigate("articles");
+  }, [connection.status, handleNavigate]);
+
   // Backend auth failures redirect the browser to
   // `/error?reason=<safe-code>`; render that path with fixed, safe copy
   // (never raw query values). Deliberately NOT the application shell — a
   // labeled error state with a path back to the app.
   const [location] = useState(() => window.location);
   if (location.pathname === "/error") {
+    // A failed authorization can be retried by starting a fresh sign-in,
+    // except when sign-in itself is not configured (retrying would only
+    // fail again). The reason is read solely to decide whether retry
+    // applies; the raw value is never rendered (ErrorView maps it to fixed,
+    // safe copy).
+    const errorReason = new URLSearchParams(location.search).get("reason");
+    const canRetry = errorReason !== "auth_unconfigured";
     return (
       <div className="app">
         <header className="app-header">
           <span className="app-title">GitDatNote</span>
         </header>
         <main>
-          <ErrorView search={location.search} />
+          <ErrorView
+            search={location.search}
+            retry={canRetry ? () => client.connectGithub() : undefined}
+          />
         </main>
       </div>
     );
@@ -310,6 +338,7 @@ export function App({ client: clientProp }: AppProps = {}) {
           client={client}
           connection={connection}
           onClose={closeOnboarding}
+          onSkipToDashboard={continueToDashboard}
         />
       ) : (
         <AppShell

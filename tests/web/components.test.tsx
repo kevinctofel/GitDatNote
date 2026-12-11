@@ -168,6 +168,33 @@ describe("ErrorView", () => {
     expect(host.textContent ?? "").toMatch(/Something went wrong/i);
     unmount();
   });
+
+  it("offers a working retry action when one is supplied (task 5.2)", async () => {
+    const retry = vi.fn();
+    const { host, unmount } = await mount(
+      <ErrorView search="?reason=consent_denied" retry={retry} />,
+    );
+    // The fixed copy for a canceled/denied authorization is shown...
+    expect(host.textContent ?? "").toMatch(/not completed/i);
+    // ...and a retry action replaces the plain return link.
+    const retryButton = Array.from(host.querySelectorAll("button")).find((b) =>
+      /try connecting again/i.test(b.textContent ?? ""),
+    );
+    expect(retryButton).toBeDefined();
+    expect(host.querySelector("a[href='/']")).toBeNull();
+    await act(async () => {
+      retryButton!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(retry).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
+  it("without a retry action, offers only the plain return link (task 5.2)", async () => {
+    const { host, unmount } = await mount(<ErrorView search="?reason=consent_denied" />);
+    expect(host.querySelector("a[href='/']")).not.toBeNull();
+    expect(host.querySelector("button")).toBeNull();
+    unmount();
+  });
 });
 
 // ---- Task 3.6: App-level connection flow (connect / disconnect) ----

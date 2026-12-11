@@ -62,6 +62,24 @@ function accessBadge(repo: Repository): { className: string; label: string } {
     : { className: "onboarding-badge onboarding-badge--readonly", label: "read-only" };
 }
 
+/** Task 5.2: read-only access — proceed with read-only expectations
+ * (design §5.3). Shown whenever the selected repository is read-only, so
+ * onboarding never implies a write capability the account does not have.
+ * Rendered by both the Configure step and the summary step, and it updates
+ * in place when a refreshed list revokes the selection's write permission. */
+function ReadOnlyNote({ selected }: { selected: Repository | null }) {
+  if (selected === null || !selected.canRead || selected.canWrite) {
+    return null;
+  }
+  return (
+    <p className="onboarding-readonly-note" role="note">
+      This repository is read-only for your account: GitDatNote can browse
+      its contents, but it cannot write or publish to it until GitHub
+      grants write access.
+    </p>
+  );
+}
+
 function ConnectStep({
   user,
   connected,
@@ -105,9 +123,24 @@ function ConnectStep({
 function RepositoryStep({
   selected,
   selectRepository,
+  returning,
+  onSkipToDashboard,
 }: {
   selected: Repository | null;
   selectRepository: (repo: Repository) => void;
+  /**
+   * Task 5.2 (returning user): the current selection is readable and already
+   * carries a server-confirmed content root, so the wizard offers a skip to
+   * the dashboard. Explicit setup stays reachable (Next and the fields are
+   * unchanged).
+   */
+  returning: boolean;
+  /**
+   * Task 5.2 (returning user): opens the real Articles dashboard through
+   * the app's dedicated guarded continuation — separate from the cancel
+   * (onClose).
+   */
+  onSkipToDashboard?: () => void;
 }) {
   const { repositories, status, detail, retry } = useRepository();
 
@@ -128,7 +161,17 @@ function RepositoryStep({
       {status === "ready" &&
         (repositories.length === 0 ? (
           <p className="onboarding-repo-hint">
-            No repositories are available for your account.
+            No repositories are available for your account. The GitDatNote
+            GitHub App may not be installed on your account or organization,
+            or no repository grants it read access — the list is empty in
+            either case. Confirm the app is installed, then try again.{" "}
+            <button
+              type="button"
+              className="onboarding-back"
+              onClick={retry}
+            >
+              Retry
+            </button>
           </p>
         ) : (
           <>
@@ -154,6 +197,29 @@ function RepositoryStep({
                 })}
               </ul>
             </fieldset>
+            {/* Task 5.2 (returning user): the current selection is readable
+             * and already carries a server-confirmed content root, so the
+             * wizard offers a skip to the real Articles dashboard through
+             * the app's dedicated guarded continuation (separate from the
+             * cancel). Navigation only: nothing is persisted or claimed to
+             * be saved, and explicit setup stays reachable (Next and the
+             * fields below are unchanged). */}
+            {returning && selected !== null && onSkipToDashboard !== undefined && (
+              <div className="onboarding-returning">
+                <p>
+                  This repository already has a content root of{" "}
+                  <code>{selected.contentRoot}</code> confirmed on the server.
+                  Continue to the dashboard now, or reconfigure the site below.
+                </p>
+                <button
+                  type="button"
+                  className="onboarding-next"
+                  onClick={onSkipToDashboard}
+                >
+                  Continue to the dashboard
+                </button>
+              </div>
+            )}
             {selected === null && (
               <p className="onboarding-repo-hint">Select a repository to continue.</p>
             )}
@@ -164,6 +230,7 @@ function RepositoryStep({
 }
 
 function ConfigureSiteStep({
+  selected,
   contentRoot,
   imageDir,
   contentRootHelp,
@@ -171,6 +238,7 @@ function ConfigureSiteStep({
   setContentRoot,
   setImageDir,
 }: {
+  selected: Repository | null;
   contentRoot: string;
   imageDir: string;
   contentRootHelp: string;
@@ -181,6 +249,7 @@ function ConfigureSiteStep({
   return (
     <div>
       <p>{STEP_DESCRIPTIONS.site}</p>
+      <ReadOnlyNote selected={selected} />
       <div className="onboarding-field">
         <label htmlFor="onboarding-content-root">Content root</label>
         <input
@@ -259,6 +328,7 @@ function SummaryStep({
           been applied.
         </p>
       ) : null}
+      <ReadOnlyNote selected={selected} />
       <p className="onboarding-proposed-note">
         These settings are <strong>proposed</strong> and have not been
         persisted. Handoff to the dashboard is deferred to Task 5.3; its
@@ -272,10 +342,20 @@ export function OnboardingWizard({
   client,
   connection,
   onClose,
+  onSkipToDashboard,
 }: {
   client: ApiClient;
   connection: ConnectionState;
+  /** Cancel: return to the app shell (ConnectedView/DisconnectedView). */
   onClose?: () => void;
+  /**
+   * Task 5.2 (returning user): opens the real Articles dashboard — a
+   * dedicated continuation, separate from the cancel (onClose). The app
+   * revalidates the connected session on the guarded navigation path,
+   * closes onboarding, and activates Articles while the shared repository
+   * context retains the selected repository.
+   */
+  onSkipToDashboard?: () => void;
 }) {
   // `client` is accepted for parity with the app shell; the wizard reads
   // repository state from the surrounding RepositoryProvider.
@@ -285,7 +365,13 @@ export function OnboardingWizard({
     session && session.connected ? session.user : { login: "unauthenticated" };
   const { selected, selectRepository, repositories } = useRepository();
   const [step, setStep] = useState<OnboardingStepId>("connect");
-  const [contentRoot, setContentRoot] = useState("");
+  // Task 5.2 (returning users / previously configured sites): the proposed
+  // content root is keyed by repository identity (owner/name). The user's
+  // edit of one repository's root is never presented as another
+  // repository's configuration: choosing a different repository proposes
+  // that repository's authoritative (server-confirmed) root, and returning
+  // restores the earlier draft.
+  const [draftRoots, setDraftRoots] = useState<Record<string, string>>({});
   const [imageDir, setImageDir] = useState("Images/");
   const sectionRef = useRef<HTMLElement>(null);
 
@@ -298,6 +384,29 @@ export function OnboardingWizard({
     selected !== null &&
     repositories.some((repo) => repoKey(repo) === repoKey(selected));
 
+  // Task 5.2: the proposed content root for the current selection — the
+  // user's draft for this repository when one exists, otherwise the
+  // repository's server-confirmed root (the returning-user /
+  // previously-configured-site pre-fill). A draft stored under one
+  // repository's key can never surface under another's.
+  const contentRoot =
+    selected === null ? "" : draftRoots[repoKey(selected)] ?? selected.contentRoot;
+
+  // Task 5.2 (returning user): the session is server-confirmed (the wizard
+  // is on a connected step), the current selection is still in the
+  // authoritative server list, it is readable, and it already carries a
+  // server-confirmed content root. Such a user can go straight to the
+  // dashboard through the app's dedicated guarded continuation
+  // (onSkipToDashboard: the app revalidates the connected session, closes
+  // onboarding, and activates the real Articles screen — the shared
+  // repository context keeps the selection). This is navigation only: no
+  // configuration is persisted here and no persistence is claimed.
+  const returningToDashboard =
+    selected !== null &&
+    selectedRepoAvailable &&
+    selected.canRead &&
+    selected.contentRoot !== "";
+
   // Shared path validation for the proposed site configuration (design §A-02
   // rules: no absolute paths, no traversal escapes, no null bytes).
   const contentRootCheck = validateContentPath("", contentRoot, "directory");
@@ -306,7 +415,9 @@ export function OnboardingWizard({
     contentRoot === ""
       ? "Enter the folder that holds your Markdown files."
       : contentRootCheck.ok
-        ? "A path relative to the repository root."
+        ? contentRoot === (selected?.contentRoot ?? "")
+          ? "This is the repository's current content root on the server."
+          : "A path relative to the repository root."
         : contentRootCheck.error.message;
   const imageDirError = imageDirCheck.ok ? null : imageDirCheck.error.message;
 
@@ -325,6 +436,7 @@ export function OnboardingWizard({
   useEffect(() => {
     if (!isConnected && step !== "connect") setStep("connect");
   }, [isConnected, step]);
+
 
   useEffect(() => {
     if (
@@ -392,20 +504,40 @@ export function OnboardingWizard({
 
   const nextLabel = "Next";
 
+  // Task 5.2: typed values are stored under the selected repository's key
+  // only, so one repository's draft can neither replace nor be replaced
+  // by another repository's server-confirmed pre-fill.
+  const handleContentRootChange = useCallback(
+    (value: string) => {
+      if (selected === null) return;
+      const key = repoKey(selected);
+      setDraftRoots((current) => ({ ...current, [key]: value }));
+    },
+    [selected],
+  );
+
   const body = (() => {
     switch (step) {
       case "connect":
         return <ConnectStep user={user} connected={isConnected} startConnect={startConnect} />;
       case "repository":
-        return <RepositoryStep selected={selected} selectRepository={selectRepository} />;
+        return (
+          <RepositoryStep
+            selected={selected}
+            selectRepository={selectRepository}
+            returning={returningToDashboard}
+            onSkipToDashboard={onSkipToDashboard}
+          />
+        );
       case "site":
         return (
           <ConfigureSiteStep
+            selected={selected}
             contentRoot={contentRoot}
             imageDir={imageDir}
             contentRootHelp={contentRootHelp}
             imageDirError={imageDirError}
-            setContentRoot={setContentRoot}
+            setContentRoot={handleContentRootChange}
             setImageDir={setImageDir}
           />
         );

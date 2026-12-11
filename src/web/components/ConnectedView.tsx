@@ -125,7 +125,19 @@ export function ConnectedView({
         )}
 
         {status === "ready" && repositories.length === 0 && (
-          <p>No repositories are available for your account.</p>
+          <>
+            <p>No repositories are available for your account.</p>
+            {/* Task 5.2: the empty-list recovery entry — the wizard explains
+                the possible missing GitHub App installation and offers a
+                retry against the real list. */}
+            {onOpenSetup && (
+              <p className="connect-setup-hint">
+                <button type="button" onClick={onOpenSetup}>
+                  Set up your site
+                </button>
+              </p>
+            )}
+          </>
         )}
 
         {status === "ready" && repositories.length > 0 && (

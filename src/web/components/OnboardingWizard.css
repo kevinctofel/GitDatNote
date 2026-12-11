@@ -312,6 +312,39 @@
   color: var(--text-tertiary);
 }
 
+/* Task 5.2 (returning user): the current selection is readable and already
+ * carries a server-confirmed content root, so the wizard offers a skip to
+ * the dashboard. The skip is navigation only — it persists no
+ * configuration and makes no claim that anything was saved; explicit setup
+ * stays reachable through the Next button below. */
+.onboarding-returning {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+
+.onboarding-returning p {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs-line-height);
+  color: var(--text-secondary);
+}
+
+.onboarding-returning code {
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+}
+
+.onboarding-returning .onboarding-next {
+  align-self: flex-start;
+}
+
 .onboarding-muted {
   margin: 0;
   font-size: var(--text-sm);
@@ -420,6 +453,19 @@
   margin: 0;
   font-size: var(--text-xs);
   line-height: var(--text-xs-line-height);
+  color: var(--text-secondary);
+}
+
+/* Task 5.2: read-only access — an honest expectation note (design §5.3).
+ * Neutral tint like the ownership note: it informs, it does not alarm. */
+.onboarding-readonly-note {
+  margin: 0 0 var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-left: 2px solid var(--border-strong);
+  background: var(--surface-sunken);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  font-size: var(--text-sm);
+  line-height: var(--text-sm-line-height);
   color: var(--text-secondary);
 }
 
