@@ -370,6 +370,22 @@
   color: var(--text-secondary);
 }
 
+/* Task 5.3 (v3): access-revoked explanation and the recovery action —
+ * same visual language as the load-failure banner. */
+.onboarding-access-revoked {
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--error-soft);
+  border-radius: var(--radius-md);
+  background: var(--error-soft);
+}
+
+.onboarding-access-revoked p {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
 /* ---------- Step 3: Configure site ---------- */
 
 .onboarding-field {

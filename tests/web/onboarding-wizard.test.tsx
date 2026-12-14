@@ -19,7 +19,7 @@ import { validateContentPath } from "../../src/shared/validate";
 import type { ApiClient } from "../../src/web/api";
 import type { Repository } from "../../src/shared/types";
 import type { SessionState } from "../../src/web/types";
-import { flush, mount, rerender } from "./test-utils";
+import { flush, mount, rerender, type Mounted } from "./test-utils";
 
 /** Loose seed of the `ApiClient` methods the wizard exercises. */
 type ClientSeed = {
@@ -135,6 +135,20 @@ function selectRadio(host: HTMLElement, value: string): void {
     `input[name="onboarding-repository"][value="${value}"]`,
   );
   if (radio) radio.click();
+}
+
+/** Drive the wizard from the repository step to the summary with the
+ * writable selection (its server-confirmed content root pre-fills the
+ * Configure step, so Next is enabled throughout). */
+async function reachSummary(mounted: Mounted): Promise<void> {
+  selectRadio(mounted.host, "octo-tester/writable-repo");
+  await flush();
+  button(mounted.host, "Next")!.click();
+  await flush();
+  expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+  button(mounted.host, "Next")!.click();
+  await flush();
+  expect(h2(mounted.host, "You're ready")).toBe(true);
 }
 
 afterEach(() => {
@@ -793,6 +807,428 @@ describe("OnboardingWizard (task 5.2 — returning user and repository-scoped co
       expect(button(mounted.host, "Next")?.disabled).toBe(true);
       expect(close).not.toHaveBeenCalled();
       expect(skipToDashboard).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+describe("OnboardingWizard (task 5.3 — completion and dashboard handoff)", () => {
+  /** A connected wizard with all three app-level paths wired in: the
+   * cancel (onClose), the returning-user skip (onSkipToDashboard), and
+   * the summary-step completion (onComplete). */
+  function connectedElementWithCompletion(
+    client: ApiClient,
+    close: () => void,
+    skipToDashboard: () => void,
+    onComplete: () => void,
+  ): ReactElement {
+    return (
+      <RepositoryProvider client={client} active={true} preview={false} onDisconnected={noop}>
+        <OnboardingWizard
+          client={client}
+          connection={{ status: "connected", session: CONNECTED_SESSION }}
+          onClose={close}
+          onSkipToDashboard={skipToDashboard}
+          onComplete={onComplete}
+        />
+      </RepositoryProvider>
+    );
+  }
+
+  it("completes setup from the summary through the dedicated continuation, with no persistence claim or write", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([WRITABLE]);
+    const mounted = await mount(
+      connectedElementWithCompletion(client, close, skipToDashboard, onComplete),
+    );
+    try {
+      await flush();
+      await reachSummary(mounted);
+
+      // The honest placeholder summary: proposed settings are
+      // distinguished from the server-confirmed active root, and the note
+      // states that nothing is persisted because no persistence endpoint
+      // exists (the conditional endpoint-dependent happy path is not
+      // claimed).
+      expect(byText(mounted.host, "Proposed configuration")).toBe(true);
+      expect(byText(mounted.host, "Content root (proposed)")).toBe(true);
+      expect(byText(mounted.host, WRITABLE.contentRoot)).toBe(true);
+      expect(byText(mounted.host, "no site-configuration persistence endpoint exists yet")).toBe(true);
+      expect(byText(mounted.host, "saved to your repository")).toBe(false);
+      expect(byText(mounted.host, "setup complete")).toBe(false);
+
+      // The completion control is offered — a dedicated continuation,
+      // distinct from the cancel (onClose) and the returning-user skip
+      // (onSkipToDashboard, which lives on the repository step).
+      const complete = button(mounted.host, "Open the dashboard");
+      expect(complete).toBeDefined();
+      expect(complete!.disabled).toBe(false);
+      expect(button(mounted.host, "Continue to the dashboard")).toBeUndefined();
+
+      // A duplicate activation (a double-click before the app closes the
+      // wizard) fires the continuation exactly once — and never the
+      // cancel, never the skip, and no persistence call of any kind.
+      complete!.click();
+      complete!.click();
+      await flush();
+      expect(onComplete).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
+      expect(skipToDashboard).not.toHaveBeenCalled();
+      expect(client.createContent).not.toHaveBeenCalled();
+      expect(client.updateContent).not.toHaveBeenCalled();
+      expect(client.renameContent).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("blocks completion when the session is lost at the summary", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([WRITABLE]);
+    const mounted = await mount(
+      connectedElementWithCompletion(client, close, skipToDashboard, onComplete),
+    );
+    try {
+      await flush();
+      await reachSummary(mounted);
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(false);
+
+      // A lost session at the summary reconciles the wizard back to the
+      // Connect step: the lost prerequisite blocks an incorrect
+      // completion.
+      await rerender(
+        mounted,
+        <RepositoryProvider client={client} active={false} preview={false} onDisconnected={noop}>
+          <OnboardingWizard
+            client={client}
+            connection={{ status: "disconnected" }}
+            onClose={close}
+            onSkipToDashboard={skipToDashboard}
+            onComplete={onComplete}
+          />
+        </RepositoryProvider>,
+      );
+      await flush();
+      expect(h2(mounted.host, "Connect GitHub")).toBe(true);
+      expect(h2(mounted.host, "You're ready")).toBe(false);
+      expect(button(mounted.host, "Open the dashboard")).toBeUndefined();
+      expect(onComplete).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("blocks completion when a refresh removes the selected repository", async () => {
+    let repos: Repository[] = [WRITABLE];
+    let retryFn: (() => void) | null = null;
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([], {
+      listRepositories: () => Promise.resolve(repos),
+    });
+    const mounted = await mount(
+      <RepositoryProvider client={client} active={true} preview={false} onDisconnected={noop}>
+        <RetryProbe onRetry={(fn) => { retryFn = fn; }} />
+        <OnboardingWizard
+          client={client}
+          connection={{ status: "connected", session: CONNECTED_SESSION }}
+          onClose={close}
+          onSkipToDashboard={skipToDashboard}
+          onComplete={onComplete}
+        />
+      </RepositoryProvider>,
+    );
+    try {
+      await flush();
+      await reachSummary(mounted);
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(false);
+
+      // The refreshed authoritative list no longer contains the selected
+      // repository: the provider's reconciliation clears the selection,
+      // the wizard returns to the repository step, and the stale
+      // selection cannot be completed.
+      repos = [READONLY];
+      expect(retryFn).not.toBeNull();
+      retryFn!();
+      await flush();
+      expect(h2(mounted.host, "Choose a repository")).toBe(true);
+      expect(h2(mounted.host, "You're ready")).toBe(false);
+      expect(button(mounted.host, "Open the dashboard")).toBeUndefined();
+      expect(onComplete).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("completes setup for a read-only selection with the expectation retained and no write implied", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([READONLY]);
+    const mounted = await mount(
+      connectedElementWithCompletion(client, close, skipToDashboard, onComplete),
+    );
+    try {
+      await flush();
+      // A readable read-only selection is a valid completion: the
+      // dashboard is browsable. The read-only expectation is carried to
+      // the summary, and completion claims no write capability.
+      selectRadio(mounted.host, "octo-tester/read-only-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(byText(mounted.host, "This repository is read-only for your account")).toBe(true);
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "You're ready")).toBe(true);
+      expect(byText(mounted.host, "This repository is read-only for your account")).toBe(true);
+
+      const complete = button(mounted.host, "Open the dashboard");
+      expect(complete).toBeDefined();
+      expect(complete!.disabled).toBe(false);
+      complete!.click();
+      await flush();
+      expect(onComplete).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
+      expect(client.createContent).not.toHaveBeenCalled();
+      expect(client.updateContent).not.toHaveBeenCalled();
+      expect(client.renameContent).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("keeps the cancel distinct from completion at the summary", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([WRITABLE]);
+    const mounted = await mount(
+      connectedElementWithCompletion(client, close, skipToDashboard, onComplete),
+    );
+    try {
+      await flush();
+      await reachSummary(mounted);
+
+      // Canceling at the summary is a cancel: it returns to the shell and
+      // never performs (or implies) the completion.
+      button(mounted.host, "Cancel setup")!.click();
+      await flush();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(onComplete).not.toHaveBeenCalled();
+      expect(skipToDashboard).not.toHaveBeenCalled();
+      expect(client.createContent).not.toHaveBeenCalled();
+      expect(client.updateContent).not.toHaveBeenCalled();
+      expect(client.renameContent).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+describe("OnboardingWizard (task 5.3 — corrected completion prerequisite)", () => {
+  /** A connected client whose first `listRepositories` call resolves with
+   * WRITABLE and whose later calls are held until the test resolves (or
+   * fails) them — so a refresh can be driven from the test and the
+   * wizard's reaction to each intermediate provider state (a held
+   * "loading" refresh, a failed "error" refresh, a refreshed list with
+   * revoked or restored permissions) can be asserted. */
+  function controlledListClient() {
+    let calls = 0;
+    let resolveNext: ((repos: Repository[]) => void) | null = null;
+    let rejectNext: ((error: Error) => void) | null = null;
+    const client = connectedClient([], {
+      listRepositories: () => {
+        calls += 1;
+        if (calls === 1) return Promise.resolve([WRITABLE]);
+        return new Promise<Repository[]>((resolve, reject) => {
+          resolveNext = resolve;
+          rejectNext = reject;
+        });
+      },
+    });
+    return {
+      client,
+      respond: (repos: Repository[]) => {
+        resolveNext?.(repos);
+        resolveNext = null;
+        rejectNext = null;
+      },
+      fail: (message: string) => {
+        rejectNext?.(new Error(message));
+        resolveNext = null;
+        rejectNext = null;
+      },
+    };
+  }
+
+  /** Mount a connected wizard (with the completion wiring) inside a live
+   * provider, capturing the provider's retry callback through the
+   * RetryProbe. */
+  function makeMount(retryRef: { current: (() => void) | null }) {
+    return (
+      client: ApiClient,
+      close: () => void,
+      skipToDashboard: () => void,
+      onComplete: () => void,
+    ) =>
+      mount(
+        <RepositoryProvider client={client} active={true} preview={false} onDisconnected={noop}>
+          <RetryProbe onRetry={(fn) => { retryRef.current = fn; }} />
+          <OnboardingWizard
+            client={client}
+            connection={{ status: "connected", session: CONNECTED_SESSION }}
+            onClose={close}
+            onSkipToDashboard={skipToDashboard}
+            onComplete={onComplete}
+          />
+        </RepositoryProvider>,
+      );
+  }
+
+  it("blocks completion and reconciles to the repository step while a refresh is held at the summary", async () => {
+    const retryRef: { current: (() => void) | null } = { current: null };
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const ctl = controlledListClient();
+    const mounted = await makeMount(retryRef)(ctl.client, close, skipToDashboard, onComplete);
+    try {
+      await flush();
+      await reachSummary(mounted);
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(false);
+
+      // A refresh is in flight at the summary: the provider retains the
+      // last loaded list and selection, but the list is no longer
+      // authoritative — access is unconfirmed, so the wizard reconciles
+      // to the repository step (which truthfully reports the in-flight
+      // load) and the completion control is gone.
+      expect(retryRef.current).not.toBeNull();
+      retryRef.current!();
+      await flush();
+      expect(h2(mounted.host, "Choose a repository")).toBe(true);
+      expect(h2(mounted.host, "You're ready")).toBe(false);
+      expect(byText(mounted.host, "Loading repositories…")).toBe(true);
+      expect(button(mounted.host, "Open the dashboard")).toBeUndefined();
+      expect(button(mounted.host, "Next")?.disabled).toBe(true);
+      expect(onComplete).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("blocks completion after a failed refresh at the summary, and re-confirms eligibility when the retry succeeds", async () => {
+    const retryRef: { current: (() => void) | null } = { current: null };
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const ctl = controlledListClient();
+    const mounted = await makeMount(retryRef)(ctl.client, close, skipToDashboard, onComplete);
+    try {
+      await flush();
+      await reachSummary(mounted);
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(false);
+
+      // The refresh fails: the provider keeps the stale list and
+      // selection (status "error"), so access is unconfirmed — the
+      // wizard reconciles to the repository step, which reports the
+      // failure, and the completion callback cannot fire.
+      retryRef.current!();
+      ctl.fail("GitHub API failure");
+      await flush();
+      expect(h2(mounted.host, "Choose a repository")).toBe(true);
+      expect(byText(mounted.host, "Could not load repositories")).toBe(true);
+      expect(button(mounted.host, "Open the dashboard")).toBeUndefined();
+      expect(button(mounted.host, "Next")?.disabled).toBe(true);
+      expect(onComplete).not.toHaveBeenCalled();
+
+      // The retry succeeds and the same repository is readable again:
+      // the provider re-confirms the selection and progression becomes
+      // available again.
+      retryRef.current!();
+      ctl.respond([WRITABLE]);
+      await flush();
+      expect(button(mounted.host, "Next")?.disabled).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("blocks completion when a refresh returns the selected repository with no read access, and re-confirms when read access is restored", async () => {
+    const retryRef: { current: (() => void) | null } = { current: null };
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const ctl = controlledListClient();
+    const mounted = await makeMount(retryRef)(ctl.client, close, skipToDashboard, onComplete);
+    try {
+      await flush();
+      await reachSummary(mounted);
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(false);
+
+      // The same owner/name comes back in the refreshed list with its
+      // read permission revoked: the provider retains the selection,
+      // adopting the revoked permission. Read access is now denied (not
+      // merely unconfirmed), so the wizard reconciles to the repository
+      // step, where the selection is reported as "no access" and
+      // progression is blocked.
+      retryRef.current!();
+      ctl.respond([{ ...WRITABLE, canRead: false }]);
+      await flush();
+      expect(h2(mounted.host, "Choose a repository")).toBe(true);
+      expect(byText(mounted.host, "no access")).toBe(true);
+      expect(button(mounted.host, "Open the dashboard")).toBeUndefined();
+      expect(button(mounted.host, "Next")?.disabled).toBe(true);
+      expect(onComplete).not.toHaveBeenCalled();
+
+      // The step now shows the access-revoked explanation and a working
+      // recovery control wired to the provider's existing supported
+      // refresh flow (the same `retry` the load-failure and empty-list
+      // banners use) — no authorization bypass, no new endpoint.
+      expect(byText(mounted.host, "GitDatNote no longer has read access to")).toBe(true);
+      expect(byText(mounted.host, "repository owner to grant it")).toBe(true);
+      const refresh = button(mounted.host, "Refresh repository list");
+      expect(refresh).toBeDefined();
+      expect(refresh!.disabled).toBe(false);
+
+      // Exercise the ACTUAL displayed recovery control (not the
+      // provider's retry callback directly): it starts a refresh. While
+      // the refresh is in flight the list is not authoritative, so
+      // progression stays blocked — read access is unconfirmed, not
+      // merely stale.
+      refresh!.click();
+      await flush();
+      expect(h2(mounted.host, "Choose a repository")).toBe(true);
+      expect(byText(mounted.host, "Loading repositories…")).toBe(true);
+      expect(button(mounted.host, "Next")?.disabled).toBe(true);
+      expect(button(mounted.host, "Open the dashboard")).toBeUndefined();
+      expect(onComplete).not.toHaveBeenCalled();
+
+      // GitHub restores read access and the refresh confirms it: the
+      // provider adopts the restored permission, and the full progression
+      // to a guarded completion works again.
+      ctl.respond([WRITABLE]);
+      await flush();
+      expect(button(mounted.host, "Next")?.disabled).toBe(false);
+      button(mounted.host, "Next")!.click();
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "You're ready")).toBe(true);
+      const complete = button(mounted.host, "Open the dashboard");
+      expect(complete).toBeDefined();
+      expect(complete!.disabled).toBe(false);
+      complete!.click();
+      await flush();
+      expect(onComplete).toHaveBeenCalledTimes(1);
     } finally {
       mounted.unmount();
     }

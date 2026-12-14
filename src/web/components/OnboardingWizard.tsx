@@ -21,8 +21,11 @@ import "./OnboardingWizard.css";
  * list and selection model (RepositoryProvider). Step 3 uses the shared path
  * validation rules and labels its settings as PROPOSED (no persistence
  * endpoint exists yet). Step 4 distinguishes proposed settings from the
- * repository's active server configuration and has no completion/save control
- * (that is Task 5.3).
+ * repository's active server configuration and offers a guarded completion
+ * (Task 5.3): it opens the real Articles dashboard with the selected
+ * repository retained and claims no persistence, because no
+ * site-configuration persistence endpoint exists (a future backend/API
+ * dependency).
  */
 
 const OAUTH_START = "/api/auth/github/start";
@@ -197,6 +200,40 @@ function RepositoryStep({
                 })}
               </ul>
             </fieldset>
+
+            {/* Task 5.3 (v3): the selection's read access was revoked by an
+             * authoritative refresh. Explain the revocation truthfully,
+             * give reconnect guidance, and offer an actionable recovery
+             * control — the provider's existing supported refresh flow
+             * (the same `retry` the load-failure and empty-list banners
+             * use, which issues exactly one more authorized
+             * `GET /api/repositories`; no authorization bypass, no new
+             * backend endpoint). Progression stays blocked while read
+             * access is not confirmed (see `selectedRepoConfirmed`); a
+             * readable read-only repository is unaffected (canRead). */}
+            {selected !== null && !selected.canRead && (
+              <div className="onboarding-access-revoked" role="alert">
+                <p>
+                  GitDatNote no longer has read access to{" "}
+                  <strong>{repoKey(selected)}</strong> — the latest
+                  repository list does not grant read permission for it, so
+                  onboarding cannot continue with this selection.
+                </p>
+                <p>
+                  To restore access, confirm the GitDatNote GitHub App is
+                  installed on that repository with Contents read (or ask a
+                  repository owner to grant it), then refresh the list.
+                </p>
+                <button
+                  type="button"
+                  className="onboarding-back"
+                  onClick={retry}
+                >
+                  Refresh repository list
+                </button>
+              </div>
+            )}
+
             {/* Task 5.2 (returning user): the current selection is readable
              * and already carries a server-confirmed content root, so the
              * wizard offers a skip to the real Articles dashboard through
@@ -322,17 +359,27 @@ function SummaryStep({
         <dd>{imageDir || "—"}</dd>
       </dl>
       {selected ? (
-        <p className="onboarding-active-root">
-          The repository&apos;s active content root on the server is{" "}
-          <code>{selected.contentRoot}</code> — the proposed settings have not
-          been applied.
-        </p>
+        selected.contentRoot !== "" ? (
+          <p className="onboarding-active-root">
+            The repository&apos;s active content root on the server is{" "}
+            <code>{selected.contentRoot}</code> — the proposed settings have not
+            been applied.
+          </p>
+        ) : (
+          <p className="onboarding-active-root">
+            The server has not confirmed a content root for this repository
+            yet. The proposed value above is a draft only — nothing has been
+            applied or persisted.
+          </p>
+        )
       ) : null}
       <ReadOnlyNote selected={selected} />
       <p className="onboarding-proposed-note">
         These settings are <strong>proposed</strong> and have not been
-        persisted. Handoff to the dashboard is deferred to Task 5.3; its
-        placeholder mode works without a persistence endpoint.
+        persisted: no site-configuration persistence endpoint exists yet,
+        so nothing is written to the server. Opening the dashboard keeps
+        this repository selected; the proposed configuration takes no
+        effect until a persistence endpoint is available.
       </p>
     </>
   );
@@ -343,6 +390,7 @@ export function OnboardingWizard({
   connection,
   onClose,
   onSkipToDashboard,
+  onComplete,
 }: {
   client: ApiClient;
   connection: ConnectionState;
@@ -356,6 +404,17 @@ export function OnboardingWizard({
    * context retains the selected repository.
    */
   onSkipToDashboard?: () => void;
+  /**
+   * Task 5.3 (onboarding completion): opens the real Articles dashboard
+   * from the summary step — a dedicated guarded continuation, separate from
+   * the cancel (onClose) and the returning-user skip (onSkipToDashboard).
+   * The app revalidates the connected session, closes onboarding, and
+   * activates Articles while the shared repository context retains the
+   * selected repository. It performs no site-configuration persistence —
+   * no persistence endpoint exists (a future backend/API dependency) — so
+   * completion claims nothing is saved.
+   */
+  onComplete?: () => void;
 }) {
   // `client` is accepted for parity with the app shell; the wizard reads
   // repository state from the surrounding RepositoryProvider.
@@ -363,7 +422,12 @@ export function OnboardingWizard({
   const session = connection.status === "connected" ? connection.session : null;
   const user: SessionUser =
     session && session.connected ? session.user : { login: "unauthenticated" };
-  const { selected, selectRepository, repositories } = useRepository();
+  const {
+    selected,
+    selectRepository,
+    repositories,
+    status: repositoryStatus,
+  } = useRepository();
   const [step, setStep] = useState<OnboardingStepId>("connect");
   // Task 5.2 (returning users / previously configured sites): the proposed
   // content root is keyed by repository identity (owner/name). The user's
@@ -376,12 +440,21 @@ export function OnboardingWizard({
   const sectionRef = useRef<HTMLElement>(null);
 
   const isConnected = connection.status === "connected";
-  // The selected repository must still be present in the authoritative list;
-  // if the provider's reconciliation clears it (the list refreshed and the
-  // selection is gone), the wizard must not allow Configure/summary
-  // progression.
-  const selectedRepoAvailable =
+  // Task 5.3 (corrected onboarding prerequisite). A valid onboarding
+  // prerequisite is a server-confirmed connected session (checked by each
+  // consumer), a READY authoritative repository list, and a selected
+  // repository with confirmed read permission. Identity alone is not
+  // confirmation: the provider retains the last loaded list and selection
+  // while a refresh is in flight (status "loading") and after a failed
+  // refresh (status "error"), and it adopts changed permissions when the
+  // same owner/name remains in a refreshed list — so a held refresh, a
+  // refresh error, or a selection whose read permission was revoked leaves
+  // access unconfirmed. A readable read-only repository (canRead, no
+  // canWrite) remains eligible; a repository with no read access does not.
+  const selectedRepoConfirmed =
     selected !== null &&
+    repositoryStatus === "ready" &&
+    selected.canRead &&
     repositories.some((repo) => repoKey(repo) === repoKey(selected));
 
   // Task 5.2: the proposed content root for the current selection — the
@@ -402,10 +475,33 @@ export function OnboardingWizard({
   // repository context keeps the selection). This is navigation only: no
   // configuration is persisted here and no persistence is claimed.
   const returningToDashboard =
+    selectedRepoConfirmed &&
     selected !== null &&
-    selectedRepoAvailable &&
-    selected.canRead &&
     selected.contentRoot !== "";
+
+  // Task 5.3 (onboarding completion): the summary step's guarded
+  // continuation. It is offered only with a server-confirmed connected
+  // session, a READY authoritative repository list, and a selected
+  // repository with confirmed read permission (`selectedRepoConfirmed`) —
+  // the same prerequisite the repository step's progression, the
+  // returning-user skip, and the reconciliation effect below use — so a
+  // lost session, a held or failed repository refresh, a removed
+  // repository, or a revoked read permission prevents an incorrect
+  // completion. No site-configuration persistence endpoint exists (a
+  // future backend/API dependency), so completion claims nothing is saved:
+  // it hands off to the real Articles dashboard with the shared selection
+  // retained. The started ref guards against a duplicate activation (e.g.
+  // a double-click before the app closes the wizard) firing the
+  // continuation twice.
+  const canComplete = step === "summary" && isConnected && selectedRepoConfirmed;
+  const completionStartedRef = useRef(false);
+
+  const completeSetup = useCallback(() => {
+    if (!canComplete) return;
+    if (completionStartedRef.current) return;
+    completionStartedRef.current = true;
+    onComplete?.();
+  }, [canComplete, onComplete]);
 
   // Shared path validation for the proposed site configuration (design §A-02
   // rules: no absolute paths, no traversal escapes, no null bytes).
@@ -438,15 +534,23 @@ export function OnboardingWizard({
   }, [isConnected, step]);
 
 
+  // Reconcile when a prerequisite disappears (task 5.1 follow-up;
+  // corrected in task 5.3). A lost session returns the wizard to the
+  // Connect step — it never fabricates a connected state. An unconfirmed
+  // repository prerequisite (the selection cleared, a refresh held in
+  // flight, a failed refresh, or a selection whose read permission was
+  // revoked) prevents Configure/summary progression by returning to the
+  // repository step, which truthfully reports the loading, error, or
+  // access state.
   useEffect(() => {
     if (
       isConnected &&
-      !selectedRepoAvailable &&
+      !selectedRepoConfirmed &&
       (step === "site" || step === "summary")
     ) {
       setStep("repository");
     }
-  }, [isConnected, selectedRepoAvailable, step]);
+  }, [isConnected, selectedRepoConfirmed, step]);
 
   // Move focus into the current step's card whenever the step changes.
   useEffect(() => {
@@ -467,9 +571,14 @@ export function OnboardingWizard({
 
   const canNext = (() => {
     if (step === "connect") return isConnected;
-    if (step === "repository") return selectedRepoAvailable;
+    if (step === "repository") return selectedRepoConfirmed;
     if (step === "site") {
-      return selectedRepoAvailable && contentRoot !== "" && contentRootCheck.ok && imageDirCheck.ok;
+      return (
+        selectedRepoConfirmed &&
+        contentRoot !== "" &&
+        contentRootCheck.ok &&
+        imageDirCheck.ok
+      );
     }
     return false;
   })();
@@ -477,30 +586,33 @@ export function OnboardingWizard({
   const next = useCallback(() => {
     if (step === "connect" && isConnected) setStep("repository");
     else if (step === "repository") {
-      if (!selectedRepoAvailable) return;
+      if (!selectedRepoConfirmed) return;
       setStep("site");
     } else if (step === "site") {
-      // An unavailable/cleared repository cannot advance to the summary.
-      if (!selectedRepoAvailable) {
+      // An unconfirmed repository (cleared selection, held or failed
+      // refresh, or no confirmed read access) cannot advance to the
+      // summary.
+      if (!selectedRepoConfirmed) {
         setStep("repository");
         return;
       }
       setStep("summary");
     }
-  }, [step, isConnected, selectedRepoAvailable]);
+  }, [step, isConnected, selectedRepoConfirmed]);
 
   const back = useCallback(() => {
     if (step === "repository") setStep("connect");
     else if (step === "site") setStep("repository");
     else if (step === "summary") {
-      // Never return to a Configure step whose repository selection is gone.
-      if (!selectedRepoAvailable) {
+      // Never return to a Configure step whose repository selection is
+      // unconfirmed.
+      if (!selectedRepoConfirmed) {
         setStep("repository");
         return;
       }
       setStep("site");
     }
-  }, [step, selectedRepoAvailable]);
+  }, [step, selectedRepoConfirmed]);
 
   const nextLabel = "Next";
 
@@ -609,14 +721,28 @@ export function OnboardingWizard({
             >
               Back
             </button>
-            <button
-              type="button"
-              className="onboarding-next"
-              onClick={next}
-              disabled={!canNext}
-            >
-              {nextLabel}
-            </button>
+            {step === "summary" ? (
+              // Task 5.3: the summary step's completion control — a guarded
+              // handoff to the real Articles dashboard (no persistence is
+              // claimed; see `completeSetup`).
+              <button
+                type="button"
+                className="onboarding-next"
+                onClick={completeSetup}
+                disabled={!canComplete}
+              >
+                Open the dashboard
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="onboarding-next"
+                onClick={next}
+                disabled={!canNext}
+              >
+                {nextLabel}
+              </button>
+            )}
           </div>
         </section>
       </div>

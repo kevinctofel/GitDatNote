@@ -215,6 +215,25 @@ export function App({ client: clientProp }: AppProps = {}) {
     handleNavigate("articles");
   }, [connection.status, handleNavigate]);
 
+  // Task 5.3 (onboarding completion): the wizard's summary-step
+  // continuation — a dedicated guarded path, distinct from the cancel
+  // (closeOnboarding) and the returning-user skip (continueToDashboard).
+  // It revalidates the connected session, clears the pending intent,
+  // closes the wizard, and activates the real Articles screen through the
+  // existing guarded navigation path (handleNavigate: the session gate
+  // plus the unsaved-editor exit guard). The shared repository context
+  // (owned by the provider that wraps both the wizard and the shell)
+  // retains the selected repository, so Articles loads under it. Like the
+  // skip, it performs no site-configuration persistence: no persistence
+  // endpoint exists (a future backend/API dependency), so completion
+  // claims nothing is saved.
+  const completeOnboarding = useCallback(() => {
+    if (connection.status !== "connected") return;
+    clearOnboardingIntent();
+    setOnboardingOpen(false);
+    handleNavigate("articles");
+  }, [connection.status, handleNavigate]);
+
   // Backend auth failures redirect the browser to
   // `/error?reason=<safe-code>`; render that path with fixed, safe copy
   // (never raw query values). Deliberately NOT the application shell — a
@@ -339,6 +358,7 @@ export function App({ client: clientProp }: AppProps = {}) {
           connection={connection}
           onClose={closeOnboarding}
           onSkipToDashboard={continueToDashboard}
+          onComplete={completeOnboarding}
         />
       ) : (
         <AppShell
