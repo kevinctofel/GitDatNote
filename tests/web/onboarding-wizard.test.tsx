@@ -16,8 +16,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepositoryProvider, useRepository } from "../../src/web/repo-context";
 import { OnboardingWizard } from "../../src/web/components/OnboardingWizard";
 import { validateContentPath } from "../../src/shared/validate";
+import { ApiError } from "../../src/web/api";
 import type { ApiClient } from "../../src/web/api";
-import type { Repository } from "../../src/shared/types";
+import { errorDetail } from "../../src/shared/errors";
+import type { ContentRootSetting, Repository } from "../../src/shared/types";
 import type { SessionState } from "../../src/web/types";
 import { flush, mount, rerender, type Mounted } from "./test-utils";
 
@@ -26,6 +28,13 @@ type ClientSeed = {
   getSession?: () => Promise<SessionState>;
   connectGithub?: () => string;
   listRepositories?: () => Promise<Repository[]>;
+  getContentRoot?: (owner: string, repo: string) => Promise<ContentRootSetting>;
+  saveContentRoot?: (
+    owner: string,
+    repo: string,
+    contentRoot: string,
+    csrfToken: string,
+  ) => Promise<ContentRootSetting>;
   createContent?: (owner: string, path: string, content: string) => Promise<{ sha: string }>;
   updateContent?: (owner: string, path: string, content: string, sha: string) => Promise<{ sha: string }>;
   renameContent?: (owner: string, from: string, to: string, sha: string) => Promise<{ sha: string }>;
@@ -35,6 +44,8 @@ function makeClient(seed: ClientSeed): ApiClient {
   const getSession = vi.fn(seed.getSession ?? (() => Promise.resolve({ connected: false, user: null })));
   const connectGithub = vi.fn(seed.connectGithub ?? (() => "about:blank"));
   const listRepositories = vi.fn(seed.listRepositories ?? (() => Promise.resolve([])));
+  const getContentRoot = vi.fn(seed.getContentRoot ?? (() => Promise.reject(new Error("getContentRoot not seeded"))));
+  const saveContentRoot = vi.fn(seed.saveContentRoot ?? (() => Promise.reject(new Error("saveContentRoot not seeded"))));
   const createContent = vi.fn(seed.createContent ?? (() => Promise.resolve({ sha: "" })));
   const updateContent = vi.fn(seed.updateContent ?? (() => Promise.resolve({ sha: "" })));
   const renameContent = vi.fn(seed.renameContent ?? (() => Promise.resolve({ sha: "" })));
@@ -42,6 +53,8 @@ function makeClient(seed: ClientSeed): ApiClient {
     getSession,
     connectGithub,
     listRepositories,
+    getContentRoot,
+    saveContentRoot,
     createContent,
     updateContent,
     renameContent,
@@ -89,6 +102,19 @@ function connectedClient(repositories: Repository[], extra: ClientSeed = {}) {
     getSession: () => Promise.resolve(CONNECTED_SESSION),
     connectGithub: () => "https://github.com/login/oauth/authorize/x",
     listRepositories: () => Promise.resolve(repositories),
+    // Faithful setting mock: the server's effective root is the list's
+    // server-stamped root, with provenance "saved" for an override and
+    // "default" for the built-in fallback.
+    getContentRoot: (owner, name) => {
+      const repo = repositories.find((r) => r.owner === owner && r.name === name);
+      if (repo === undefined) {
+        return Promise.reject(new ApiError(errorDetail("REPO_NOT_ALLOWED")));
+      }
+      return Promise.resolve({
+        contentRoot: repo.contentRoot,
+        source: repo.contentRoot === "src/posts" ? "default" : "saved",
+      });
+    },
     ...extra,
   });
 }
@@ -233,8 +259,9 @@ describe("OnboardingWizard (task 5.1)", () => {
       // The content root is pre-filled with the repository's server-confirmed
       // active content root (returning-user pre-fill, Task 5.2), so the
       // existing configuration is presented for confirmation or editing.
+      // The fetched setting's provenance (a user-saved override) is shown.
       expect(rootInput.value).toBe(WRITABLE.contentRoot);
-      expect(rootHelp()).toBe("This is the repository's current content root on the server.");
+      expect(rootHelp()).toBe("Saved on the server: content/.");
       expect(nextDisabled()).toBe(false);
 
       // An absolute path is rejected by the shared rules.
@@ -255,11 +282,14 @@ describe("OnboardingWizard (task 5.1)", () => {
       expect(byText(mounted.host, validateContentPath(WRITABLE.contentRoot, "a\u0000b", "directory").error.message)).toBe(true);
       expect(nextDisabled()).toBe(true);
 
-      // A valid relative path re-enables progression.
+      // A valid relative path re-enables progression and is flagged as an
+      // unsaved change (the draft differs from the server's effective root).
       typeInto(rootInput, "src/posts");
       await flush();
       expect(nextDisabled()).toBe(false);
-      expect(rootHelp()).toBe("A path relative to the repository root.");
+      expect(rootHelp()).toBe(
+        "Unsaved change — the server is still using content/. Save to make src/posts active for this repository.",
+      );
 
       // An invalid image directory is also rejected.
       typeInto(imageInput, "../x");
@@ -270,11 +300,12 @@ describe("OnboardingWizard (task 5.1)", () => {
     }
   });
 
-  it("distinguishes proposed from active settings and never invents persistence", async () => {
+  it("distinguishes unsaved changes from the active root and blocks completion until saved", async () => {
     const client = connectedClient([WRITABLE], {
       createContent: () => Promise.resolve({ sha: "x" }),
       updateContent: () => Promise.resolve({ sha: "x" }),
       renameContent: () => Promise.resolve({ sha: "x" }),
+      saveContentRoot: () => Promise.reject(new Error("save must not happen in this test")),
     });
     const mounted = await mount(connectedElement(client));
     try {
@@ -291,22 +322,27 @@ describe("OnboardingWizard (task 5.1)", () => {
       await flush();
       expect(h2(mounted.host, "You're ready")).toBe(true);
 
-      // Honest proposed-versus-active presentation.
-      expect(byText(mounted.host, "Proposed configuration")).toBe(true);
-      expect(byText(mounted.host, "Content root (proposed)")).toBe(true);
+      // Honest unsaved-versus-active presentation: the draft is labeled
+      // unsaved, and the server's still-active root is shown separately.
+      expect(byText(mounted.host, "Site configuration")).toBe(true);
+      expect(byText(mounted.host, "src/posts (unsaved)")).toBe(true);
       expect(byText(mounted.host, "octo-tester/writable-repo")).toBe(true);
       expect(byText(mounted.host, "Octo Tester (@octo-tester)")).toBe(true);
-      // The repository's actual active content root is shown separately.
       expect(byText(mounted.host, WRITABLE.contentRoot)).toBe(true);
+      expect(byText(mounted.host, "the change above has not been saved yet")).toBe(true);
 
       // No "saved" / "complete" claim is shown.
       expect(byText(mounted.host, "setup complete")).toBe(false);
       expect(byText(mounted.host, "saved to your repository")).toBe(false);
 
+      // Completion is blocked while the change is unsaved.
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(true);
+
       // No persistence request was invented.
       expect(client.createContent).not.toHaveBeenCalled();
       expect(client.updateContent).not.toHaveBeenCalled();
       expect(client.renameContent).not.toHaveBeenCalled();
+      expect(client.saveContentRoot).not.toHaveBeenCalled();
     } finally {
       mounted.unmount();
     }
@@ -622,8 +658,8 @@ describe("OnboardingWizard (task 5.2 — returning user and repository-scoped co
       await flush();
 
       // The skip is offered for the configured readable selection.
-      expect(byText(mounted.host, "This repository already has a content root of")).toBe(true);
-      expect(byText(mounted.host, "confirmed on the server.")).toBe(true);
+      expect(byText(mounted.host, "The server's active content root for this repository is")).toBe(true);
+      expect(byText(mounted.host, "its saved override or the built-in default.")).toBe(true);
       const skip = button(mounted.host, "Continue to the dashboard");
       expect(skip).toBeDefined();
       expect(skip!.disabled).toBe(false);
@@ -672,7 +708,7 @@ describe("OnboardingWizard (task 5.2 — returning user and repository-scoped co
       selectRadio(mounted.host, "octo-tester/unconfigured-repo");
       await flush();
       expect(button(mounted.host, "Continue to the dashboard")).toBeUndefined();
-      expect(byText(mounted.host, "confirmed on the server.")).toBe(false);
+      expect(byText(mounted.host, "The server's active content root for this repository is")).toBe(false);
 
       // The normal setup flow continues with an empty proposed root.
       expect(button(mounted.host, "Next")?.disabled).toBe(false);
@@ -706,7 +742,7 @@ describe("OnboardingWizard (task 5.2 — returning user and repository-scoped co
       selectRadio(mounted.host, "octo-tester/locked-repo");
       await flush();
       expect(button(mounted.host, "Continue to the dashboard")).toBeUndefined();
-      expect(byText(mounted.host, "confirmed on the server.")).toBe(false);
+      expect(byText(mounted.host, "The server's active content root for this repository is")).toBe(false);
     } finally {
       mounted.unmount();
     }
@@ -746,7 +782,7 @@ describe("OnboardingWizard (task 5.2 — returning user and repository-scoped co
       // A's "custom/" draft.
       const rootB = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
       expect(rootB.value).toBe(READONLY.contentRoot);
-      expect(byText(mounted.host, "This is the repository's current content root on the server.")).toBe(true);
+      expect(byText(mounted.host, "Saved on the server: docs.")).toBe(true);
       expect(rootB.value).not.toBe("custom/");
 
       // Returning to A restores A's own draft.
@@ -848,15 +884,12 @@ describe("OnboardingWizard (task 5.3 — completion and dashboard handoff)", () 
       await flush();
       await reachSummary(mounted);
 
-      // The honest placeholder summary: proposed settings are
-      // distinguished from the server-confirmed active root, and the note
-      // states that nothing is persisted because no persistence endpoint
-      // exists (the conditional endpoint-dependent happy path is not
-      // claimed).
-      expect(byText(mounted.host, "Proposed configuration")).toBe(true);
-      expect(byText(mounted.host, "Content root (proposed)")).toBe(true);
+      // The honest summary: the server-saved root is labeled with its
+      // provenance, and the note covers the proposed-only image directory.
+      expect(byText(mounted.host, "Site configuration")).toBe(true);
+      expect(byText(mounted.host, "content/ (saved on the server)")).toBe(true);
       expect(byText(mounted.host, WRITABLE.contentRoot)).toBe(true);
-      expect(byText(mounted.host, "no site-configuration persistence endpoint exists yet")).toBe(true);
+      expect(byText(mounted.host, "is not persisted in this version")).toBe(true);
       expect(byText(mounted.host, "saved to your repository")).toBe(false);
       expect(byText(mounted.host, "setup complete")).toBe(false);
 
@@ -1229,6 +1262,596 @@ describe("OnboardingWizard (task 5.3 — corrected completion prerequisite)", ()
       complete!.click();
       await flush();
       expect(onComplete).toHaveBeenCalledTimes(1);
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+describe("OnboardingWizard (content root setting — persisted)", () => {
+  function elementWithCompletion(
+    client: ApiClient,
+    close: () => void,
+    skipToDashboard: () => void,
+    onComplete: () => void,
+  ): ReactElement {
+    return (
+      <RepositoryProvider client={client} active={true} preview={false} onDisconnected={noop}>
+        <OnboardingWizard
+          client={client}
+          connection={{ status: "connected", session: CONNECTED_SESSION }}
+          onClose={close}
+          onSkipToDashboard={skipToDashboard}
+          onComplete={onComplete}
+        />
+      </RepositoryProvider>
+    );
+  }
+
+  const savedSetting = (contentRoot: string): ContentRootSetting => ({
+    contentRoot,
+    source: "saved",
+  });
+
+  it("saves a changed content root and claims success only after the server confirms", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([WRITABLE], {
+      saveContentRoot: (owner, repo, root) => Promise.resolve(savedSetting(root)),
+    });
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      const rootHelp = () =>
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent ?? "";
+
+      // Pre-filled with the server's effective root; not dirty, so no save.
+      expect(rootInput.value).toBe(WRITABLE.contentRoot);
+      expect(rootHelp()).toBe("Saved on the server: content/.");
+      expect(button(mounted.host, "Save content root")).toBeUndefined();
+
+      // An edit is flagged as an unsaved change and offers the save.
+      typeInto(rootInput, "Articles");
+      await flush();
+      expect(rootHelp()).toBe(
+        "Unsaved change — the server is still using content/. Save to make Articles active for this repository.",
+      );
+      expect(button(mounted.host, "Save content root")?.disabled).toBe(false);
+
+      // Save: the request carries the session CSRF token, and success is
+      // shown only after the server confirms the persisted value.
+      button(mounted.host, "Save content root")!.click();
+      await flush();
+      expect(client.saveContentRoot).toHaveBeenCalledTimes(1);
+      expect(client.saveContentRoot).toHaveBeenCalledWith(
+        "octo-tester",
+        "writable-repo",
+        "Articles",
+        "csrf-1",
+      );
+      expect(rootInput.value).toBe("Articles");
+      expect(rootHelp()).toBe("Saved on the server: Articles.");
+      expect(button(mounted.host, "Save content root")).toBeUndefined();
+      expect(byText(mounted.host, "Something went wrong")).toBe(false);
+
+      // The summary presents the saved state and offers completion.
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "You're ready")).toBe(true);
+      expect(byText(mounted.host, "Articles (saved on the server)")).toBe(true);
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("preserves the typed draft and offers a retry when the save fails", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    let saveCalls = 0;
+    const client = connectedClient([WRITABLE], {
+      saveContentRoot: (owner, repo, root) => {
+        saveCalls += 1;
+        if (saveCalls === 1) {
+          return Promise.reject(new ApiError(errorDetail("GITHUB_UNAVAILABLE")));
+        }
+        return Promise.resolve(savedSetting(root));
+      },
+    });
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      const rootHelp = () =>
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent ?? "";
+      typeInto(rootInput, "Articles");
+      await flush();
+      button(mounted.host, "Save content root")!.click();
+      await flush();
+
+      // The failed save: the shared error contract is offered, the draft
+      // input is preserved exactly as typed, and the change is still
+      // unsaved (the save control stays offered).
+      expect(client.saveContentRoot).toHaveBeenCalledTimes(1);
+      expect(byText(mounted.host, "GitHub is unreachable — check your connection and retry.")).toBe(true);
+      expect(rootInput.value).toBe("Articles");
+      expect(rootHelp()).toBe(
+        "Unsaved change — the server is still using content/. Save to make Articles active for this repository.",
+      );
+      expect(button(mounted.host, "Save content root")).toBeDefined();
+
+      // The recovery control retries the exact failed operation.
+      button(mounted.host, "Retry")!.click();
+      await flush();
+      expect(client.saveContentRoot).toHaveBeenCalledTimes(2);
+      expect(rootInput.value).toBe("Articles");
+      expect(rootHelp()).toBe("Saved on the server: Articles.");
+      expect(button(mounted.host, "Save content root")).toBeUndefined();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("keeps the draft and offers no retry for a non-retryable rejection", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([WRITABLE], {
+      saveContentRoot: () =>
+        Promise.reject(new ApiError(errorDetail("PATH_INVALID"))),
+    });
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      typeInto(rootInput, "Articles");
+      await flush();
+      button(mounted.host, "Save content root")!.click();
+      await flush();
+
+      expect(byText(mounted.host, "Something went wrong. Please go back and try again.")).toBe(true);
+      expect(button(mounted.host, "Retry")).toBeUndefined();
+      expect(rootInput.value).toBe("Articles");
+      expect(button(mounted.host, "Save content root")).toBeDefined();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("blocks completion at the summary while dirty and unblocks after saving there", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([WRITABLE], {
+      saveContentRoot: (owner, repo, root) => Promise.resolve(savedSetting(root)),
+    });
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      typeInto(rootInput, "Articles");
+      await flush();
+      // Site → summary is allowed with a dirty draft (the user can save
+      // from the summary); completion is what is blocked.
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "You're ready")).toBe(true);
+      expect(byText(mounted.host, "Articles (unsaved)")).toBe(true);
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(true);
+      expect(
+        byText(
+          mounted.host,
+          "Save the content root above before opening the dashboard, so the site uses the root you chose.",
+        ),
+      ).toBe(true);
+
+      // Saving from the summary makes the server's active root match the
+      // chosen root, and completion is offered.
+      button(mounted.host, "Save content root")!.click();
+      await flush();
+      expect(client.saveContentRoot).toHaveBeenCalledTimes(1);
+      expect(byText(mounted.host, "Articles (saved on the server)")).toBe(true);
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(false);
+      button(mounted.host, "Open the dashboard")!.click();
+      await flush();
+      expect(onComplete).toHaveBeenCalledTimes(1);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("offers no save for a read-only repository and explains why completion is blocked", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([READONLY]);
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/read-only-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      expect(rootInput.value).toBe(READONLY.contentRoot);
+      typeInto(rootInput, "custom");
+      await flush();
+      // No write access: no save control on the Configure step.
+      expect(button(mounted.host, "Save content root")).toBeUndefined();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "You're ready")).toBe(true);
+      expect(button(mounted.host, "Save content root")).toBeUndefined();
+      expect(byText(mounted.host, "You don't have write access to this repository")).toBe(true);
+      expect(button(mounted.host, "Open the dashboard")?.disabled).toBe(true);
+      expect(onComplete).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("shows the built-in default provenance for a repository without an override", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const DEFAULTED: Repository = {
+      owner: "octo-tester",
+      name: "defaulted-repo",
+      contentRoot: "src/posts",
+      canRead: true,
+      canWrite: true,
+      private: false,
+    };
+    const client = connectedClient([DEFAULTED]);
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/defaulted-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      expect(rootInput.value).toBe("src/posts");
+      expect(
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent,
+      ).toBe("The server is using the built-in default (src/posts) for this repository.");
+      // No override saved: no save control while the draft matches.
+      expect(button(mounted.host, "Save content root")).toBeUndefined();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(byText(mounted.host, "src/posts (server default)")).toBe(true);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("keeps the input usable when the setting read fails (provenance unknown)", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const client = connectedClient([WRITABLE], {
+      getContentRoot: () => Promise.reject(new ApiError(errorDetail("INTERNAL_ERROR"))),
+    });
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      expect(rootInput.value).toBe(WRITABLE.contentRoot);
+      expect(
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent,
+      ).toBe("The server is using content/ for this repository.");
+      expect(byText(mounted.host, "We could not confirm whether this value was saved by you:")).toBe(true);
+      // Not dirty and valid: progression is unaffected by the failed read.
+      expect(button(mounted.host, "Next")?.disabled).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("re-issues a canceled settings read when returning to the site step (the read is retryable)", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const calls: Array<[string, string]> = [];
+    let held: (setting: ContentRootSetting) => void = () => undefined;
+    const client = connectedClient([WRITABLE], {
+      getContentRoot: (owner: string, repo: string) => {
+        calls.push([owner, repo]);
+        // The first read for the repository is held; a re-issued read
+        // resolves, so a torn-down read can never wedge the step.
+        if (calls.length === 1) {
+          return new Promise<ContentRootSetting>((resolve) => {
+            held = resolve;
+          });
+        }
+        return Promise.resolve(savedSetting("Articles"));
+      },
+    });
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      // The read is in flight: the input is pre-filled from the list stamp
+      // and the provenance line is not yet confirmed.
+      expect(calls).toEqual([["octo-tester", "writable-repo"]]);
+      expect(
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent,
+      ).toBe("The server is using content/ for this repository.");
+
+      // Leaving the step tears the read down (the effect cleanup marks it
+      // canceled and clears the in-flight marker).
+      button(mounted.host, "Back")!.click();
+      await flush();
+      expect(mounted.host.querySelector("h2")?.textContent).toBe("Choose a repository");
+
+      // Returning re-issues the read — the pre-fix behavior skipped the
+      // read forever because the torn-down call still held the in-flight
+      // marker, leaving the step without its saved-settings provenance.
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(calls).toEqual([
+        ["octo-tester", "writable-repo"],
+        ["octo-tester", "writable-repo"],
+      ]);
+      expect(
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent,
+      ).toBe("Saved on the server: Articles.");
+
+      // The held first read is discarded even if it settles later.
+      held({ contentRoot: "Stale", source: "saved", revision: 9 });
+      await flush();
+      expect(
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent,
+      ).toBe("Saved on the server: Articles.");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("re-issues a canceled settings read when switching away and back to the repository", async () => {
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    const WRITABLE_B: Repository = {
+      owner: "octo-tester",
+      name: "second-repo",
+      contentRoot: "src/posts",
+      canRead: true,
+      canWrite: true,
+      private: false,
+    };
+    const calls: Array<[string, string]> = [];
+    let heldA: (setting: ContentRootSetting) => void = () => undefined;
+    const client = connectedClient([WRITABLE, WRITABLE_B], {
+      getContentRoot: (owner: string, repo: string) => {
+        calls.push([owner, repo]);
+        // Only the first read for the writable repository is held.
+        if (
+          repo === "writable-repo" &&
+          calls.filter(([, r]) => r === "writable-repo").length === 1
+        ) {
+          return new Promise<ContentRootSetting>((resolve) => {
+            heldA = resolve;
+          });
+        }
+        return Promise.resolve(
+          repo === "writable-repo"
+            ? savedSetting("Articles")
+            : { contentRoot: "src/posts", source: "default", revision: 0 },
+        );
+      },
+    });
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      // First visit: the read for the writable repository is held.
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      // Switch to the other repository: the held read is torn down and a
+      // fresh read for the new repository resolves with its default.
+      button(mounted.host, "Back")!.click();
+      await flush();
+      selectRadio(mounted.host, "octo-tester/second-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent,
+      ).toBe("The server is using the built-in default (src/posts) for this repository.");
+      // Return to the original repository: its read must be re-issued, not
+      // skipped behind the torn-down in-flight marker.
+      button(mounted.host, "Back")!.click();
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(calls).toEqual([
+        ["octo-tester", "writable-repo"],
+        ["octo-tester", "second-repo"],
+        ["octo-tester", "writable-repo"],
+      ]);
+      heldA(savedSetting("Articles"));
+      await flush();
+      expect(
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent,
+      ).toBe("Saved on the server: Articles.");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a held save that resolves after newer text is typed preserves the newer text (no draft clobber)", async () => {
+    // Regression for the held-save clobber: the user issues a save, then
+    // types newer text while the save is still in flight. When the held
+    // response resolves, the server's confirmed value updates the
+    // provenance (the saved-settings line) but must NOT reset the draft to
+    // the stale value — the user's newer text is preserved and the change
+    // is dirty again.
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    let heldResolve: (setting: ContentRootSetting) => void = () => undefined;
+    const client = connectedClient([WRITABLE], {
+      saveContentRoot: (_owner, _repo, root) =>
+        new Promise<ContentRootSetting>((resolve) => {
+          heldResolve = () => resolve(savedSetting(root));
+        }),
+    });
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+
+      const rootInput = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      const rootHelp = () =>
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent ?? "";
+
+      // Edit the content root and issue the save (held pending).
+      typeInto(rootInput, "Articles");
+      await flush();
+      button(mounted.host, "Save content root")!.click();
+      await flush();
+      expect(client.saveContentRoot).toHaveBeenCalledTimes(1);
+      expect(client.saveContentRoot).toHaveBeenCalledWith(
+        "octo-tester",
+        "writable-repo",
+        "Articles",
+        "csrf-1",
+      );
+
+      // While the save is still in flight, type newer text.
+      typeInto(rootInput, "src/blog");
+      await flush();
+      expect(rootInput.value).toBe("src/blog");
+
+      // Resolve the held save (it confirms the stale "Articles" value).
+      heldResolve({ contentRoot: "Articles", source: "saved" });
+      await flush();
+
+      // The server state is updated (the saved value is now the
+      // server-confirmed root), but the draft is NOT reset to the stale
+      // value — the user's newer "src/blog" text is preserved and the
+      // change is dirty again (the save is offered again).
+      expect(rootInput.value).toBe("src/blog");
+      expect(rootHelp()).toBe(
+        "Unsaved change — the server is still using Articles. Save to make src/blog active for this repository.",
+      );
+      expect(button(mounted.host, "Save content root")).toBeDefined();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a pending save settles in the original repository when the selection switches away (no cross-repo bleed)", async () => {
+    // Regression for the cross-repository bleed: the user issues a save for
+    // repo A, then switches to repo B while the save is still in flight.
+    // When the held response resolves, it updates repo A's server state and
+    // draft — never repo B's. Repo B's draft is untouched by repo A's late
+    // save, and returning to repo A shows the settled value.
+    const close = vi.fn();
+    const skipToDashboard = vi.fn();
+    const onComplete = vi.fn();
+    let heldResolve: (setting: ContentRootSetting) => void = () => undefined;
+    const client = connectedClient([WRITABLE, READONLY], {
+      saveContentRoot: (_owner, _repo, root) =>
+        new Promise<ContentRootSetting>((resolve) => {
+          heldResolve = () => resolve(savedSetting(root));
+        }),
+    });
+    const mounted = await mount(elementWithCompletion(client, close, skipToDashboard, onComplete));
+    try {
+      await flush();
+      // Repo A: edit and issue the save (held pending).
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      const rootA = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      typeInto(rootA, "Articles");
+      await flush();
+      button(mounted.host, "Save content root")!.click();
+      await flush();
+      expect(client.saveContentRoot).toHaveBeenCalledTimes(1);
+      expect(client.saveContentRoot).toHaveBeenCalledWith(
+        "octo-tester",
+        "writable-repo",
+        "Articles",
+        "csrf-1",
+      );
+
+      // Switch to repo B while the save is still in flight.
+      button(mounted.host, "Back")!.click();
+      await flush();
+      selectRadio(mounted.host, "octo-tester/read-only-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      expect(h2(mounted.host, "Configure the publishing site")).toBe(true);
+      // Repo B's draft is its own server-confirmed root, untouched by
+      // repo A's pending save.
+      const rootB = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      expect(rootB.value).toBe(READONLY.contentRoot);
+
+      // Resolve repo A's held save. It settles in repo A, not repo B.
+      heldResolve({ contentRoot: "Articles", source: "saved" });
+      await flush();
+
+      // Repo B's draft is still its own server-confirmed root — repo A's
+      // late save did not bleed into it.
+      expect(rootB.value).toBe(READONLY.contentRoot);
+      expect(rootB.value).not.toBe("Articles");
+
+      // Return to repo A: its draft is now the saved "Articles" value
+      // (the held save settled in repo A).
+      button(mounted.host, "Back")!.click();
+      await flush();
+      selectRadio(mounted.host, "octo-tester/writable-repo");
+      await flush();
+      button(mounted.host, "Next")!.click();
+      await flush();
+      const rootA2 = mounted.host.querySelector<HTMLInputElement>("#onboarding-content-root")!;
+      expect(rootA2.value).toBe("Articles");
+      expect(
+        mounted.host.querySelector("#onboarding-content-root-help")?.textContent,
+      ).toBe("Saved on the server: Articles.");
     } finally {
       mounted.unmount();
     }

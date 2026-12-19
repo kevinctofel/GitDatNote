@@ -327,6 +327,22 @@ interface RenameResult {
   code: string | undefined;
 }
 
+// The app's client always sends the observed content-root configuration
+// revision (0 for a repository with no saved override — the built-in
+// default). The rename helper emulates the client, so it stamps the field
+// into object payloads that do not already carry it; non-object payloads
+// are passed through untouched so malformed-body tests keep exercising
+// the handler's own validation.
+function withContentRootRevision(body: unknown): unknown {
+  if (body !== null && typeof body === 'object' && !Array.isArray(body)) {
+    const obj = body as Record<string, unknown>;
+    if (!('contentRootRevision' in obj)) {
+      return { ...obj, contentRootRevision: 0 };
+    }
+  }
+  return body;
+}
+
 async function rename(
   h: Harness,
   repo: string,
@@ -341,7 +357,7 @@ async function rename(
   const res = await fetch(`${h.base}/api/repos/octo-tester/${repo}/content/rename`, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify(withContentRootRevision(body)),
   });
   const text = await res.text();
   let json: Record<string, unknown> = {};

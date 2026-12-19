@@ -313,6 +313,7 @@ Edited draft body.
 `,
       expectedSha: "sha-x",
       message: 'Update "Alpha: First Post"',
+      contentRootRevision: 0,
     });
     expect(sent.content).toContain("draft: true");
 
@@ -363,6 +364,7 @@ Edited draft body.
 `,
       expectedSha: "sha-x",
       message: 'Publish "Alpha: First Post"',
+      contentRootRevision: 0,
     });
     expect(sent.content).not.toContain("draft:");
 
@@ -407,6 +409,7 @@ Beta edited body.
 `,
       expectedSha: "sha-x",
       message: 'Update "Beta: Second Post"',
+      contentRootRevision: 0,
     });
     expect(sent.content).not.toContain("draft");
     await expect(statusLine(page)).toHaveText("Saved ✓");
@@ -910,6 +913,7 @@ draft: true
       path: NEW_PATH,
       content: expect.stringContaining(`date: ${dateValue}`),
       message: 'Create draft "Fresh Ideas"',
+      contentRootRevision: 0,
     });
 
     // The first save after creation uses the creation-returned SHA as

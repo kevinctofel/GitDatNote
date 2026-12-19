@@ -269,6 +269,7 @@ draft: true
       path: NEW_PATH,
       content: expectedContent,
       message: 'Create draft "Fresh Ideas"',
+      contentRootRevision: 0,
     });
     // Pin the draft semantics independently of the shared module: parse the
     // JSON body (raw quotes are escaped in it) and check the exact shape.
@@ -277,6 +278,7 @@ draft: true
       path: "fresh-ideas.md",
       content: expectedContent,
       message: 'Create draft "Fresh Ideas"',
+      contentRootRevision: 0,
     });
     expect(sent.content).toContain("draft: true");
     expect(sent.content).toContain('title: "Fresh Ideas"');

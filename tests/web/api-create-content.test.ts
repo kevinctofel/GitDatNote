@@ -82,12 +82,15 @@ describe("ApiClient.createContent (task 3.3)", () => {
     expect(headers["X-CSRF-Token"]).toBe(CSRF_TOKEN);
     expect(headers["Content-Type"]).toBe("application/json");
 
-    // Exact body shape: path, content, message — and the token never in the body.
+    // Exact body shape: path, content, message, and the stale-write guard
+    // token (the content-root revision the client observed; 0 for the
+    // built-in default) — and the token never in the body.
     const body = JSON.parse(String(init?.body));
     expect(body).toEqual({
       path: "2026/hello-world.md",
       content,
       message: 'Create draft "Hello World"',
+      contentRootRevision: 0,
     });
     expect(JSON.stringify(body)).not.toContain(CSRF_TOKEN);
   });
@@ -101,7 +104,20 @@ describe("ApiClient.createContent (task 3.3)", () => {
     await client.createContent("octo", "blog", "a.md", "x", CSRF_TOKEN);
 
     const body = JSON.parse(String(captured[0].init?.body));
-    expect(body).toEqual({ path: "a.md", content: "x" });
+    expect(body).toEqual({ path: "a.md", content: "x", contentRootRevision: 0 });
+    expect(body).not.toHaveProperty("message");
+  });
+
+  it("forwards an observed content-root revision in the write body", async () => {
+    const { fetchImpl, captured } = fakeFetch(() =>
+      jsonResponse(201, { path: "a.md", sha: "s1" }),
+    );
+    const client = new ApiClient(fetchImpl);
+
+    await client.createContent("octo", "blog", "a.md", "x", CSRF_TOKEN, undefined, 2);
+
+    const body = JSON.parse(String(captured[0].init?.body));
+    expect(body).toEqual({ path: "a.md", content: "x", contentRootRevision: 2 });
     expect(body).not.toHaveProperty("message");
   });
 

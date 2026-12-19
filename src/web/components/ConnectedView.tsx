@@ -173,6 +173,16 @@ export function ConnectedView({
                   </li>
                   <li>Visibility: {selected.private ? "private" : "public"}</li>
                 </ul>
+                {/* The site setup stays reachable for an already-selected
+                    (saved) repository: the wizard shows the server's saved
+                    content root and offers a guarded edit. */}
+                {onOpenSetup && (
+                  <p className="connect-setup-hint">
+                    <button type="button" onClick={onOpenSetup}>
+                      Set up your site
+                    </button>
+                  </p>
+                )}
                 {preview ? (
                   <MarkdownPreview markdown={getPreviewMarkdown()} />
                 ) : (

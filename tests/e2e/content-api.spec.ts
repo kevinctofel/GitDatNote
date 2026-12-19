@@ -573,7 +573,7 @@ test.describe("content API over real HTTP (task 5.2)", () => {
     const content = "# New note\n";
     const res = await ctx.post(contentUrl(REPO_WRITE, ""), {
       headers: writeHeaders(s, true),
-      data: JSON.stringify({ path: "2026/new-note.md", content, message: "Add a new note" }),
+      data: JSON.stringify({ path: "2026/new-note.md", content, message: "Add a new note", contentRootRevision: 0 }),
     });
     expect(res.status()).toBe(201);
     const body = (await res.json()) as { path: string; sha: string };
@@ -604,6 +604,7 @@ test.describe("content API over real HTTP (task 5.2)", () => {
         content: next,
         expectedSha: current,
         message: "Update the note",
+        contentRootRevision: 0,
       }),
     });
     expect(res.status()).toBe(200);
@@ -622,7 +623,7 @@ test.describe("content API over real HTTP (task 5.2)", () => {
     const advance = "Newer version of the note\n";
     const ok = await ctx.put(contentUrl(REPO_WRITE, ""), {
       headers: writeHeaders(s, true),
-      data: JSON.stringify({ path: NOTE_PATH, content: advance, expectedSha: stale }),
+      data: JSON.stringify({ path: NOTE_PATH, content: advance, expectedSha: stale, contentRootRevision: 0 }),
     });
     expect(ok.status()).toBe(200);
     const currentSha = (await ok.json()) as { sha: string };
@@ -631,7 +632,7 @@ test.describe("content API over real HTTP (task 5.2)", () => {
     const writesBefore = writeCalls.length;
     const res = await ctx.put(contentUrl(REPO_WRITE, ""), {
       headers: writeHeaders(s, true),
-      data: JSON.stringify({ path: NOTE_PATH, content: "Attempted overwrite\n", expectedSha: stale }),
+      data: JSON.stringify({ path: NOTE_PATH, content: "Attempted overwrite\n", expectedSha: stale, contentRootRevision: 0 }),
     });
     expect(res.status()).toBe(409);
     const body = await res.json();
@@ -706,7 +707,7 @@ test.describe("content API over real HTTP (task 5.2)", () => {
 
     const ok = await ctx.post(contentUrl(REPO_WRITE, ""), {
       headers: writeHeaders(s, true),
-      data: JSON.stringify({ path: "2026/still-valid.md", content: "# Still valid\n" }),
+      data: JSON.stringify({ path: "2026/still-valid.md", content: "# Still valid\n", contentRootRevision: 0 }),
     });
     expect(ok.status()).toBe(201);
   });
@@ -755,7 +756,7 @@ test.describe("content API over real HTTP (task 5.2)", () => {
 
     const create = await ctx.post(contentUrl(REPO_WRITE, ""), {
       headers: writeHeaders(s, true),
-      data: JSON.stringify({ path: "2026/leak-check.md", content: "# leak check\n" }),
+      data: JSON.stringify({ path: "2026/leak-check.md", content: "# leak check\n", contentRootRevision: 0 }),
     });
     expect(create.status()).toBe(201);
     bodies.push(await create.text());
@@ -772,3 +773,607 @@ test.describe("content API over real HTTP (task 5.2)", () => {
     }
   });
 });
+
+
+/* ================================================================== */
+/* Task 5.x — per-repository content root over real HTTP              */
+/* ================================================================== */
+/*
+ * This block is fully self-contained: it runs its own `createApp`
+ * instance on a dedicated SQLite file (separate from the shared
+ * `server` / `dir` above) with its own content client and its own
+ * `APIRequestContext`, so it exercises the per-repository content root
+ * end-to-end:
+ *
+ *   - saving a root (`PUT /settings/content-root`) persists to the real
+ *     SQLite file;
+ *   - every article operation (list, read, create, update/publish,
+ *     rename) resolves its write destination on the server side to the
+ *     saved directory — the browser never chooses the destination;
+ *   - closing the app and re-opening the same SQLite file leaves the
+ *     saved root in force (durable state, not in-memory);
+ *   - a second repository with no saved override keeps using the
+ *     built-in default root.
+ *
+ * The dedicated content client extends the Contents-API mock with the git
+ * data API the real rename path drives (getRef / getCommit / createTree /
+ * createCommit / updateRef) plus `repos.get` for the default branch, and
+ * records every upstream call so the tests can assert the exact repository
+ * path each operation targeted.
+ */
+
+const REPO_WIKI = "wiki"; // second writable repository, no saved root
+const REPO_WIKI_FIXTURE = {
+  owner: { login: OWNER },
+  name: REPO_WIKI,
+  private: false,
+  permissions: { admin: true, push: true, pull: true },
+};
+
+const ARTICLES = "Articles"; // the content root saved for REPO_WRITE
+
+const ALPHA_REL = "2026/alpha.md";
+const ALPHA_CONTENT = "# Alpha\nFirst article under the Articles root.\n";
+const BETA_REL = "2026/beta.md";
+const BETA_CONTENT = "# Beta\nSecond article under the Articles root.\n";
+const GAMMA_REL = "2026/gamma.md";
+const GAMMA_CONTENT = "# Gamma\nCreated through the content API.\n";
+const RENAMED_REL = "2026/renamed.md";
+const WIKI_PAGE_REL = "2026/wikipage.md";
+const WIKI_PAGE_CONTENT = "# Wiki page\nLives in the default src/posts root.\n";
+
+/** Deterministic git object ids (valid 40-hex commit / tree shas). */
+const HEAD_COMMIT = "a".repeat(40);
+const HEAD_TREE = "b".repeat(40);
+const NEXT_TREE = "c".repeat(40);
+const NEXT_COMMIT = "d".repeat(40);
+
+/**
+ * The mocked GitHub transport for this block: the same repositories as the
+ * shared fixture plus the second writable repository (REPO_WIKI), so the
+ * session authorizes both.
+ */
+const fetchImplWithWiki = (input: string): Promise<Response> => {
+  const url = new URL(input);
+  const ghJson = (status: number, body: unknown): Response =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  if (url.pathname === "/login/oauth/access_token") {
+    return Promise.resolve(ghJson(200, TOKEN_RESPONSE));
+  }
+  if (url.pathname === "/user") {
+    return Promise.resolve(ghJson(200, PROFILE));
+  }
+  if (url.pathname === "/user/installations") {
+    return Promise.resolve(
+      ghJson(200, { total_count: 1, installations: [INSTALLATION_FULL] }),
+    );
+  }
+  if (
+    url.pathname.startsWith("/user/installations/") &&
+    url.pathname.endsWith("/repositories")
+  ) {
+    return Promise.resolve(
+      ghJson(200, {
+        total_count: 3,
+        repositories: [REPO_WRITE_FIXTURE, REPO_WIKI_FIXTURE, REPO_READ_FIXTURE],
+      }),
+    );
+  }
+  return Promise.resolve(ghJson(404, { message: "Not Found" }));
+};
+
+interface CrReadCall {
+  owner: string;
+  repo: string;
+  path: string;
+  ref?: string;
+}
+interface CrWriteCall {
+  owner: string;
+  repo: string;
+  path: string;
+  contentBase64: string;
+  sha?: string;
+}
+interface CrGitTreeCall {
+  owner: string;
+  repo: string;
+  base_tree?: string;
+  tree: Array<{ path: string; sha: string | null }>;
+}
+interface CrGitRefCall {
+  owner: string;
+  repo: string;
+  ref: string;
+  sha: string;
+  force: boolean;
+}
+
+/**
+ * A fresh content client with its own in-memory repository state plus the
+ * git data API the rename adapter drives. Every upstream call is recorded
+ * so the tests can assert the exact repository path each operation targeted
+ * (the server-resolved destination, never a browser choice).
+ */
+function buildContentRootClientFactory() {
+  const store = new Map<string, Node>();
+  const readCalls: CrReadCall[] = [];
+  const writeCalls: CrWriteCall[] = [];
+  const gitTreeCalls: CrGitTreeCall[] = [];
+  const gitRefCalls: CrGitRefCall[] = [];
+
+  const k = (repo: string, p: string): string => key(OWNER, repo, p);
+
+  function seed(): void {
+    store.clear();
+    readCalls.length = 0;
+    writeCalls.length = 0;
+    gitTreeCalls.length = 0;
+    gitRefCalls.length = 0;
+    // REPO_WRITE: the saved content root (Articles/) and the built-in
+    // default (src/posts/) both exist; the override takes precedence once
+    // it is saved.
+    store.set(k(REPO_WRITE, ARTICLES), { type: "dir" });
+    store.set(k(REPO_WRITE, `${ARTICLES}/2026`), { type: "dir" });
+    store.set(k(REPO_WRITE, `${ARTICLES}/${ALPHA_REL}`), {
+      type: "file",
+      content: ALPHA_CONTENT,
+      sha: blobSha(ALPHA_CONTENT),
+    });
+    store.set(k(REPO_WRITE, `${ARTICLES}/${BETA_REL}`), {
+      type: "file",
+      content: BETA_CONTENT,
+      sha: blobSha(BETA_CONTENT),
+    });
+    store.set(k(REPO_WRITE, ROOT), { type: "dir" });
+    store.set(k(REPO_WRITE, `${ROOT}/2026`), { type: "dir" });
+    // REPO_WIKI: no saved root -> the built-in default src/posts/.
+    store.set(k(REPO_WIKI, ROOT), { type: "dir" });
+    store.set(k(REPO_WIKI, `${ROOT}/2026`), { type: "dir" });
+    store.set(k(REPO_WIKI, `${ROOT}/${WIKI_PAGE_REL}`), {
+      type: "file",
+      content: WIKI_PAGE_CONTENT,
+      sha: blobSha(WIKI_PAGE_CONTENT),
+    });
+  }
+  seed();
+
+  const listChildren = (
+    fullPath: string,
+    owner: string,
+    repo: string,
+  ): Record<string, unknown>[] => {
+    const prefix = `${fullPath}/`;
+    const children: Record<string, unknown>[] = [];
+    for (const [sk, node] of store) {
+      const repoPrefix = `${owner}/${repo}:`;
+      if (!sk.startsWith(repoPrefix)) continue;
+      const path = sk.slice(repoPrefix.length);
+      if (!path.startsWith(prefix)) continue;
+      const rest = path.slice(prefix.length);
+      if (rest === "" || rest.includes("/")) continue;
+      children.push({
+        name: rest,
+        type: node.type,
+        sha: node.type === "file" ? node.sha : "e".repeat(40),
+        size:
+          node.type === "file"
+            ? Buffer.from(node.content, "utf8").length
+            : 0,
+      });
+    }
+    children.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    return children;
+  };
+
+  const factory = (accessToken: string): ContentClient => {
+    void accessToken;
+    return {
+      rest: {
+        repos: {
+          async getContent(params: {
+            readonly owner: string;
+            readonly repo: string;
+            readonly path: string;
+            readonly ref?: string;
+          }): Promise<{ data: unknown }> {
+            readCalls.push({
+              owner: params.owner,
+              repo: params.repo,
+              path: params.path,
+              ref: params.ref,
+            });
+            const node = store.get(key(params.owner, params.repo, params.path));
+            if (node === undefined) throw httpError(404);
+            if (node.type === "dir") {
+              return { data: listChildren(params.path, params.owner, params.repo) };
+            }
+            return { data: filePayload(node) };
+          },
+          async createOrUpdateFileContents(params: {
+            readonly owner: string;
+            readonly repo: string;
+            readonly path: string;
+            readonly message: string;
+            readonly content: string;
+            readonly sha?: string;
+          }): Promise<{ data: unknown }> {
+            writeCalls.push({
+              owner: params.owner,
+              repo: params.repo,
+              path: params.path,
+              contentBase64: params.content,
+              sha: params.sha,
+            });
+            const wk = key(params.owner, params.repo, params.path);
+            const text = Buffer.from(params.content, "base64").toString("utf8");
+            const existing = store.get(wk);
+            if (params.sha === undefined) {
+              // Create: must not clobber an existing entry.
+              if (existing !== undefined) throw httpError(409);
+              const node: FileNode = { type: "file", content: text, sha: blobSha(text) };
+              store.set(wk, node);
+              return { data: { content: { sha: node.sha } } };
+            }
+            // SHA-protected update: reject a stale expected SHA (409).
+            if (
+              existing === undefined ||
+              existing.type !== "file" ||
+              existing.sha !== params.sha
+            ) {
+              throw httpError(409);
+            }
+            const node: FileNode = { type: "file", content: text, sha: blobSha(text) };
+            store.set(wk, node);
+            return { data: { content: { sha: node.sha } } };
+          },
+          async get(): Promise<{ data: unknown }> {
+            return { data: { default_branch: "main" } };
+          },
+        },
+        git: {
+          async getRef(): Promise<{ data: unknown }> {
+            return { data: { object: { sha: HEAD_COMMIT } } };
+          },
+          async getCommit(): Promise<{ data: unknown }> {
+            return { data: { tree: { sha: HEAD_TREE } } };
+          },
+          async createTree(params: {
+            readonly owner: string;
+            readonly repo: string;
+            readonly base_tree: string;
+            readonly tree: Array<{
+              readonly path?: string;
+              readonly mode?: "100644" | "100755" | "040000" | "160000" | "120000";
+              readonly type?: "tree" | "blob" | "commit";
+              readonly sha?: string | null;
+              readonly content?: string;
+            }>;
+          }): Promise<{ data: unknown }> {
+            gitTreeCalls.push({
+              owner: params.owner,
+              repo: params.repo,
+              base_tree: params.base_tree,
+              tree: params.tree.map((entry) => ({
+                path: entry.path ?? "",
+                sha: entry.sha ?? null,
+              })),
+            });
+            return { data: { sha: NEXT_TREE } };
+          },
+          async createCommit(): Promise<{ data: unknown }> {
+            return { data: { sha: NEXT_COMMIT } };
+          },
+          async updateRef(params: {
+            readonly owner: string;
+            readonly repo: string;
+            readonly ref: string;
+            readonly sha: string;
+            readonly force: boolean;
+          }): Promise<{ data: unknown }> {
+            gitRefCalls.push({
+              owner: params.owner,
+              repo: params.repo,
+              ref: params.ref,
+              sha: params.sha,
+              force: params.force,
+            });
+            return { data: {} };
+          },
+        },
+      },
+    };
+  };
+
+  return { factory, seed, readCalls, writeCalls, gitTreeCalls, gitRefCalls };
+}
+
+/**
+ * The established three-step sign-in, but against an explicit request
+ * context (the module-level `signIn` is hardwired to the shared `ctx`).
+ */
+async function signInLocal(
+  ctxLocal: APIRequestContext,
+): Promise<SigninState> {
+  const start = await ctxLocal.get("/api/auth/github/start", {
+    maxRedirects: 0,
+  });
+  expect(start.status()).toBe(302);
+  const location = start.headers()["location"] ?? "";
+  expect(location).toContain("github.com/login/oauth/authorize");
+  const pendingCookie = cookieFrom(start, "gitdatnote_pending_auth");
+  const state = new URL(location).searchParams.get("state") ?? "";
+  const cb = await ctxLocal.get(
+    `/api/auth/github/callback?code=${AUTH_CODE}&state=${encodeURIComponent(state)}`,
+    { headers: { cookie: pendingCookie }, maxRedirects: 0 },
+  );
+  expect(cb.status()).toBe(302);
+  const sessionCookie = cookieFrom(cb, "gitdatnote_session");
+  const session = await ctxLocal.get("/api/session", {
+    headers: { cookie: sessionCookie },
+  });
+  expect(session.status()).toBe(200);
+  const parsed = (await session.json()) as {
+    connected: boolean;
+    csrfToken: string;
+  };
+  expect(parsed.connected).toBe(true);
+  return { cookie: sessionCookie, csrfToken: parsed.csrfToken };
+}
+
+test.describe(
+  "content root over real HTTP: save, route, persist across a SQLite reopen",
+  () => {
+    let crDir: string | undefined;
+    let crDbPath = "";
+    let appA: Server | undefined;
+    let ctxA: APIRequestContext | undefined;
+    let appB: Server | undefined;
+    let ctxB: APIRequestContext | undefined;
+    /** The original beforeAll failure, preserved and re-thrown in afterAll. */
+    let crSetupError: unknown;
+    const cr = buildContentRootClientFactory();
+
+    const crEnvFor = (): Record<string, string | undefined> => ({
+      GITHUB_APP_CLIENT_ID: CLIENT_ID,
+      GITHUB_APP_CLIENT_SECRET: CLIENT_SECRET,
+      GITHUB_OAUTH_CALLBACK_URL: CALLBACK,
+      SESSION_ENCRYPTION_KEY: SESSION_KEY,
+      // Dedicated SQLite file: the reopen test re-opens this exact file.
+      SESSION_DB_PATH: crDbPath,
+    });
+
+    const closeApp = (
+      app: Server | undefined,
+      localCtx: APIRequestContext | undefined,
+    ): Promise<void> =>
+      Promise.resolve()
+        .then(() => (localCtx !== undefined ? localCtx.dispose() : undefined))
+        .then(() => {
+          if (app === undefined) return;
+          // Drop idle connections, then await closure. The server's 'close'
+          // handler closes the content root store, which checkpoints the WAL
+          // so the saved root is durable on disk.
+          app.closeAllConnections();
+          return new Promise<void>((resolve, reject) => {
+            app.close((err) => (err !== undefined ? reject(err) : resolve()));
+          });
+        })
+        .catch(() => {
+          /* best-effort here; afterAll performs the final cleanup */
+        });
+
+    test.beforeAll(async () => {
+      try {
+        crDir = mkdtempSync(join(tmpdir(), "gitdatnote-e2e-contentroot-"));
+        crDbPath = join(crDir, "content-root.db");
+        appA = createApp({
+          env: crEnvFor(),
+          fetchImpl: fetchImplWithWiki,
+          now: () => BASE_NOW,
+          contentClientFactory: cr.factory,
+        });
+        const portA = await listen(appA);
+        ctxA = await playwrightRequest.newContext({
+          baseURL: `http://127.0.0.1:${portA}`,
+        });
+      } catch (err) {
+        crSetupError = err;
+        throw err;
+      }
+    });
+
+    test("save the root, then list/read/create/update/publish/rename all target Articles/ (second repo keeps src/posts/)", async () => {
+      const s = await signInLocal(ctxA);
+
+      // Saving the root verifies the directory exists upstream, then
+      // persists the canonical path and returns the configuration revision.
+      const save = await ctxA.put(
+        `/api/repos/${OWNER}/${REPO_WRITE}/settings/content-root`,
+        {
+          headers: writeHeaders(s, true),
+          data: JSON.stringify({ contentRoot: ARTICLES }),
+        },
+      );
+      expect(save.status()).toBe(200);
+      const saved = (await save.json()) as {
+        contentRoot: string;
+        source: string;
+        revision: number;
+      };
+      expect(saved).toEqual({
+        contentRoot: ARTICLES,
+        source: "saved",
+        revision: 1,
+      });
+
+      // list: the root listing resolves under Articles/ — one upstream read
+      // of the Articles directory, never the default src/posts.
+      cr.seed();
+      const list = await ctxA.get(contentUrl(REPO_WRITE, ""), {
+        headers: authHeaders(s, false),
+      });
+      expect(list.status()).toBe(200);
+      expect(cr.readCalls.map((c) => c.path)).toEqual([ARTICLES]);
+      const listBody = (await list.json()) as {
+        type: string;
+        children: Array<{ name: string; type: string }>;
+      };
+      expect(listBody.type).toBe("directory");
+      expect(listBody.children.map((c) => c.name)).toEqual(["2026"]);
+
+      // read: an article under the root resolves to Articles/2026/alpha.md.
+      cr.seed();
+      const read = await ctxA.get(contentUrl(REPO_WRITE, ALPHA_REL), {
+        headers: authHeaders(s, false),
+      });
+      expect(read.status()).toBe(200);
+      expect(cr.readCalls.map((c) => c.path)).toEqual([
+        `${ARTICLES}/${ALPHA_REL}`,
+      ]);
+      const readBody = (await read.json()) as { content: string };
+      expect(readBody.content).toBe(ALPHA_CONTENT);
+
+      // create: the upstream write targets Articles/2026/gamma.md.
+      cr.seed();
+      const create = await ctxA.post(contentUrl(REPO_WRITE, ""), {
+        headers: writeHeaders(s, true),
+        data: JSON.stringify({
+          path: GAMMA_REL,
+          content: GAMMA_CONTENT,
+          message: "Add an article",
+          contentRootRevision: saved.revision,
+        }),
+      });
+      expect(create.status()).toBe(201);
+      expect(cr.writeCalls.map((w) => w.path)).toEqual([
+        `${ARTICLES}/${GAMMA_REL}`,
+      ]);
+
+      // update/publish: the upstream write targets Articles/2026/alpha.md.
+      cr.seed();
+      const update = await ctxA.put(contentUrl(REPO_WRITE, ""), {
+        headers: writeHeaders(s, true),
+        data: JSON.stringify({
+          path: ALPHA_REL,
+          content: "# Alpha v2\n",
+          expectedSha: blobSha(ALPHA_CONTENT),
+          message: "Publish the article",
+          contentRootRevision: saved.revision,
+        }),
+      });
+      expect(update.status()).toBe(200);
+      expect(cr.writeCalls.map((w) => w.path)).toEqual([
+        `${ARTICLES}/${ALPHA_REL}`,
+      ]);
+
+      // rename: the atomic git commit moves Articles/2026/alpha.md ->
+      // Articles/2026/renamed.md (add the destination at the source blob,
+      // delete the source) on the default branch.
+      cr.seed();
+      const rename = await ctxA.post(`${contentUrl(REPO_WRITE, "")}/rename`, {
+        headers: writeHeaders(s, true),
+        data: JSON.stringify({
+          fromPath: ALPHA_REL,
+          toPath: RENAMED_REL,
+          expectedSha: blobSha(ALPHA_CONTENT),
+          message: "Rename the article",
+          contentRootRevision: saved.revision,
+        }),
+      });
+      expect(rename.status()).toBe(200);
+      expect(cr.gitTreeCalls).toHaveLength(1);
+      expect(cr.gitTreeCalls[0].tree).toEqual([
+        { path: `${ARTICLES}/${RENAMED_REL}`, sha: blobSha(ALPHA_CONTENT) },
+        { path: `${ARTICLES}/${ALPHA_REL}`, sha: null },
+      ]);
+      expect(cr.gitRefCalls[0]).toMatchObject({
+        owner: OWNER,
+        repo: REPO_WRITE,
+        ref: "heads/main",
+        force: false,
+      });
+
+      // The second repository has no saved root: its listing resolves to the
+      // built-in default src/posts/, never the saved Articles/ override.
+      cr.seed();
+      const wikiList = await ctxA.get(contentUrl(REPO_WIKI, ""), {
+        headers: authHeaders(s, false),
+      });
+      expect(wikiList.status()).toBe(200);
+      expect(cr.readCalls.map((c) => c.path)).toEqual([ROOT]);
+      const wikiBody = (await wikiList.json()) as {
+        children: Array<{ name: string }>;
+      };
+      expect(wikiBody.children.map((c) => c.name)).toEqual(["2026"]);
+
+      // Close app A: its 'close' handler closes the content root store and
+      // checkpoints the WAL, so the saved root is durable on disk for the
+      // reopen test.
+      await closeApp(appA, ctxA);
+      appA = undefined;
+      ctxA = undefined;
+    });
+
+    test("re-open the SQLite database: the saved root still routes to Articles/ and the second repo still uses src/posts/", async () => {
+      // A fresh app instance over the same SQLite file — no re-save.
+      appB = createApp({
+        env: crEnvFor(),
+        fetchImpl: fetchImplWithWiki,
+        now: () => BASE_NOW,
+        contentClientFactory: cr.factory,
+      });
+      const portB = await listen(appB);
+      ctxB = await playwrightRequest.newContext({
+        baseURL: `http://127.0.0.1:${portB}`,
+      });
+      const s = await signInLocal(ctxB);
+
+      // REPO_WRITE still resolves to the saved Articles/ root: the setting
+      // survived the database reopen, so the write destination is still
+      // server-resolved to Articles/.
+      cr.seed();
+      const listA = await ctxB.get(contentUrl(REPO_WRITE, ""), {
+        headers: authHeaders(s, false),
+      });
+      expect(listA.status()).toBe(200);
+      expect(cr.readCalls.map((c) => c.path)).toEqual([ARTICLES]);
+
+      // REPO_WIKI (no saved root) still uses the built-in default src/posts/.
+      cr.seed();
+      const listW = await ctxB.get(contentUrl(REPO_WIKI, ""), {
+        headers: authHeaders(s, false),
+      });
+      expect(listW.status()).toBe(200);
+      expect(cr.readCalls.map((c) => c.path)).toEqual([ROOT]);
+
+      await closeApp(appB, ctxB);
+      appB = undefined;
+      ctxB = undefined;
+    });
+
+    test.afterAll(async () => {
+      // Resilient teardown: close anything left open (a failed test), remove
+      // the dedicated directory, then rethrow a setup failure.
+      const failures: unknown[] = [];
+      await closeApp(appA, ctxA);
+      appA = undefined;
+      ctxA = undefined;
+      await closeApp(appB, ctxB);
+      appB = undefined;
+      ctxB = undefined;
+      if (crDir !== undefined) {
+        try {
+          rmSync(crDir, { recursive: true, force: true });
+        } catch (err) {
+          failures.push(err);
+        }
+      }
+      if (crSetupError !== undefined) throw crSetupError;
+      if (failures.length > 0) throw failures[0];
+    });
+  },
+);

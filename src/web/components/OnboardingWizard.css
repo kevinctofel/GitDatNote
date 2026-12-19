@@ -566,6 +566,38 @@
   cursor: not-allowed;
 }
 
+/* Save content root: offered only while the draft is a valid, unsaved
+ * change for a write-authorized repository. A secondary-weight control
+ * (not the primary Next accent): it acts on the field, not on the step. */
+.onboarding-save-root {
+  min-height: var(--touch-target-primary);
+  margin-top: var(--space-1);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.onboarding-save-root:hover:not(:disabled) {
+  background: var(--surface-sunken);
+}
+
+.onboarding-save-root:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.onboarding-save-root:disabled {
+  background: var(--disabled-surface);
+  border-color: var(--border);
+  color: var(--disabled-text);
+  cursor: not-allowed;
+}
+
 /* Step 1 has no Next (Connect is the action); step 4 has no Next/save
  * (completion is task 5.3). The hint text explains both, so neither step
  * shows a dead control. */

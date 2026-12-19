@@ -326,7 +326,7 @@ test.describe("onboarding returning-user skip (task 5.2, browser E2E)", () => {
       page.getByRole("heading", { level: 2, name: "Choose a repository" }),
     ).toBeVisible();
     await page.getByRole("radio", { name: "octo-tester/blog" }).click();
-    await expect(page.getByText("confirmed on the server.")).toBeVisible();
+    await expect(page.getByText("The server's active content root for this repository is")).toBeVisible();
     const skip = page.getByRole("button", { name: "Continue to the dashboard" });
     await expect(skip).toBeVisible();
     await expect(page.getByRole("button", { name: "Next" })).toBeVisible();
@@ -379,7 +379,7 @@ test.describe("onboarding returning-user skip (task 5.2, browser E2E)", () => {
     await expect(
       page.getByRole("button", { name: "Continue to the dashboard" }),
     ).toHaveCount(0);
-    await expect(page.getByText("confirmed on the server.")).toHaveCount(0);
+    await expect(page.getByText("The server's active content root for this repository is")).toHaveCount(0);
     await page.getByRole("button", { name: "Next" }).click();
     await expect(
       page.getByRole("heading", { level: 2, name: "Configure the publishing site" }),

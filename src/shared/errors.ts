@@ -15,6 +15,8 @@ import type {
   ErrorDetail,
   ShaConflictErrorDetail,
   ShaConflictErrorResponse,
+  ContentRootChangedErrorDetail,
+  ContentRootChangedErrorResponse,
 } from './types.js';
 
 /** Status and retryability of each error code (API contract). */
@@ -28,6 +30,7 @@ export const ERROR_CODES: Readonly<
   FILE_NOT_FOUND: { status: 404, retryable: false },
   FILE_EXISTS: { status: 409, retryable: false },
   SHA_CONFLICT: { status: 409, retryable: false },
+  CONTENT_ROOT_CHANGED: { status: 409, retryable: false },
   CONTENT_TOO_LARGE: { status: 422, retryable: false },
   RATE_LIMITED: { status: 429, retryable: true },
   GITHUB_UNAVAILABLE: { status: 502, retryable: true },
@@ -66,6 +69,9 @@ export const SAFE_MESSAGES: Readonly<Record<ErrorDomain, string>> = {
   FILE_EXISTS: 'A file already exists at this path.',
   SHA_CONFLICT:
     'The file changed after it was loaded. Please reload it and try again.',
+  CONTENT_ROOT_CHANGED:
+    'The content root for this repository changed while you were editing. ' +
+      'The write was not applied. Review the article list and try saving again.',
   CONTENT_TOO_LARGE: 'The content exceeds the maximum size of 1 MB.',
   RATE_LIMITED: 'The GitHub API rate limit was reached. Please try again shortly.',
   GITHUB_UNAVAILABLE: 'GitHub is temporarily unavailable. Please try again shortly.',
@@ -200,4 +206,27 @@ export function shaConflictDetail(currentSha: string): ShaConflictErrorDetail {
 /** Wrap a `SHA_CONFLICT` detail in the API response body for that code. */
 export function toShaConflictResponse(currentSha: string): ShaConflictErrorResponse {
   return { error: shaConflictDetail(currentSha) };
+}
+
+/**
+ * Build a `CONTENT_ROOT_CHANGED` error detail that carries the repository's
+ * current content-root revision, so the client can refresh its state and
+ * retry with the current revision.
+ */
+export function contentRootChangedDetail(currentRevision: number): ContentRootChangedErrorDetail {
+  const meta = ERROR_CODES['CONTENT_ROOT_CHANGED'];
+  return {
+    code: 'CONTENT_ROOT_CHANGED',
+    message: SAFE_MESSAGES['CONTENT_ROOT_CHANGED'],
+    retryable: meta.retryable,
+    status: meta.status,
+    currentRevision,
+  };
+}
+
+/** Wrap a `CONTENT_ROOT_CHANGED` detail in the API response body. */
+export function toContentRootChangedResponse(
+  currentRevision: number,
+): ContentRootChangedErrorResponse {
+  return { error: contentRootChangedDetail(currentRevision) };
 }

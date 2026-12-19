@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ConnectionState, SessionUser } from "../types";
-import type { ApiClient } from "../api";
+import { ApiError, type ApiClient } from "../api";
 import { useRepository } from "../repo-context";
-import type { Repository } from "../../shared/types";
+import type {
+  ContentRootSetting,
+  ErrorDetail,
+  Repository,
+} from "../../shared/types";
 import { validateContentPath } from "../../shared/validate";
+import { errorDetail } from "../../shared/errors";
 import { setOnboardingIntent } from "../onboarding-intent";
+import { ApiErrorRecovery } from "./ApiErrorRecovery";
 import { CheckIcon, ExternalLinkIcon, GitHubIcon, LockIcon } from "./ShellIcons";
 import "./OnboardingWizard.css";
 
@@ -18,14 +24,18 @@ import "./OnboardingWizard.css";
  * The wizard owns only navigation state. Step 1 reuses the existing
  * authentication entry point and session state (advancing only when the server
  * confirms a connected session). Step 2 reuses the authoritative repository
- * list and selection model (RepositoryProvider). Step 3 uses the shared path
- * validation rules and labels its settings as PROPOSED (no persistence
- * endpoint exists yet). Step 4 distinguishes proposed settings from the
- * repository's active server configuration and offers a guarded completion
- * (Task 5.3): it opens the real Articles dashboard with the selected
- * repository retained and claims no persistence, because no
- * site-configuration persistence endpoint exists (a future backend/API
- * dependency).
+ * list and selection model (RepositoryProvider). Step 3 edits the
+ * per-repository content root: the input is prefilled from the server's
+ * effective root, the help line distinguishes an unsaved change from a
+ * server-saved override and the built-in default, and Save persists the root
+ * through `PUT /api/repos/{owner}/{repo}/settings/content-root` — success is
+ * shown only after the server confirms, and a failed save preserves the
+ * input and offers a retry. The image directory stays a proposed,
+ * non-persisted draft (image-directory persistence is a later task). Step 4
+ * distinguishes the saved (or default) server configuration from unsaved
+ * changes and offers a guarded completion (Task 5.3): it opens the real
+ * Articles dashboard with the selected repository retained, and it is
+ * blocked while the content root has an unsaved change.
  */
 
 const OAUTH_START = "/api/auth/github/start";
@@ -244,8 +254,9 @@ function RepositoryStep({
             {returning && selected !== null && onSkipToDashboard !== undefined && (
               <div className="onboarding-returning">
                 <p>
-                  This repository already has a content root of{" "}
-                  <code>{selected.contentRoot}</code> confirmed on the server.
+                  The server&apos;s active content root for this repository is{" "}
+                  <code>{selected.contentRoot}</code> — its saved override or
+                  the built-in default.
                   Continue to the dashboard now, or reconfigure the site below.
                 </p>
                 <button
@@ -271,17 +282,37 @@ function ConfigureSiteStep({
   contentRoot,
   imageDir,
   contentRootHelp,
+  settingLoadError,
+  saveError,
+  canSave,
+  saving,
   imageDirError,
   setContentRoot,
   setImageDir,
+  onSave,
 }: {
   selected: Repository | null;
   contentRoot: string;
   imageDir: string;
+  /**
+   * The content root's state line: validation error, unsaved change,
+   * server-saved value, built-in default, or the neutral server value when
+   * the setting's provenance is unknown.
+   */
   contentRootHelp: string;
+  /** Set when the setting read failed — provenance unknown, input still usable. */
+  settingLoadError: string | null;
+  /** The last failed save for the selected repository, or null. */
+  saveError: ErrorDetail | null;
+  /** Save is offered: a write-authorized, connected, dirty, valid draft. */
+  canSave: boolean;
+  /** A save request is in flight. */
+  saving: boolean;
   imageDirError: string | null;
   setContentRoot: (value: string) => void;
   setImageDir: (value: string) => void;
+  /** Persist the current content root draft to the server. */
+  onSave: () => void;
 }) {
   return (
     <div>
@@ -299,6 +330,29 @@ function ConfigureSiteStep({
         <p id="onboarding-content-root-help" className="onboarding-field-help">
           {contentRootHelp}
         </p>
+        {settingLoadError !== null ? (
+          <p className="onboarding-field-help">
+            We could not confirm whether this value was saved by you:{" "}
+            {settingLoadError}
+          </p>
+        ) : null}
+        {saveError !== null ? (
+          <ApiErrorRecovery
+            detail={saveError}
+            onRetry={onSave}
+            pending={saving}
+          />
+        ) : null}
+        {canSave ? (
+          <button
+            type="button"
+            className="onboarding-save-root"
+            onClick={onSave}
+            disabled={saving}
+          >
+            {saving ? "Saving…" : "Save content root"}
+          </button>
+        ) : null}
       </div>
       <div className="onboarding-field">
         <label htmlFor="onboarding-image-dir">Image directory</label>
@@ -324,9 +378,9 @@ function ConfigureSiteStep({
         GitDatNote only writes files you ask it to.
       </p>
       <p className="onboarding-proposed-note">
-        These settings are <strong>proposed</strong> configuration. No
-        persistence endpoint exists yet, so the server&apos;s active content root is
-        unchanged until backend support lands.
+        Saving the content root updates the server&apos;s active root for this
+        repository. The image directory is <strong>proposed</strong> only — it
+        is not persisted in this version.
       </p>
     </div>
   );
@@ -337,11 +391,29 @@ function SummaryStep({
   selected,
   contentRoot,
   imageDir,
+  serverRoot,
+  contentRootState,
+  saveError,
+  canSave,
+  saving,
+  onSave,
 }: {
   user: SessionUser;
   selected: Repository | null;
   contentRoot: string;
   imageDir: string;
+  /** The server's effective content root for the selected repository. */
+  serverRoot: string;
+  /** The draft's state relative to the server: dirty / saved / default / unknown / invalid. */
+  contentRootState: "dirty" | "saved" | "default" | "unknown" | "invalid";
+  /** The last failed save for the selected repository, or null. */
+  saveError: ErrorDetail | null;
+  /** Save is offered: a write-authorized, connected, dirty, valid draft. */
+  canSave: boolean;
+  /** A save request is in flight. */
+  saving: boolean;
+  /** Persist the current content root draft to the server. */
+  onSave: () => void;
 }) {
   const account = user.name ? `${user.name} (@${user.login})` : `@${user.login}`;
   return (
@@ -349,37 +421,72 @@ function SummaryStep({
       <p className="onboarding-summary-account">
         <strong>Connected as</strong> {account}
       </p>
-      <h3 className="onboarding-summary-heading">Proposed configuration</h3>
+      <h3 className="onboarding-summary-heading">Site configuration</h3>
       <dl className="onboarding-summary">
         <dt>Repository</dt>
         <dd>{selected ? repoKey(selected) : "—"}</dd>
-        <dt>Content root (proposed)</dt>
-        <dd>{contentRoot || "—"}</dd>
+        <dt>Content root</dt>
+        <dd>
+          {contentRoot || "—"}
+          {contentRootState === "dirty" ? " (unsaved)" : null}
+          {contentRootState === "saved" ? " (saved on the server)" : null}
+          {contentRootState === "default" ? " (server default)" : null}
+        </dd>
         <dt>Image directory (proposed)</dt>
         <dd>{imageDir || "—"}</dd>
       </dl>
       {selected ? (
-        selected.contentRoot !== "" ? (
+        serverRoot !== "" ? (
           <p className="onboarding-active-root">
-            The repository&apos;s active content root on the server is{" "}
-            <code>{selected.contentRoot}</code> — the proposed settings have not
-            been applied.
+            {contentRootState === "dirty" ? (
+              <>
+                The repository&apos;s active content root on the server is still{" "}
+                <code>{serverRoot}</code> — the change above has not been saved
+                yet.
+              </>
+            ) : (
+              <>
+                The repository&apos;s active content root on the server is{" "}
+                <code>{serverRoot}</code>.
+              </>
+            )}
           </p>
         ) : (
           <p className="onboarding-active-root">
             The server has not confirmed a content root for this repository
-            yet. The proposed value above is a draft only — nothing has been
-            applied or persisted.
+            yet. The value above is a draft only — nothing has been applied or
+            persisted.
           </p>
         )
       ) : null}
+      {saveError !== null ? (
+        <ApiErrorRecovery
+          detail={saveError}
+          onRetry={onSave}
+          pending={saving}
+        />
+      ) : null}
+      {canSave ? (
+        <button
+          type="button"
+          className="onboarding-save-root"
+          onClick={onSave}
+          disabled={saving}
+        >
+          {saving ? "Saving…" : "Save content root"}
+        </button>
+      ) : null}
+      {contentRootState === "dirty" ? (
+        <p className="onboarding-field-error" role="alert">
+          {selected?.canWrite
+            ? "Save the content root above before opening the dashboard, so the site uses the root you chose."
+            : "You don't have write access to this repository, so the content root change cannot be saved. Go back and restore the saved value to continue."}
+        </p>
+      ) : null}
       <ReadOnlyNote selected={selected} />
       <p className="onboarding-proposed-note">
-        These settings are <strong>proposed</strong> and have not been
-        persisted: no site-configuration persistence endpoint exists yet,
-        so nothing is written to the server. Opening the dashboard keeps
-        this repository selected; the proposed configuration takes no
-        effect until a persistence endpoint is available.
+        The image directory is <strong>proposed</strong> and is not persisted
+        in this version. Opening the dashboard keeps this repository selected.
       </p>
     </>
   );
@@ -410,15 +517,15 @@ export function OnboardingWizard({
    * the cancel (onClose) and the returning-user skip (onSkipToDashboard).
    * The app revalidates the connected session, closes onboarding, and
    * activates Articles while the shared repository context retains the
-   * selected repository. It performs no site-configuration persistence —
-   * no persistence endpoint exists (a future backend/API dependency) — so
-   * completion claims nothing is saved.
+   * selected repository. It is offered only while the content root has no
+   * unsaved change, so the dashboard opens with the server's active root
+   * matching the configuration the user confirmed.
    */
   onComplete?: () => void;
 }) {
-  // `client` is accepted for parity with the app shell; the wizard reads
-  // repository state from the surrounding RepositoryProvider.
-  void client;
+  // The wizard reads repository state from the surrounding
+  // RepositoryProvider and uses `client` for the per-repository content
+  // root setting (GET/PUT /api/repos/{owner}/{repo}/settings/content-root).
   const session = connection.status === "connected" ? connection.session : null;
   const user: SessionUser =
     session && session.connected ? session.user : { login: "unauthenticated" };
@@ -427,16 +534,55 @@ export function OnboardingWizard({
     selectRepository,
     repositories,
     status: repositoryStatus,
+    retry,
   } = useRepository();
   const [step, setStep] = useState<OnboardingStepId>("connect");
-  // Task 5.2 (returning users / previously configured sites): the proposed
-  // content root is keyed by repository identity (owner/name). The user's
+  // Task 5.2 (returning users / previously configured sites): the content
+  // root draft is keyed by repository identity (owner/name). The user's
   // edit of one repository's root is never presented as another
   // repository's configuration: choosing a different repository proposes
   // that repository's authoritative (server-confirmed) root, and returning
   // restores the earlier draft.
   const [draftRoots, setDraftRoots] = useState<Record<string, string>>({});
   const [imageDir, setImageDir] = useState("Images/");
+  // Per-repository content root setting as the server has it:
+  // `{ contentRoot, source }` — fetched on demand for the selected
+  // repository (no upstream GitHub request; pure server state).
+  // `source: "saved"` marks a user-saved override, `"default"` the
+  // built-in fallback.
+  const [contentRootSettings, setContentRootSettings] = useState<
+    Record<string, ContentRootSetting>
+  >({});
+  // Setting-read failures per repository: provenance is unknown, but the
+  // input stays usable (the repository list's server-stamped root covers
+  // the gap).
+  const [settingLoadErrors, setSettingLoadErrors] = useState<
+    Record<string, string | null>
+  >({});
+  // The last save failure per repository: the draft input is preserved
+  // exactly as typed and the shared error contract is offered with a
+  // retry.
+  const [saveErrors, setSaveErrors] = useState<
+    Record<string, ErrorDetail | null>
+  >({});
+  const [saving, setSaving] = useState(false);
+  const saveInFlightRef = useRef(false);
+  // Task 5.2 (held save): per-repository generation counters, each bumped
+  // on a content-root keystroke for that repository. A held save response
+  // may adopt its server-confirmed value as the draft only if no newer
+  // text was typed for THAT repository after the save was issued —
+  // otherwise the user's newer text is preserved and only the server state
+  // (provenance) is updated. One repository's edits never affect another's
+  // held save.
+  const contentRootDraftGenRef = useRef<Record<string, number>>({});
+  // After a successful save, the list refresh (retry()) briefly
+  // unconfirms the selection (status "loading"). The reconcile effect must
+  // not pull the user out of Configure/summary during that self-inflicted
+  // window — they are in the act of confirming the saved root.
+  const postSaveRefreshRef = useRef(false);
+  // One in-flight setting read per repository; stale responses (repository
+  // switched mid-request) are ignored.
+  const settingRequestRef = useRef<string | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
 
   const isConnected = connection.status === "connected";
@@ -457,13 +603,27 @@ export function OnboardingWizard({
     selected.canRead &&
     repositories.some((repo) => repoKey(repo) === repoKey(selected));
 
-  // Task 5.2: the proposed content root for the current selection — the
+  // The server's effective content root for the current selection: the
+  // fetched setting when known (freshest, carries provenance), otherwise
+  // the repository list's server-stamped root.
+  const contentRootSetting =
+    selected === null ? undefined : contentRootSettings[repoKey(selected)];
+  const serverRoot =
+    selected === null
+      ? ""
+      : contentRootSetting?.contentRoot ?? selected.contentRoot;
+
+  // Task 5.2: the content root draft for the current selection — the
   // user's draft for this repository when one exists, otherwise the
-  // repository's server-confirmed root (the returning-user /
+  // server's effective root (the returning-user /
   // previously-configured-site pre-fill). A draft stored under one
   // repository's key can never surface under another's.
   const contentRoot =
-    selected === null ? "" : draftRoots[repoKey(selected)] ?? selected.contentRoot;
+    selected === null ? "" : draftRoots[repoKey(selected)] ?? serverRoot;
+
+  // The draft differs from the server's effective root: an unsaved change
+  // that must be saved (or reverted) before the wizard completes.
+  const contentRootDirty = selected !== null && contentRoot !== serverRoot;
 
   // Task 5.2 (returning user): the session is server-confirmed (the wizard
   // is on a connected step), the current selection is still in the
@@ -487,13 +647,16 @@ export function OnboardingWizard({
   // returning-user skip, and the reconciliation effect below use — so a
   // lost session, a held or failed repository refresh, a removed
   // repository, or a revoked read permission prevents an incorrect
-  // completion. No site-configuration persistence endpoint exists (a
-  // future backend/API dependency), so completion claims nothing is saved:
-  // it hands off to the real Articles dashboard with the shared selection
-  // retained. The started ref guards against a duplicate activation (e.g.
-  // a double-click before the app closes the wizard) firing the
-  // continuation twice.
-  const canComplete = step === "summary" && isConnected && selectedRepoConfirmed;
+  // completion. It is additionally blocked while the content root has an
+  // unsaved change, so the dashboard never opens while the server's
+  // active root differs from the root the user chose. The started ref
+  // guards against a duplicate activation (e.g. a double-click before the
+  // app closes the wizard) firing the continuation twice.
+  const canComplete =
+    step === "summary" &&
+    isConnected &&
+    selectedRepoConfirmed &&
+    !contentRootDirty;
   const completionStartedRef = useRef(false);
 
   const completeSetup = useCallback(() => {
@@ -507,14 +670,37 @@ export function OnboardingWizard({
   // rules: no absolute paths, no traversal escapes, no null bytes).
   const contentRootCheck = validateContentPath("", contentRoot, "directory");
   const imageDirCheck = validateContentPath("", imageDir, "directory");
+  // The draft's state relative to the server: invalid (fails the shared
+  // path rules), dirty (differs from the server's effective root), saved
+  // (server-confirmed user override), default (built-in fallback), or
+  // unknown (empty, or the setting's provenance is not yet known).
+  const contentRootState:
+    | "dirty"
+    | "saved"
+    | "default"
+    | "unknown"
+    | "invalid" =
+    contentRoot === ""
+      ? "unknown"
+      : !contentRootCheck.ok
+        ? "invalid"
+        : contentRootDirty
+          ? "dirty"
+          : contentRootSetting !== undefined
+            ? contentRootSetting.source
+            : "unknown";
   const contentRootHelp =
     contentRoot === ""
       ? "Enter the folder that holds your Markdown files."
-      : contentRootCheck.ok
-        ? contentRoot === (selected?.contentRoot ?? "")
-          ? "This is the repository's current content root on the server."
-          : "A path relative to the repository root."
-        : contentRootCheck.error.message;
+      : !contentRootCheck.ok
+        ? contentRootCheck.error.message
+        : contentRootState === "dirty"
+          ? `Unsaved change — the server is still using ${serverRoot}. Save to make ${contentRoot} active for this repository.`
+          : contentRootState === "saved"
+            ? `Saved on the server: ${serverRoot}.`
+            : contentRootState === "default"
+              ? `The server is using the built-in default (${serverRoot}) for this repository.`
+              : `The server is using ${serverRoot} for this repository.`;
   const imageDirError = imageDirCheck.ok ? null : imageDirCheck.error.message;
 
   // Step 1 advances only when the server confirms a connected session. A
@@ -548,9 +734,22 @@ export function OnboardingWizard({
       !selectedRepoConfirmed &&
       (step === "site" || step === "summary")
     ) {
+      // The post-save list refresh briefly unconfirms the selection
+      // (status "loading"): only a PERSISTENT unconfirmed state (a failed
+      // refresh, a cleared selection) reconciles. Consume the guard in
+      // that case so it can never mask a later reconciliation.
+      if (postSaveRefreshRef.current && repositoryStatus === "loading") {
+        return;
+      }
+      postSaveRefreshRef.current = false;
       setStep("repository");
     }
-  }, [isConnected, selectedRepoConfirmed, step]);
+  }, [isConnected, selectedRepoConfirmed, step, repositoryStatus]);
+
+  // Re-confirmation ends the post-save refresh window.
+  useEffect(() => {
+    if (selectedRepoConfirmed) postSaveRefreshRef.current = false;
+  }, [selectedRepoConfirmed]);
 
   // Move focus into the current step's card whenever the step changes.
   useEffect(() => {
@@ -623,10 +822,144 @@ export function OnboardingWizard({
     (value: string) => {
       if (selected === null) return;
       const key = repoKey(selected);
+      contentRootDraftGenRef.current[key] =
+        (contentRootDraftGenRef.current[key] ?? 0) + 1;
       setDraftRoots((current) => ({ ...current, [key]: value }));
     },
     [selected],
   );
+
+  // Fetch the selected repository's saved content root setting once it is
+  // needed (site or summary step), so the wizard can distinguish a
+  // server-saved override from the built-in default. Guarded: connected
+  // sessions only (preview mode shows the server-stamped list root as-is),
+  // one in-flight read per repository, and stale responses (repository
+  // switched mid-request) are ignored. A failed read only loses the
+  // provenance distinction — the list's server-stamped root still drives
+  // the draft and the dirty comparison. A read canceled by step or
+  // repository changes is retryable: the in-flight marker is cleared on
+  // teardown, so returning to the step or repository re-issues the read
+  // instead of skipping it forever.
+  useEffect(() => {
+    if (
+      selected === null ||
+      (step !== "site" && step !== "summary") ||
+      connection.status !== "connected"
+    ) {
+      return;
+    }
+    const key = repoKey(selected);
+    if (contentRootSettings[key] !== undefined) return;
+    if (settingRequestRef.current === key) return;
+    settingRequestRef.current = key;
+    let cancelled = false;
+    void client.getContentRoot(selected.owner, selected.name).then(
+      (setting) => {
+        if (cancelled || settingRequestRef.current !== key) return;
+        settingRequestRef.current = null;
+        setContentRootSettings((current) => ({ ...current, [key]: setting }));
+        setSettingLoadErrors((current) => ({ ...current, [key]: null }));
+      },
+      (err: unknown) => {
+        if (cancelled || settingRequestRef.current !== key) return;
+        settingRequestRef.current = null;
+        setSettingLoadErrors((current) => ({
+          ...current,
+          [key]:
+            err instanceof ApiError
+              ? err.detail.message
+              : "The server could not be reached.",
+        }));
+      },
+    );
+    return () => {
+      cancelled = true;
+      // The effect went away while the read was still in flight. Both
+      // promise callbacks are now inert (they see `cancelled`), so the
+      // marker they would have cleared stays set — and the next visit to
+      // this step or repository would see it and skip the read forever.
+      // Clear it here (only if this run still owns it) so returning
+      // re-issues the read.
+      if (settingRequestRef.current === key) {
+        settingRequestRef.current = null;
+      }
+    };
+  }, [step, selected, connection.status, client, contentRootSettings]);
+
+  // Persist the content root draft for the selected repository. Success is
+  // shown only after the server confirms (200 with the persisted value),
+  // which is then adopted as both the server state and the draft — the
+  // input shows exactly what the server stored — and the repository list
+  // is refreshed so the picker and every screen share the new
+  // server-resolved root. A failed or rejected save never writes server-
+  // side, so the saved setting stays intact; the draft input is preserved
+  // exactly as typed and the shared error contract is offered with a
+  // retry.
+  const handleSaveContentRoot = useCallback(() => {
+    if (selected === null) return;
+    if (connection.status !== "connected") return;
+    if (!connection.session.connected) return;
+    const token = connection.session.csrfToken;
+    if (token === undefined) return;
+    const key = repoKey(selected);
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
+    setSaving(true);
+    setSaveErrors((current) => ({ ...current, [key]: null }));
+    // Capture the draft generation at the moment the save is issued. A
+    // held response may adopt its server-confirmed value as the draft only
+    // if the user has not typed newer text for this repository since —
+    // otherwise the newer text is preserved and only the server state
+    // (provenance) is updated.
+    const genAtSave = contentRootDraftGenRef.current[key] ?? 0;
+    void client
+      .saveContentRoot(selected.owner, selected.name, contentRoot, token)
+      .then(
+        (setting) => {
+          setContentRootSettings((current) => ({ ...current, [key]: setting }));
+          // Preserve any newer text the user typed while the save was in
+          // flight; adopt the server's confirmed value as the draft only
+          // when the draft is unchanged since the save was issued.
+          setDraftRoots((current) =>
+            (contentRootDraftGenRef.current[key] ?? 0) === genAtSave
+              ? { ...current, [key]: setting.contentRoot }
+              : current,
+          );
+          setSaveErrors((current) => ({ ...current, [key]: null }));
+          // Hold the reconcile effect through the list refresh below:
+          // retry() sets the list status back to "loading", which would
+          // otherwise briefly unconfirm the selection and pull the wizard
+          // out of the step the user just saved on.
+          postSaveRefreshRef.current = true;
+          retry();
+        },
+        (err: unknown) => {
+          setSaveErrors((current) => ({
+            ...current,
+            [key]:
+              err instanceof ApiError
+                ? err.detail
+                : errorDetail("INTERNAL_ERROR"),
+          }));
+        },
+      )
+      .finally(() => {
+        saveInFlightRef.current = false;
+        setSaving(false);
+      });
+  }, [selected, connection, client, contentRoot, retry]);
+
+  // Save is offered only when there is something to save: a
+  // write-authorized selection on a connected session (with a usable CSRF
+  // token) whose valid draft differs from the server's effective root.
+  const canSaveContentRoot =
+    selected !== null &&
+    selected.canWrite &&
+    connection.status === "connected" &&
+    connection.session.connected &&
+    connection.session.csrfToken !== undefined &&
+    contentRootDirty &&
+    contentRootCheck.ok;
 
   const body = (() => {
     switch (step) {
@@ -648,9 +981,22 @@ export function OnboardingWizard({
             contentRoot={contentRoot}
             imageDir={imageDir}
             contentRootHelp={contentRootHelp}
+            settingLoadError={
+              selected !== null
+                ? settingLoadErrors[repoKey(selected)] ?? null
+                : null
+            }
+            saveError={
+              selected !== null
+                ? saveErrors[repoKey(selected)] ?? null
+                : null
+            }
+            canSave={canSaveContentRoot}
+            saving={saving}
             imageDirError={imageDirError}
             setContentRoot={handleContentRootChange}
             setImageDir={setImageDir}
+            onSave={handleSaveContentRoot}
           />
         );
       case "summary":
@@ -660,6 +1006,16 @@ export function OnboardingWizard({
             selected={selected}
             contentRoot={contentRoot}
             imageDir={imageDir}
+            serverRoot={serverRoot}
+            contentRootState={contentRootState}
+            saveError={
+              selected !== null
+                ? saveErrors[repoKey(selected)] ?? null
+                : null
+            }
+            canSave={canSaveContentRoot}
+            saving={saving}
+            onSave={handleSaveContentRoot}
           />
         );
     }

@@ -25,6 +25,36 @@
  *   user: { login, name, avatarUrl }, csrfToken }`.
  * - `POST /api/auth/logout` -> CSRF-protected session deletion (204).
  * - `GET /api/repositories` -> authenticated repository discovery boundary.
+ *   Every entry carries the server-resolved `contentRoot` (the saved
+ *   per-repository override, or the built-in default) and the
+ *   `contentRootRevision` (0 for the built-in default, 1 after the first
+ *   saved override, incrementing with every save).
+ *
+ * Per-repository content root configuration:
+ * - `GET /api/repos/{owner}/{repo}/settings/content-root` -> `{
+ *   contentRoot, source, revision }`, the saved override (`'saved'`) or the
+ *   built-in default (`'default'`) with its configuration revision; read
+ *   access, no upstream request.
+ * - `PUT /api/repos/{owner}/{repo}/settings/content-root` -> CSRF-protected
+ *   save of a new content root (body `{ contentRoot }`): validated with the
+ *   shared path validator and verified to exist as a directory in the
+ *   repository (one read-only upstream Contents API call) before persisting;
+ *   a failed or rejected save never writes. Write access. Responds with the
+ *   new `{ contentRoot, source: 'saved', revision }`.
+ *
+ * Every article write (`POST /content`, `PUT /content`, `POST
+ * /content/rename`) REQUIRES `contentRootRevision` — the revision the
+ * client observed — in its JSON body. The destination root is always
+ * server-resolved (the browser never supplies it); the revision is the
+ * staleness token: a missing or malformed revision is `422 PATH_INVALID`,
+ * and a stale revision (the root changed after the client loaded its state)
+ * is `409 CONTENT_ROOT_CHANGED` carrying the current revision, in both
+ * cases before any upstream request is made.
+ *
+ * The content surface (`GET/POST/PUT /api/repos/{owner}/{repo}/content`,
+ * `POST .../content/rename`, `GET .../content/image`) resolves the same
+ * per-repository content root for every operation, so the picker and all
+ * article operations share one root.
  *
  * Centralized CSRF security boundary (task 3.3): every state-changing
  * (`POST`/`PUT`/`DELETE`) `/api/*` request must pass session authentication
@@ -61,6 +91,7 @@ import { checkCsrf, respondToCsrf } from './middleware/csrf.js';
 import {
   enforceContentBoundary,
   matchContentRepositoryRef,
+  matchRepositorySettingsRef,
   type ContentRepositoryRef,
 } from './middleware/repositoryAuth.js';
 import {
@@ -68,8 +99,14 @@ import {
   createContentAdapter,
 } from './content/index.js';
 import { ContentAdapterError, type ContentClient, type ImageFile } from './content/types.js';
-import { DEFAULT_CONTENT_ROOT, type ContentResult } from '../shared/types.js';
-import { errorDetail } from '../shared/errors.js';
+import {
+  openContentRootStore,
+  resolveContentRootSetting,
+  readContentRootSnapshot,
+  type ContentRootStore,
+} from './content/settings.js';
+import { DEFAULT_CONTENT_ROOT, type ContentRootSetting, type ContentResult } from '../shared/types.js';
+import { contentRootChangedDetail, errorDetail } from '../shared/errors.js';
 import {
   handleAuthCallback,
   handleAuthStart,
@@ -122,6 +159,14 @@ export interface AppOptions {
    * refreshed) rather than a fresh session-storage read.
    */
   readonly contentClientFactory?: (accessToken: string) => ContentClient;
+  /**
+   * Injectable content root store. Defaults to opening the store from the
+   * session database file. Tests may inject `null` to simulate an
+   * unavailable store (the fail-closed write contract: a write with
+   * revision 0 cannot be verified, so it is rejected before any upstream
+   * request) or a fake store.
+   */
+  readonly contentRootStore?: ContentRootStore | null;
 }
 
 /**
@@ -140,13 +185,24 @@ export function createApp(options: AppOptions = {}): Server {
   // live in the same SQLite file but in separate tables with separate
   // lifetimes. A broken session database degrades auth safely: the auth
   // endpoints report 401 / a safe error, while health, logging, and
-  // frontend serving keep working.
+  // frontend serving keep working. The per-repository content root
+  // setting (this change) is a third table in the same file: when the
+  // database is unavailable the built-in default content root simply
+  // applies everywhere (no override can be read or saved).
   let session: { storage: SessionStorage; config: SessionConfig } | null = null;
   let stateStore: PendingStateStore | null = null;
+  let contentRootStore: ContentRootStore | null = null;
   try {
     const config = resolveSessionConfig(env, now);
     session = { storage: openSessionStorage(config), config };
     stateStore = openPendingStateStore(config.dbPath, logger, now);
+    // An explicitly injected store (including `null` to simulate
+    // unavailability) is used as-is; otherwise the store is opened from
+    // the session database file.
+    contentRootStore =
+      options.contentRootStore !== undefined
+        ? options.contentRootStore
+        : openContentRootStore(config.dbPath, logger);
   } catch (err) {
     const code = err instanceof SessionStorageError ? err.code : 'DB_ERROR';
     logger.warn({ event: 'session_storage_unavailable', code });
@@ -181,6 +237,18 @@ export function createApp(options: AppOptions = {}): Server {
     session,
     refresh,
     cookieSecure,
+    // The content-root setting (the server-resolved root AND its revision)
+    // from a SINGLE read per repository. Repository discovery stamps both on
+    // every entry so the picker and every article operation share one root
+    // and one staleness token; the revision is the token article write
+    // requests must echo back so a stale write after a root change is
+    // rejected with 409 CONTENT_ROOT_CHANGED. One read per entry keeps the
+    // stamped root and its token consistent (a setting change mid-listing
+    // cannot produce an entry whose root and revision disagree).
+    contentRootSettingResolver: (owner, repo) => {
+      const setting = resolveContentRootSetting(contentRootStore, owner, repo);
+      return { contentRoot: setting.contentRoot, revision: setting.revision };
+    },
   };
 
   // Task 4.2: the authenticated content client factory for the read-only
@@ -286,6 +354,7 @@ export function createApp(options: AppOptions = {}): Server {
                   authDeps,
                   logger,
                   contentClientFactory,
+                  contentRootStore,
                 }).catch((err: unknown) => {
                   sendUnexpectedError(res, logger, err);
                 });
@@ -296,6 +365,7 @@ export function createApp(options: AppOptions = {}): Server {
                   authDeps,
                   logger,
                   contentClientFactory,
+                  contentRootStore,
                 }).catch((err: unknown) => {
                   sendUnexpectedError(res, logger, err);
                 });
@@ -306,6 +376,7 @@ export function createApp(options: AppOptions = {}): Server {
                   authDeps,
                   logger,
                   contentClientFactory,
+                  contentRootStore,
                 }).catch((err: unknown) => {
                   sendUnexpectedError(res, logger, err);
                 });
@@ -314,6 +385,45 @@ export function createApp(options: AppOptions = {}): Server {
               // Authorized: no state-changing content handler is registered
               // yet (a later task), so the standard 404 is the safe
               // response today.
+              sendApiNotFound(res);
+            },
+          ).catch((err: unknown) => {
+            sendUnexpectedError(res, logger, err);
+          });
+          return;
+        }
+        // Per-repository content root configuration (state-changing):
+        // PUT /api/repos/{owner}/{repo}/settings/content-root passes the
+        // CSRF boundary above, then the repository authorization boundary
+        // with write access — the same rules as the content surface it
+        // configures. CSRF proves the request came from the authenticated
+        // browser session; authorization proves the session is permitted
+        // on the target repository.
+        const settingsRef = matchRepositorySettingsRef(pathname);
+        if (settingsRef !== null) {
+          const contentRootPath = `/api/repos/${settingsRef.owner}/${settingsRef.repo}/settings/content-root`;
+          const isContentRootSave = method === 'PUT' && pathname === contentRootPath;
+          void enforceContentBoundary(req, res, settingsRef, 'write', authDeps, logger).then(
+            (outcome) => {
+              if (!outcome.authorized) {
+                // The boundary has already written the safe error response.
+                return;
+              }
+              if (isContentRootSave) {
+                void handleContentRootSave(req, res, settingsRef, outcome.session, {
+                  authDeps,
+                  logger,
+                  contentClientFactory,
+                  contentRootStore,
+                  now,
+                }).catch((err: unknown) => {
+                  sendUnexpectedError(res, logger, err);
+                });
+                return;
+              }
+              // Authorized, but no state-changing settings handler is
+              // registered for this route: the standard 404 is the safe
+              // response.
               sendApiNotFound(res);
             },
           ).catch((err: unknown) => {
@@ -399,6 +509,41 @@ export function createApp(options: AppOptions = {}): Server {
         return;
       }
 
+      // Per-repository content root configuration (read): GET
+      // /api/repos/{owner}/{repo}/settings/content-root goes through the
+      // same fail-closed authorization boundary as the content surface it
+      // configures (read access for GET/HEAD, write access for any other
+      // method), and reports the setting from durable server state only —
+      // no upstream request is made.
+      const settingsRef = matchRepositorySettingsRef(pathname);
+      if (settingsRef !== null) {
+        const contentRootPath = `/api/repos/${settingsRef.owner}/${settingsRef.repo}/settings/content-root`;
+        const isContentRootRead = method === 'GET' && pathname === contentRootPath;
+        const requiredAccess: 'read' | 'write' =
+          method === 'GET' || method === 'HEAD' ? 'read' : 'write';
+        void enforceContentBoundary(req, res, settingsRef, requiredAccess, authDeps, logger).then(
+          (outcome) => {
+            if (!outcome.authorized) {
+              // The boundary has already written the safe error response.
+              return;
+            }
+            if (isContentRootRead) {
+              handleContentRootRead(res, settingsRef, {
+                logger,
+                contentRootStore,
+              });
+              return;
+            }
+            // Authorized, but no read settings handler is registered for
+            // this route: the standard 404 remains the safe response.
+            sendApiNotFound(res);
+          },
+        ).catch((err: unknown) => {
+          sendUnexpectedError(res, logger, err);
+        });
+        return;
+      }
+
       if (pathname === '/api/health' && req.method === 'GET') {
         res.writeHead(200, JSON_HEADERS);
         res.end(JSON.stringify({ status: 'ok' }));
@@ -442,6 +587,7 @@ export function createApp(options: AppOptions = {}): Server {
   const server = http.createServer(handler);
   server.on('close', () => {
     stateStore?.close();
+    contentRootStore?.close();
     session?.storage.close();
   });
   return server;
@@ -496,7 +642,16 @@ async function handleContentRead(
   const relativePath = rawPath === null ? '' : rawPath;
 
   const client = contentClientFactory(session.credentials.accessToken);
-  const adapter = createContentAdapter({ client, contentRoot: DEFAULT_CONTENT_ROOT });
+  const adapter = createContentAdapter({
+    client,
+    // The server-resolved content root: the saved per-repository override,
+    // or the built-in default when none is saved or the store is
+    // unavailable. Every article operation shares the same root the
+    // repository picker reports.
+    contentRoot:
+      authDeps.contentRootSettingResolver?.(ref.owner, ref.repo)?.contentRoot ??
+      DEFAULT_CONTENT_ROOT,
+  });
 
   let result: ContentResult;
   try {
@@ -584,7 +739,16 @@ async function handleContentImage(
   }
 
   const client = contentClientFactory(session.credentials.accessToken);
-  const adapter = createContentAdapter({ client, contentRoot: DEFAULT_CONTENT_ROOT });
+  const adapter = createContentAdapter({
+    client,
+    // The server-resolved content root: the saved per-repository override,
+    // or the built-in default when none is saved or the store is
+    // unavailable. Every article operation shares the same root the
+    // repository picker reports.
+    contentRoot:
+      authDeps.contentRootSettingResolver?.(ref.owner, ref.repo)?.contentRoot ??
+      DEFAULT_CONTENT_ROOT,
+  });
 
   let result: ImageFile;
   try {
@@ -618,6 +782,208 @@ async function handleContentImage(
     'Cache-Control': 'no-store',
   });
   res.end(result.bytes);
+}
+
+/**
+ * Handler for `GET /api/repos/{owner}/{repo}/settings/content-root`.
+ *
+ * Called only after `enforceContentBoundary` returned an authorized
+ * outcome. Reports the content root configured for the repository from
+ * durable server state — the saved per-repository override
+ * (`source: 'saved'`) or the built-in default (`source: 'default'`) — and
+ * the configuration revision the repository is at (`0` for the built-in
+ * default, `1` after the first saved override, incrementing with every
+ * save). No upstream request is made: the setting is pure server-side
+ * state, so no authenticated content client is constructed and no session
+ * invalidation path exists here.
+ *
+ * Response (200): `{ "contentRoot": "<root>", "source": "saved" | "default",
+ * "revision": <number> }`.
+ */
+function handleContentRootRead(
+  res: ServerResponse,
+  ref: ContentRepositoryRef,
+  deps: {
+    readonly logger: Logger;
+    readonly contentRootStore: ContentRootStore | null;
+  },
+): void {
+  const body: ContentRootSetting = resolveContentRootSetting(
+    deps.contentRootStore,
+    ref.owner,
+    ref.repo,
+  );
+  res.writeHead(200, JSON_HEADERS);
+  res.end(JSON.stringify(body));
+}
+
+/**
+ * Handler for `PUT /api/repos/{owner}/{repo}/settings/content-root`.
+ *
+ * Called only after the centralized CSRF gate and the write boundary
+ * returned an authorized outcome, so `session` is the exact session state
+ * (including the refreshed access token when one was needed) the
+ * authorization decision was made on. Request body (JSON):
+ *
+ *   { "contentRoot": "Articles" }
+ *
+ * The candidate is a repository-root-relative directory path. Saving runs
+ * two checks in order, and only then persists:
+ *
+ * 1. Validation — the shared path validator (empty root, absolute paths,
+ *    backslashes, control characters, and traversal outside the repository
+ *    root are rejected with `PATH_INVALID` before any client is
+ *    constructed).
+ * 2. Existence — one read-only upstream Contents API call through the
+ *    content adapter's `verifyContentDirectory`: a missing path fails with
+ *    `FILE_NOT_FOUND`; a path that exists but is not a directory (a file,
+ *    a symlink) fails with `PATH_INVALID`.
+ *
+ * Only after both pass is the canonical value written to the durable
+ * per-repository store. A failed or rejected save never writes, so a
+ * previously saved setting always stays intact.
+ *
+ * Body-shape failures (unparseable JSON, a non-object payload, or a
+ * missing/non-string `contentRoot` — including explicit null) are
+ * rejected with 422 `PATH_INVALID` before any client is constructed —
+ * the same established client-input error as the content surface. An
+ * aborted or incomplete upload settles the body reader as 'aborted' and
+ * is answered with nothing; a body over the size cap is rejected with 422
+ * `CONTENT_TOO_LARGE`.
+ *
+ * The authenticated content client is built from the authorized session's
+ * credential — never from a fresh session-storage read (which may still
+ * hold the pre-refresh token) and never from another user's credential.
+ *
+ * Error contract mirrors `handleContentRead`: adapter failures are the
+ * shared safe `ErrorDetail` envelope (no Octokit text, tokens, or file
+ * content); a definitive GitHub 401 (user credential revoked) invalidates
+ * the session through the established session-storage mechanism; ordinary
+ * 403 permission denials and 429 rate limits never invalidate.
+ *
+ * Response on success (200):
+ * `{ "contentRoot": "<canonical root>", "source": "saved", "revision":
+ * <number> }`, where `revision` is the configuration revision the
+ * repository is at after the save (`1` on the first save, the previous
+ * revision plus one on a subsequent save).
+ */
+async function handleContentRootSave(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ref: ContentRepositoryRef,
+  session: StoredSession,
+  deps: {
+    readonly authDeps: AuthRouteDeps;
+    readonly logger: Logger;
+    readonly contentClientFactory: (accessToken: string) => ContentClient;
+    readonly contentRootStore: ContentRootStore | null;
+    readonly now: () => number;
+  },
+): Promise<void> {
+  const { authDeps, logger, contentClientFactory, contentRootStore, now } = deps;
+
+  const raw = await readCreateBody(req);
+  if (!raw.ok) {
+    if (raw.reason === 'too_large') {
+      // A content root candidate is short; an oversized body is a
+      // malformed request. The shared size code applies and is sent
+      // before any JSON parsing or upstream request.
+      sendJsonError(res, errorDetail('CONTENT_TOO_LARGE'));
+      res.once('finish', () => req.destroy());
+    }
+    // 'aborted': the client hung up mid-body; the socket is already gone,
+    // so there is nothing to write.
+    return;
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(raw.text);
+  } catch {
+    sendJsonError(res, errorDetail('PATH_INVALID'));
+    return;
+  }
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    sendJsonError(res, errorDetail('PATH_INVALID'));
+    return;
+  }
+  const fields = payload as Record<string, unknown>;
+  const contentRoot = fields.contentRoot;
+  if (typeof contentRoot !== 'string') {
+    sendJsonError(res, errorDetail('PATH_INVALID'));
+    return;
+  }
+
+  // The store must be available to persist the setting. When session
+  // storage (and its database) is unavailable no authenticated session
+  // can exist in the first place, so this branch is unreachable in
+  // practice; the safe error is the established answer either way.
+  if (contentRootStore === null) {
+    sendUnexpectedError(res, logger, new Error('Content root store unavailable'));
+    return;
+  }
+
+  const client = contentClientFactory(session.credentials.accessToken);
+  // `verifyContentDirectory` operates repository-root-relative, so the
+  // adapter's content root plays no part in the check; the resolved root
+  // is used for uniformity with the other handlers.
+  const adapter = createContentAdapter({
+    client,
+    // The server-resolved content root: the saved per-repository override,
+    // or the built-in default when none is saved or the store is
+    // unavailable. Every article operation shares the same root the
+    // repository picker reports.
+    contentRoot:
+      authDeps.contentRootSettingResolver?.(ref.owner, ref.repo)?.contentRoot ??
+      DEFAULT_CONTENT_ROOT,
+  });
+
+  let canonical: string;
+  try {
+    canonical = await adapter.verifyContentDirectory(ref.owner, ref.repo, contentRoot);
+  } catch (err) {
+    if (err instanceof ContentAdapterError) {
+      if (err.detail.code === 'UNAUTHORIZED') {
+        // A definitive GitHub 401 proves the stored user credential is
+        // invalid or revoked: invalidate the session through the
+        // established session-storage mechanism (same as repository
+        // discovery, the boundary, and the content handlers). 403 and
+        // 429 do not invalidate.
+        if (authDeps.session !== null) {
+          authDeps.session.storage.deleteSession(session.sessionId);
+        }
+        logger.warn({ event: 'session_invalidated', reason: 'github_401' });
+      }
+      // The adapter's ErrorDetail is already the shared safe envelope.
+      sendJsonError(res, err.detail);
+      return;
+    }
+    sendUnexpectedError(res, logger, err);
+    return;
+  }
+
+  // Both checks passed: persist the canonical value. The store
+  // revalidates (defense in depth) and a write failure here never
+  // touches the repository — the durable setting is the only state this
+  // endpoint mutates.
+  let savedRevision: number;
+  try {
+    savedRevision = contentRootStore.set(ref.owner, ref.repo, canonical, now());
+  } catch (err) {
+    sendUnexpectedError(res, logger, err);
+    return;
+  }
+  logger.info({
+    event: 'content_root_saved',
+    owner: ref.owner,
+    repo: ref.repo,
+    contentRoot: canonical,
+    revision: savedRevision,
+  });
+
+  const body: ContentRootSetting = { contentRoot: canonical, source: 'saved', revision: savedRevision };
+  res.writeHead(200, JSON_HEADERS);
+  res.end(JSON.stringify(body));
 }
 
 /**
@@ -712,6 +1078,77 @@ function readCreateBody(
 }
 
 /**
+ * Task 4.3/4.4/4.7 (v5 single-snapshot correction) — resolve the content
+ * root for a content write endpoint from a SINGLE snapshot read.
+ *
+ * Every article write request carries `contentRootRevision`, the
+ * content-root configuration revision the client observed (from
+ * `GET /api/repositories` or the settings read). The server reads the
+ * repository's content-root setting exactly ONCE, taking a single
+ * `{ contentRoot, revision }` snapshot, and uses that same snapshot for BOTH
+ * the staleness check and the destination root. Because the two come from
+ * one read, a setting change between an older check and a destination
+ * lookup can no longer redirect the write to a newly configured root.
+ *
+ * The destination root is ALWAYS the snapshot's root (the exact root the
+ * client observed) — the browser never chooses a write destination. The
+ * carried revision is a staleness token only.
+ *
+ * Returns the snapshot's content root when the write may proceed against it,
+ * or `null` (having already sent the error) when the write is rejected:
+ *
+ * - The server cannot establish a valid setting — the store is unavailable
+ *   or a saved row failed revalidation — and is rejected with `500
+ *   INTERNAL_ERROR`. The built-in default (`src/posts`) applies only when a
+ *   HEALTHY store confirms there is no saved override.
+ * - `contentRootRevision` is missing or malformed (a non-integer or negative
+ *   number): `422 PATH_INVALID` — the token is required and is the same
+ *   client-input error the write endpoints use for every other body-shape
+ *   failure.
+ * - The carried revision is stale: `409 CONTENT_ROOT_CHANGED` carrying the
+ *   snapshot's revision, so the client can refresh its state and retry with
+ *   the current value.
+ *
+ * No upstream request is made for either outcome: the check is pure
+ * server-side state.
+ */
+function resolveWriteContentRoot(
+  res: ServerResponse,
+  contentRootStore: ContentRootStore | null,
+  owner: string,
+  repo: string,
+  fields: Record<string, unknown>,
+): string | null {
+  const snapshot = readContentRootSnapshot(contentRootStore, owner, repo);
+  if (!snapshot.ok) {
+    // Fail closed: the store is unavailable, or a saved row failed
+    // revalidation. The server cannot establish a valid setting, so the
+    // write is rejected before any upstream request. The built-in default
+    // (src/posts) applies only when a HEALTHY store confirms no override.
+    sendJsonError(res, errorDetail('INTERNAL_ERROR'));
+    return null;
+  }
+  const revision = fields.contentRootRevision;
+  if (
+    typeof revision !== 'number' ||
+    !Number.isInteger(revision) ||
+    revision < 0
+  ) {
+    // The token is required: a missing or malformed revision is a malformed
+    // client request, rejected before any upstream call.
+    sendJsonError(res, errorDetail('PATH_INVALID'));
+    return null;
+  }
+  if (revision !== snapshot.revision) {
+    sendJsonError(res, contentRootChangedDetail(snapshot.revision));
+    return null;
+  }
+  // The write lands in the snapshot's root — the exact root the client
+  // observed — never a root re-resolved after the check.
+  return snapshot.contentRoot;
+}
+
+/**
  * Task 4.3 — handler for `POST /api/repos/{owner}/{repo}/content`
  * (file creation).
  *
@@ -744,6 +1181,15 @@ function readCreateBody(
  * over the size cap is rejected with 422 `CONTENT_TOO_LARGE`. `message` is
  * optional: accepted only when omitted or a string.
  *
+ * `contentRootRevision` (a non-negative integer) is REQUIRED: the
+ * content-root configuration revision the client observed. A missing or
+ * malformed revision is rejected with 422 `PATH_INVALID`; a stale revision
+ * (the root changed after the client loaded its state) is rejected with
+ * 409 `CONTENT_ROOT_CHANGED` carrying the current revision — in both cases
+ * before any client is constructed. The destination root is always
+ * server-resolved; the revision only proves the observed root is still
+ * current (the browser never chooses a write destination).
+ *
  * Error contract mirrors `handleContentRead`: adapter failures are the
  * shared safe `ErrorDetail` envelope (no Octokit text, tokens, or file
  * content); a definitive GitHub 401 invalidates the session; 403 and 429
@@ -758,9 +1204,10 @@ async function handleContentCreate(
     readonly authDeps: AuthRouteDeps;
     readonly logger: Logger;
     readonly contentClientFactory: (accessToken: string) => ContentClient;
+    readonly contentRootStore: ContentRootStore | null;
   },
 ): Promise<void> {
-  const { authDeps, logger, contentClientFactory } = deps;
+  const { authDeps, logger, contentClientFactory, contentRootStore } = deps;
 
   const raw = await readCreateBody(req);
   if (!raw.ok) {
@@ -809,8 +1256,22 @@ async function handleContentCreate(
   }
   const commitMessage = message;
 
+  // Resolve the content root from a SINGLE snapshot read: the same snapshot
+  // drives both the staleness check and the destination root, so a setting
+  // change between an older check and a destination lookup can never
+  // redirect the write to a newly configured root.
+  const contentRoot = resolveWriteContentRoot(res, contentRootStore, ref.owner, ref.repo, fields);
+  if (contentRoot === null) {
+    return;
+  }
+
   const client = contentClientFactory(session.credentials.accessToken);
-  const adapter = createContentAdapter({ client, contentRoot: DEFAULT_CONTENT_ROOT });
+  const adapter = createContentAdapter({
+    client,
+    // The snapshot's root — the exact root the client observed, resolved
+    // once and shared by the staleness check and the destination.
+    contentRoot,
+  });
 
   let result: { path: string; sha: string };
   try {
@@ -877,6 +1338,15 @@ async function handleContentCreate(
  * (the socket is already gone). A body over the size cap is rejected with
  * 422 `CONTENT_TOO_LARGE`.
  *
+ * `contentRootRevision` (a non-negative integer) is REQUIRED: the
+ * content-root configuration revision the client observed. A missing or
+ * malformed revision is rejected with 422 `PATH_INVALID`; a stale revision
+ * (the root changed after the client loaded its state) is rejected with
+ * 409 `CONTENT_ROOT_CHANGED` carrying the current revision — in both cases
+ * before any client is constructed. The destination root is always
+ * server-resolved; the revision only proves the observed root is still
+ * current (the browser never chooses a write destination).
+ *
  * Error contract mirrors `handleContentCreate`: adapter failures are the
  * shared safe `ErrorDetail` envelope; a definitive GitHub 401 invalidates
  * the session; 403 and 429 never do.
@@ -890,9 +1360,10 @@ async function handleContentUpdate(
     readonly authDeps: AuthRouteDeps;
     readonly logger: Logger;
     readonly contentClientFactory: (accessToken: string) => ContentClient;
+    readonly contentRootStore: ContentRootStore | null;
   },
 ): Promise<void> {
-  const { authDeps, logger, contentClientFactory } = deps;
+  const { authDeps, logger, contentClientFactory, contentRootStore } = deps;
 
   const raw = await readCreateBody(req);
   if (!raw.ok) {
@@ -934,8 +1405,22 @@ async function handleContentUpdate(
     return;
   }
 
+  // Resolve the content root from a SINGLE snapshot read: the same snapshot
+  // drives both the staleness check and the destination root, so a setting
+  // change between an older check and a destination lookup can never
+  // redirect the write to a newly configured root.
+  const contentRoot = resolveWriteContentRoot(res, contentRootStore, ref.owner, ref.repo, fields);
+  if (contentRoot === null) {
+    return;
+  }
+
   const client = contentClientFactory(session.credentials.accessToken);
-  const adapter = createContentAdapter({ client, contentRoot: DEFAULT_CONTENT_ROOT });
+  const adapter = createContentAdapter({
+    client,
+    // The snapshot's root — the exact root the client observed, resolved
+    // once and shared by the staleness check and the destination.
+    contentRoot,
+  });
 
   let result: { path: string; sha: string };
   try {
@@ -996,6 +1481,15 @@ async function handleContentUpdate(
  * rejected by the adapter's `isBlobSha` validation (422) before any GitHub
  * request. A body over the size cap is rejected with 422 `CONTENT_TOO_LARGE`.
  *
+ * `contentRootRevision` (a non-negative integer) is REQUIRED: the
+ * content-root configuration revision the client observed. A missing or
+ * malformed revision is rejected with 422 `PATH_INVALID`; a stale revision
+ * (the root changed after the client loaded its state) is rejected with
+ * 409 `CONTENT_ROOT_CHANGED` carrying the current revision — in both cases
+ * before any client is constructed. The destination root is always
+ * server-resolved; the revision only proves the observed root is still
+ * current (the browser never chooses a write destination).
+ *
  * Error contract mirrors `handleContentUpdate`: adapter failures are the
  * shared safe `ErrorDetail` envelope (no Octokit text, tokens, or file
  * content); a definitive GitHub 401 invalidates the session; 403 and 429
@@ -1010,9 +1504,10 @@ async function handleContentRename(
     readonly authDeps: AuthRouteDeps;
     readonly logger: Logger;
     readonly contentClientFactory: (accessToken: string) => ContentClient;
+    readonly contentRootStore: ContentRootStore | null;
   },
 ): Promise<void> {
-  const { authDeps, logger, contentClientFactory } = deps;
+  const { authDeps, logger, contentClientFactory, contentRootStore } = deps;
 
   const raw = await readCreateBody(req);
   if (!raw.ok) {
@@ -1053,8 +1548,22 @@ async function handleContentRename(
     return;
   }
 
+  // Resolve the content root from a SINGLE snapshot read: the same snapshot
+  // drives both the staleness check and the destination root, so a setting
+  // change between an older check and a destination lookup can never
+  // redirect the write to a newly configured root.
+  const contentRoot = resolveWriteContentRoot(res, contentRootStore, ref.owner, ref.repo, fields);
+  if (contentRoot === null) {
+    return;
+  }
+
   const client = contentClientFactory(session.credentials.accessToken);
-  const adapter = createContentAdapter({ client, contentRoot: DEFAULT_CONTENT_ROOT });
+  const adapter = createContentAdapter({
+    client,
+    // The snapshot's root — the exact root the client observed, resolved
+    // once and shared by the staleness check and the destination.
+    contentRoot,
+  });
 
   let result: { path: string; sha: string };
   try {

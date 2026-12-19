@@ -9,7 +9,7 @@
 | D-03 | GitHub App with fine-grained permissions, server-side web auth flow | GitHub Apps can be owned by personal accounts; fine-grained `Contents: read/write` + `Metadata: read`; no repository-creation permission. Device Flow and OAuth App rejected (see design A-01) |
 | D-04 | Node.js 24 LTS, self-hosted | Current LTS line; documented in `package.json` engines (`>=24`); end-of-life releases not targeted |
 | D-05 | SQLite (`better-sqlite3`) for sessions; AES-256-GCM encrypted credentials; key in env var | Durable, survives restarts; no external service needed for self-hosting; key outside DB and source control |
-| D-06 | Per-repository content root, default `src/posts`, existing repos may use e.g. `Journal` | Generic CMS must support existing repo layouts; nested directory structures preserved |
+| D-06 | Per-repository content root, default `src/posts`, existing repos may use e.g. `Journal` | Generic CMS must support existing repo layouts; nested directory structures preserved. **Superseded by D-23** (the root is now a persisted, editable per-repository setting, not a fixed default) |
 | D-07 | Explicit API contract: typed endpoints for list/read/create/update, standard error format | Removes the "list or read" ambiguity; frontend and backend can be built against a fixed contract |
 | D-08 | Vitest (unit + mocked integration), Playwright (E2E), opt-in real GitHub integration tests | Vitest pairs with Vite; Playwright for browser flows; real integration tests isolated to a dedicated test repo |
 | D-09 | CSRF protection: per-session random token, `X-CSRF-Token` header on all state-changing requests (POST/PUT/DELETE, incl. logout), `SameSite=Lax` cookie | Same-origin API with session cookies needs explicit CSRF defense; header is the single token location |
@@ -21,6 +21,7 @@
 | D-15 | Markdown preview rendered with an HTML sanitizer (allowlist), XSS regression tests | Prevents stored XSS; `setHTML()`/`innerHTML` not used unsanitized |
 | D-16 | CSRF token required on logout and every state-changing request, via `X-CSRF-Token` header only | Uniform, unambiguous CSRF across all state-changing verbs including logout |
 | D-17 | Integration-test cleanup via dedicated test credential + isolated test subdirectory; no delete in production API | Keeps test isolation without expanding the foundation content API with deletion |
+| D-23 | Per-repository content root persisted server-side: `src/posts` is the fallback when no override is saved; a write-authorized user may save a validated repository-relative root (e.g. `Articles`) via `PUT /api/repos/{owner}/{repo}/settings/content-root`, read back via `GET` on the same endpoint; every article operation resolves the root server-side, never trusting a browser-supplied path; article writes carry the observed configuration `contentRootRevision` and are rejected (`409 CONTENT_ROOT_CHANGED`) if the saved root changed in the meantime — the revision is a staleness token only, the destination is always server-resolved | Supersedes D-06; makes the root editable and durable while keeping path validation fail-closed — the value is validated as a repository-relative directory and confirmed to exist upstream before persisting |
 
 ## Deferred decisions (later changes)
 

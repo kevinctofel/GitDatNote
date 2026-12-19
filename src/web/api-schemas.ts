@@ -38,6 +38,11 @@ export const repositorySchema = z.object({
   owner: z.string(),
   name: z.string(),
   contentRoot: z.string(),
+  // The content-root configuration revision the client must echo back in
+  // article write requests (`contentRootRevision`): `0` for the built-in
+  // default, `1` after the first saved override, incrementing per save.
+  // Optional for backward compatibility; a missing value defaults to 0.
+  contentRootRevision: z.number().int().nonnegative().default(0),
   canRead: z.boolean(),
   canWrite: z.boolean(),
   private: z.boolean(),
@@ -79,3 +84,18 @@ export const contentResultSchema = z.discriminatedUnion("type", [
   fileContentSchema,
   directoryListingSchema,
 ]);
+
+/**
+ * `GET` / `PUT /api/repos/:owner/:repo/settings/content-root` body (shared
+ * `ContentRootSetting`). `source` distinguishes a user-saved override
+ * (`"saved"`) from the built-in fallback (`"default"`). `revision` is the
+ * configuration revision the repository is at (`0` for the built-in
+ * default, `1` after the first saved override, incrementing with every
+ * save) — the value article write requests must echo back. Optional for
+ * backward compatibility; a missing value defaults to 0.
+ */
+export const contentRootSettingSchema = z.object({
+  contentRoot: z.string(),
+  source: z.enum(["saved", "default"]),
+  revision: z.number().int().nonnegative().default(0),
+});

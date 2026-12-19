@@ -308,10 +308,29 @@ and tests. Claims are limited to what the current code actually does.
   write access. Unauthorized repositories receive a safe `403`
   (`REPO_NOT_ALLOWED`); a rejected GitHub token (`401`) invalidates the
   session.
-- **Path validation:** requested paths are relative to the server-resolved
-  content root (default `src/posts`; never browser-supplied) and must stay
-  beneath it. Absolute paths, `..` traversal, backslashes, and control
-  characters are rejected (`PATH_INVALID`).
+- **Content root:** each repository resolves to a single content root,
+  decided server-side. `src/posts` is the **fallback** used when no override
+  has been saved. A user with write access can save a different root via
+  `PUT /api/repos/{owner}/{repo}/settings/content-root`; the value is
+  validated as a repository-relative directory (no absolute paths, `..`,
+  backslashes, or control characters) and must already exist as a directory
+  before it is persisted. `GET /api/repos/{owner}/{repo}/settings/content-root`
+  returns the resolved root (the saved override, else `src/posts`) plus the
+  current configuration `revision`, and `GET /api/repositories` reports the
+  root and `contentRootRevision` per repository.
+- **Stale-write rejection:** article writes (create/update/rename) carry the
+  `contentRootRevision` the client observed. If the saved root changed in the
+  meantime, the server rejects the write with `409`
+  (`CONTENT_ROOT_CHANGED`, carrying the current revision) before touching the
+  repository. The write destination is always the server-resolved root — the
+  revision is only a staleness token; the browser never chooses the
+  destination.
+- **Path validation:** requested paths are relative to the
+  server-resolved content root — the browser never supplies the root — and
+  must stay beneath it. Every article operation (list/read/create/update/
+  rename) resolves the root server-side, so the dashboard and editor always
+  operate on the saved root. Absolute paths, `..` traversal, backslashes,
+  and control characters are rejected (`PATH_INVALID`).
 - **Size limits:** a single Markdown file may not exceed **1 MiB
   (1,048,576 UTF-8 bytes)**; oversized content is rejected as
   `CONTENT_TOO_LARGE` before any upstream write.

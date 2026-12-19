@@ -17,6 +17,9 @@ import { test, expect, type Page } from "@playwright/test";
  *   for the signed-out state);
  * - `GET /api/repositories` → 200 `Repository[]` (owner, name, canRead,
  *   canWrite, …);
+ * - `GET /api/repos/{owner}/{repo}/settings/content-root` → 200 the
+ *   documented content-root settings read (the fixture has no saved
+ *   overrides, so every repository reports the built-in default);
  * - the OAuth start navigation (`/api/auth/github/start`) is answered with a
  *   local, labeled page so no real GitHub network call ever happens.
  *
@@ -30,12 +33,13 @@ const USER = { login: "octo-tester", name: "Octo Tester", avatarUrl: "" };
 /** Two deterministic repositories: a read-only one and a writable one, in the
  * exact `Repository` contract shape. `name` is empty for the first so the
  * "octo-tester" (owner-only) label and the "octo-tester/blog" label are
- * distinguishable. */
+ * distinguishable. `contentRoot` is the server-stamped effective root
+ * (the built-in default — no saved override exists in this fixture). */
 const REPOS = [
   {
     owner: "octo-tester",
     name: "",
-    contentRoot: "",
+    contentRoot: "src/posts",
     canRead: true,
     canWrite: false,
     private: false,
@@ -43,7 +47,7 @@ const REPOS = [
   {
     owner: "octo-tester",
     name: "blog",
-    contentRoot: "",
+    contentRoot: "src/posts",
     canRead: true,
     canWrite: true,
     private: false,
@@ -77,11 +81,30 @@ async function routeRepos(page: Page): Promise<void> {
   );
 }
 
-function trackApiRequests(page: Page): { paths: string[] } {
-  const state = { paths: [] as string[] };
+/** The documented per-repository content-root settings read: the fixture
+ * has no saved overrides, so every repository reports the built-in default.
+ * (The settings endpoint is pure server state — no upstream call implied.) */
+async function routeContentRootSetting(page: Page): Promise<void> {
+  await page.route(/\/settings\/content-root$/, (route) => {
+    if (route.request().method() !== "GET") {
+      return route.abort();
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ contentRoot: "src/posts", source: "default" }),
+    });
+  });
+}
+
+function trackApiRequests(page: Page): { calls: { method: string; path: string }[] } {
+  const state = { calls: [] as { method: string; path: string }[] };
   page.on("request", (request) => {
     if (request.url().includes("/api/")) {
-      state.paths.push(new URL(request.url()).pathname);
+      state.calls.push({
+        method: request.method(),
+        path: new URL(request.url()).pathname,
+      });
     }
   });
   return state;
@@ -175,11 +198,12 @@ test.describe("four-step GitHub onboarding (task 5.1, browser E2E)", () => {
     await expect(writableOption.first()).toBeVisible();
   });
 
-  test("invalid content-root and image-directory input blocks progression and issues no persistence request", async ({
+  test("invalid content-root and image-directory input blocks progression and issues no state-changing request", async ({
     page,
   }) => {
     await routeSession(page, true);
     await routeRepos(page);
+    await routeContentRootSetting(page);
     const api = trackApiRequests(page);
 
     await page.goto("/");
@@ -188,6 +212,11 @@ test.describe("four-step GitHub onboarding (task 5.1, browser E2E)", () => {
     await page.getByRole("radio", { name: /octo-tester/ }).first().check();
     await page.getByRole("button", { name: "Next" }).click();
     await expectStep(page, "Configure the publishing site");
+
+    // The server's effective root is pre-filled for confirmation...
+    await expect(
+      page.locator('input#onboarding-content-root'),
+    ).toHaveValue("src/posts");
 
     // An absolute content root is rejected by the shared path rules.
     await page.locator('input#onboarding-content-root').fill("/");
@@ -207,47 +236,67 @@ test.describe("four-step GitHub onboarding (task 5.1, browser E2E)", () => {
       page.locator("#onboarding-image-dir-error"),
     ).toBeVisible();
 
-    // No site-configuration persistence request was issued.
+    // The settings read is the only configuration-adjacent request the
+    // wizard issues; with invalid input no state-changing request goes out.
     expect(
-      api.paths.some((p) => p.includes("content-root") || p.includes("image")),
-    ).toBe(false);
+      api.calls.filter((c) => c.method !== "GET"),
+      `state-changing /api requests issued: ${JSON.stringify(api.calls)}`,
+    ).toEqual([]);
   });
 
-  test("the summary distinguishes proposed settings from the active configuration and makes no setup-saved claim", async ({
+  test("the summary flags an unsaved content-root change, keeps it distinct from the active root, and blocks completion until it is saved", async ({
     page,
   }) => {
     await routeSession(page, true);
     await routeRepos(page);
+    await routeContentRootSetting(page);
     const api = trackApiRequests(page);
 
     await page.goto("/");
     await openWizard(page);
     await expectStep(page, "Choose a repository");
+    // The first radio is the read-only owner-only repository: an edit there
+    // can never be saved, which is exactly what the summary must explain.
     await page.getByRole("radio", { name: /octo-tester/ }).first().check();
     await page.getByRole("button", { name: "Next" }).click();
     await expectStep(page, "Configure the publishing site");
 
-    // Valid input (relative content root, default image directory) advances.
+    // A valid relative root different from the server's active one.
     await page.locator('input#onboarding-content-root').fill("content");
     await page.getByRole("button", { name: "Next" }).click();
     await expectStep(page, "You're ready");
 
-    // The summary is honest: proposed settings are distinguished from the
-    // active server configuration, and no "saved"/"complete" claim appears.
+    // The summary is honest: the draft is labeled unsaved and kept distinct
+    // from the server's active root...
     const summary = page.locator(".onboarding-step-4");
+    await expect(summary.locator("dd", { hasText: /^content \(unsaved\)$/ })).toBeVisible();
+    await expect(summary.locator(".onboarding-active-root")).toContainText(
+      "The repository's active content root on the server is still",
+    );
+    await expect(summary.locator(".onboarding-active-root code")).toHaveText("src/posts");
+    await expect(summary.locator(".onboarding-active-root")).toContainText(
+      "has not been saved yet",
+    );
+    // ...the read-only repository cannot save it, and the image directory
+    // remains proposed only.
     await expect(summary).toContainText(/proposed/i);
-    await expect(summary).not.toHaveText(/saved|complete/i);
+    await expect(summary.getByText("You don't have write access to this repository")).toBeVisible();
+    // Completion is blocked until the draft is saved or reverted.
+    await expect(page.getByRole("button", { name: "Open the dashboard" })).toBeDisabled();
 
-    // No persistence request was sent for the proposed configuration.
+    // No state-changing request was sent for the unsaved change — only the
+    // documented settings read.
     expect(
-      api.paths.some((p) => p.includes("content-root") || p.includes("image")),
-    ).toBe(false);
+      api.calls.filter((c) => c.method !== "GET"),
+      `state-changing /api requests issued: ${JSON.stringify(api.calls)}`,
+    ).toEqual([]);
   });
 
   test("the layout stays usable at 320px viewport width", async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 640 });
     await routeSession(page, true);
     await routeRepos(page);
+    await routeContentRootSetting(page);
 
     await page.goto("/");
     await openWizard(page);
@@ -268,6 +317,7 @@ test.describe("four-step GitHub onboarding (task 5.1, browser E2E)", () => {
   test("keyboard focus follows step changes", async ({ page }) => {
     await routeSession(page, true);
     await routeRepos(page);
+    await routeContentRootSetting(page);
 
     await page.goto("/");
     await openWizard(page);
@@ -289,6 +339,8 @@ test.describe("four-step GitHub onboarding (task 5.1, browser E2E)", () => {
       contentFocused,
       "tab order must reach the content-root field",
     ).toBe(true);
+    // Replace the pre-filled server root with a valid relative one.
+    await page.locator('input#onboarding-content-root').press("ControlOrMeta+a");
     await page.keyboard.type("content");
 
     // Tab once more, repeatedly, to reach the Next control (focus order within

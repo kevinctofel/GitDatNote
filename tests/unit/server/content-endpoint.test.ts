@@ -536,6 +536,29 @@ async function head(
   return { status: res.status };
 }
 
+/**
+ * The app's client always sends the observed content-root configuration
+ * revision (0 for a repository with no saved override — the built-in
+ * default). These request helpers emulate the client, so they stamp the
+ * field into object payloads that do not already carry it. Non-object
+ * payloads (arrays, bare values, non-JSON) are passed through untouched
+ * so malformed-body tests keep exercising the handler's own validation.
+ */
+function withContentRootRevision(rawBody: string): string {
+  try {
+    const parsed: unknown = JSON.parse(rawBody);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      if (!('contentRootRevision' in obj)) {
+        return JSON.stringify({ ...obj, contentRootRevision: 0 });
+      }
+    }
+  } catch {
+    // Not valid JSON — leave untouched.
+  }
+  return rawBody;
+}
+
 async function post(
   h: Harness,
   path: string,
@@ -551,7 +574,7 @@ async function post(
   const res = await fetch(h.base + path, {
     method: 'POST',
     headers,
-    body: rawBody,
+    body: withContentRootRevision(rawBody),
   });
   const body = await res.text();
   let json: unknown = null;
@@ -585,7 +608,7 @@ async function put(
   const res = await fetch(h.base + path, {
     method: 'PUT',
     headers,
-    body: rawBody,
+    body: withContentRootRevision(rawBody),
   });
   const body = await res.text();
   let json: unknown = null;
@@ -2939,5 +2962,217 @@ describe('content endpoint — image read (Task 4.2, repository-image scenario)'
     const res = await get(h, `${IMAGE_URL}?path=Images/photo.png`, cookie);
     expect(res.status).toBe(200);
     expect(h.factoryTokens).toEqual([REFRESHED_ACCESS_TOKEN]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 11) Stale-write guard — content-root revision (review finding)      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A saved content-root override carries a monotonically increasing
+ * revision. Clients echo the revision they observed when they list the
+ * repository; a write carrying a revision older than the stored one
+ * means the root changed under the client's feet (e.g. a settings save
+ * in another tab), and the server must reject it — without letting the
+ * browser choose where the write lands.
+ */
+describe('content endpoint — stale-write guard after a root change (integration)', () => {
+  const SETTINGS_URL = `/api/repos/${LOGIN}/notes/settings/content-root`;
+
+  /** Save `root` as the repository's content root (one upstream verification). */
+  async function saveRoot(
+    h: Harness,
+    cookie: string,
+    csrf: string,
+    root: string,
+  ): Promise<void> {
+    const saved = await put(
+      h,
+      SETTINGS_URL,
+      cookie,
+      csrf,
+      JSON.stringify({ contentRoot: root }),
+    );
+    expect(saved.status).toBe(200);
+    expect(saved.json).toEqual({
+      contentRoot: root,
+      source: 'saved',
+      revision: 1,
+    });
+  }
+
+  it('rejects a create carrying the pre-change revision with 409 CONTENT_ROOT_CHANGED, before any client is built', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    const csrf = await csrfTokenFor(h, cookie);
+    h.setContentFixture({
+      data: { Articles: [] /* a directory: the Contents API answers with an entry array */ },
+      create: {},
+    });
+    // The save moves the stored revision 0 → 1. A client that listed the
+    // repository before this save still carries revision 0.
+    await saveRoot(h, cookie, csrf, 'Articles');
+
+    const stale = await post(
+      h,
+      CONTENT_URL,
+      cookie,
+      csrf,
+      JSON.stringify({
+        path: '2026/stale.md',
+        content: '# Stale',
+        contentRootRevision: 0,
+      }),
+    );
+    expect(stale.status).toBe(409);
+    expect(stale.code).toBe('CONTENT_ROOT_CHANGED');
+    const error = (stale.json as { error: Record<string, unknown> }).error;
+    expect(error.currentRevision).toBe(1);
+    expect(error.retryable).toBe(false);
+    // The guard fires before the content client is constructed: the only
+    // upstream request is the save's own directory verification, and no
+    // write was attempted.
+    expect(h.requestedPaths).toEqual(['Articles']);
+    expect(h.createdCalls).toEqual([]);
+    await closeHarness(h);
+  });
+
+  it('rejects an update and a rename carrying a stale revision with 409 before any write', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    const csrf = await csrfTokenFor(h, cookie);
+    h.setContentFixture({
+      data: {
+        Articles: [] /* a directory: the Contents API answers with an entry array */,
+        'Articles/note.md': fileFixture('# old', BLOB_SHA),
+      },
+      create: { sha: NEW_SHA },
+    });
+    await saveRoot(h, cookie, csrf, 'Articles');
+
+    const staleUpdate = await put(
+      h,
+      CONTENT_URL,
+      cookie,
+      csrf,
+      JSON.stringify({
+        path: 'note.md',
+        content: '# newer',
+        expectedSha: BLOB_SHA,
+        contentRootRevision: 0,
+      }),
+    );
+    expect(staleUpdate.status).toBe(409);
+    expect(staleUpdate.code).toBe('CONTENT_ROOT_CHANGED');
+
+    const staleRename = await post(
+      h,
+      `${CONTENT_URL}/rename`,
+      cookie,
+      csrf,
+      JSON.stringify({
+        fromPath: 'note.md',
+        toPath: 'renamed.md',
+        expectedSha: BLOB_SHA,
+        contentRootRevision: 0,
+      }),
+    );
+    expect(staleRename.status).toBe(409);
+    expect(staleRename.code).toBe('CONTENT_ROOT_CHANGED');
+
+    expect(h.createdCalls).toEqual([]);
+    await closeHarness(h);
+  });
+
+  it('accepts a write carrying the current revision and lands it under the server-resolved root', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    const csrf = await csrfTokenFor(h, cookie);
+    h.setContentFixture({
+      data: { Articles: [] /* a directory: the Contents API answers with an entry array */ },
+      create: {},
+    });
+    await saveRoot(h, cookie, csrf, 'Articles');
+
+    const ok = await post(
+      h,
+      CONTENT_URL,
+      cookie,
+      csrf,
+      JSON.stringify({
+        path: '2026/new.md',
+        content: '# New',
+        contentRootRevision: 1,
+      }),
+    );
+    expect(ok.status).toBe(201);
+    expect(ok.json).toEqual({ path: '2026/new.md', sha: NEW_SHA });
+    // The relative path was joined under the saved root: the browser
+    // supplied `2026/new.md`, the server decided it is `Articles/...`.
+    expect(h.createdCalls).toEqual([
+      {
+        path: 'Articles/2026/new.md',
+        message: 'Create 2026/new.md',
+        content: Buffer.from('# New', 'utf8').toString('base64'),
+      },
+    ]);
+    await closeHarness(h);
+  });
+
+  it('rejects a write with a missing or non-numeric revision with 422 PATH_INVALID', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    const csrf = await csrfTokenFor(h, cookie);
+    h.setContentFixture({ data: {}, create: {} });
+    // Raw requests (the test helpers stamp the field the way the real
+    // client does, so the missing-value cases need bare fetch).
+    for (const raw of [
+      JSON.stringify({ path: 'note.md', content: 'x' }),
+      JSON.stringify({ path: 'note.md', content: 'x', contentRootRevision: '1' }),
+      JSON.stringify({ path: 'note.md', content: 'x', contentRootRevision: -1 }),
+    ]) {
+      const res = await fetch(h.base + CONTENT_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          cookie,
+          'X-CSRF-Token': csrf,
+        },
+        body: raw,
+      });
+      const body = await res.text();
+      const json = JSON.parse(body) as Record<string, unknown>;
+      expect(res.status).toBe(422);
+      const code =
+        typeof json.code === 'string'
+          ? json.code
+          : (json.error as Record<string, unknown> | undefined)?.code;
+      expect(code).toBe('PATH_INVALID');
+    }
+    expect(h.requestedPaths).toEqual([]);
+    expect(h.createdCalls).toEqual([]);
+    await closeHarness(h);
+  });
+
+  it('keeps accepting the default-revision (0) for a repository with no saved override', async () => {
+    const h = await createHarness();
+    const cookie = await completeSignin(h);
+    const csrf = await csrfTokenFor(h, cookie);
+    h.setContentFixture({ data: {}, create: {} });
+    const res = await post(
+      h,
+      CONTENT_URL,
+      cookie,
+      csrf,
+      JSON.stringify({
+        path: 'note.md',
+        content: 'x',
+        contentRootRevision: 0,
+      }),
+    );
+    expect(res.status).toBe(201);
+    expect(h.createdCalls[0].path).toBe('src/posts/note.md');
+    await closeHarness(h);
   });
 });

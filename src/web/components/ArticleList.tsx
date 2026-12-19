@@ -700,6 +700,7 @@ function EditorView({
   repoName,
   repoOwner,
   repoContentRoot,
+  repoContentRootRevision,
   client,
   canWrite,
   writeDeniedReason,
@@ -719,6 +720,14 @@ function EditorView({
   repoOwner: string;
   /** The selected repository's content root (preview image-route context). */
   repoContentRoot: string;
+  /**
+   * The selected repository's content-root configuration revision (the
+   * staleness token the write endpoints send back to the server, which
+   * rejects a write with 409 CONTENT_ROOT_CHANGED when the saved root
+   * changed after the repository list loaded). Defaults to 0 — the value
+   * for a repository with no saved override — when absent.
+   */
+  repoContentRootRevision?: number;
   /** Task 4.3: the API client used by the Save/Publish PUTs. */
   client: ApiClient;
   /** Task 4.3: RepositoryProvider write authorization for this repository. */
@@ -820,6 +829,16 @@ function EditorView({
   // Duplicate-submission guard: a second click while a save is in flight is
   // ignored, so at most one PUT is ever issued at a time.
   const saveInFlightRef = useRef(false);
+  // Draft generation (post-review correction): bumped on every change to
+  // the editor's editable state (title, body, status, Details fields). A
+  // save captures the generation it started from; when the save resolves,
+  // a higher generation means the user has a newer draft, and the success
+  // path must not clobber that draft with the held save's baseline (the
+  // status confirmation, serialization baseline, and last-saved snapshot).
+  const draftGenRef = useRef(0);
+  useEffect(() => {
+    draftGenRef.current += 1;
+  }, [body, title, statusDraft, description, date, tags]);
   // The last attempted action — the failure banner's retry repeats it.
   const lastSaveModeRef = useRef<SaveMode>("save");
   // Task 4.4: the failure banner's retry is offered only when the
@@ -1050,6 +1069,12 @@ function EditorView({
     date: string;
     tags: string[];
   } | null>(null);
+  // Whether a confirmed write (save or publish) has landed in this editor
+  // session. The SHA label's "retained for the follow-up save work" suffix is
+  // driven by this flag, not by lastSaved: lastSaved is the draft snapshot and
+  // is deliberately left untouched when a held save resolves after the draft
+  // changed, yet that write did confirm a SHA.
+  const [saveLanded, setSaveLanded] = useState(false);
   // Task 4.5: the Details fields' baselines. An empty date field is a
   // no-op (it keeps the file's date), so its baseline is the file's date
   // whenever no date edit was sent.
@@ -1332,6 +1357,11 @@ function EditorView({
         return;
       }
       lastSaveModeRef.current = mode;
+      // Capture the draft generation this save starts from: any user edit
+      // after this point (body, title, status, Details) bumps the
+      // generation, and the success path below must preserve the newer
+      // draft instead of resetting it to this save's values.
+      const draftGenerationAtSave = draftGenRef.current;
       saveInFlightRef.current = true;
       setSaveState("saving");
       setSaveError(null);
@@ -1358,32 +1388,55 @@ function EditorView({
           baseSha,
           csrfToken,
           isPublish ? `Publish "${newTitle}"` : `Update "${newTitle}"`,
+          // Stale-write token: the content-root revision observed with the
+          // repository list. The server rejects this write with
+          // CONTENT_ROOT_CHANGED if the saved root changed in the meantime;
+          // the destination root is always server-resolved.
+          repoContentRootRevision ?? 0,
         );
         // The displayed status, SHA, and save baseline advance only after
         // the server confirms the write.
         setBaseSha(result.sha);
-        // Task 4.5: the status display advances to what the save wrote.
+        // A write was confirmed (whether or not the draft changed while it
+        // was held): the SHA label drops the "retained for the follow-up
+        // save work" suffix.
+        setSaveLanded(true);
+        // Task 4.5: the status display advances to what the save wrote
+        // (the server file's confirmed state, not the draft's).
         setPostStatus(statusForSave);
-        // Task 4.5: confirm the intended status to the saved value, so the
-        // Details select and the status pill agree after a successful save.
-        setStatusDraft(statusForSave);
-        // Task 4.5: the confirmed write becomes the serialization baseline,
-        // so a later body-only save serializes from the file that already
-        // carries the saved Details fields — never the original bytes.
-        setSerializationBase(nextContent);
+        if (draftGenRef.current === draftGenerationAtSave) {
+          // The draft did not change while this save was in flight: confirm
+          // the intended status, advance the serialization baseline, and
+          // take the last-saved snapshot — the draft now equals the file.
+          // Task 4.5: confirm the intended status to the saved value, so
+          // the Details select and the status pill agree after a successful
+          // save.
+          setStatusDraft(statusForSave);
+          // Task 4.5: the confirmed write becomes the serialization
+          // baseline, so a later body-only save serializes from the file
+          // that already carries the saved Details fields — never the
+          // original bytes.
+          setSerializationBase(nextContent);
+          setLastSaved({
+            title: newTitle,
+            body,
+            status: statusForSave,
+            description: nextDescription,
+            date: edits?.date ?? "",
+            tags:
+              edits?.tags ?? (lastSaved === null ? source.tags : lastSaved.tags),
+          });
+        }
         // The slug is the file's basename and is read-only in the editor;
-        // the path is always preserved, so re-sync the field to the confirmed
-        // basename (a no-op when it already matches).
+        // the path is always preserved, so re-sync the field to the
+        // confirmed basename (a no-op when it already matches).
         setSlugDraft(fileSlug);
-        setLastSaved({
-          title: newTitle,
-          body,
-          status: statusForSave,
-          description: nextDescription,
-          date: edits?.date ?? "",
-          tags:
-            edits?.tags ?? (lastSaved === null ? source.tags : lastSaved.tags),
-        });
+        // When the draft changed while the save was held (the generation
+        // advanced), the status confirmation, serialization baseline, and
+        // last-saved snapshot above are deliberately skipped: the newer
+        // draft's live state is preserved, the baseline stays where the
+        // user's edit started from, so the newer edit is correctly shown
+        // as unsaved and the next save serializes it.
         setSaveState("saved");
       } catch (err) {
         const apiDetail = err instanceof ApiError ? err.detail : null;
@@ -1441,6 +1494,7 @@ function EditorView({
       fileSlug,
       lastSaved,
       source,
+      repoContentRootRevision,
     ],
   );
 
@@ -1501,6 +1555,11 @@ function EditorView({
         toPath,
         baseSha,
         csrfToken,
+        // No commit message for renames.
+        undefined,
+        // Stale-write token: the content-root revision observed with the
+        // repository list (same contract as the save PUTs).
+        repoContentRootRevision ?? 0,
       );
       // Adopt the returned blob SHA; the parent binds the response to this
       // article (`path`) and adopts the confirmed content (the bytes the
@@ -1594,6 +1653,7 @@ function EditorView({
     onRename,
     onRenameStart,
     editorInstanceId,
+    repoContentRootRevision,
   ]);
 
   // Task 4.4: "Keep editing" closes the conflict dialog and preserves the
@@ -2454,9 +2514,9 @@ function EditorView({
         className="article-editor-sha"
         aria-label={`Latest blob SHA ${baseSha}`}
       >
-        {lastSaved === null
-          ? `Blob SHA ${baseSha} — retained for the follow-up save work.`
-          : `Blob SHA ${baseSha}`}
+        {saveLanded || lastSaved !== null
+          ? `Blob SHA ${baseSha}`
+          : `Blob SHA ${baseSha} — retained for the follow-up save work.`}
       </span>
     </div>
   );
@@ -2832,6 +2892,9 @@ export function ArticleList({
           content,
           csrfToken,
           `Create draft "${title}"`,
+          // Stale-write token: the content-root revision observed with the
+          // repository list (same contract as the save PUTs).
+          selected.contentRootRevision ?? 0,
         )
         .then((created) => {
           // Stale-response guard: if the user switched repositories or
@@ -3255,6 +3318,7 @@ export function ArticleList({
             repoName={selected.name}
             repoOwner={selected.owner}
             repoContentRoot={selected.contentRoot}
+            repoContentRootRevision={selected.contentRootRevision ?? 0}
             client={client}
             canWrite={canWrite}
             writeDeniedReason={writeDeniedReason}

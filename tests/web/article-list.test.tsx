@@ -43,6 +43,7 @@ import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ApiError } from "../../src/web/api";
 import type { ApiClient, SessionOutcome } from "../../src/web/api";
+import { contentRootChangedDetail } from "../../src/shared/errors";
 import { formatArticleDate } from "../../src/web/articles";
 import type {
   ContentResult,
@@ -4833,6 +4834,133 @@ Edited draft body.
       mounted.unmount();
     }
   });
+
+  it("a held save that resolves after the draft changed keeps the newer draft (no baseline advance)", async () => {
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      deferUpdate: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      // Append to the existing body (do not replace it): the held save's
+      // draft and the newer draft both keep the original body text, so the
+      // second save's serialized content must still contain it.
+      const bodyCanvas = canvas(editor);
+      await setField(bodyCanvas, `${bodyCanvas.value}Extra\n`);
+      await act(async () => { saveButton(editor).click(); });
+      expect(statusLine(editor)).toBe("Saving…");
+
+      // While the save is held, the draft changes: the Details description
+      // is edited, so the draft generation advances past the save's
+      // snapshot.
+      const description = editor.querySelector<HTMLInputElement>("#article-editor-description");
+      if (description === null) throw new Error("no description input rendered");
+      await setField(description, "A newer description.");
+      await flush();
+      expect(description.value).toBe("A newer description.");
+
+      // The held save resolves.
+      made.resolveUpdate({ path: "alpha.md", sha: "new-sha-2" });
+      await flush();
+
+      // The newer draft is preserved: the description edit is still in the
+      // form and the line shows it as unsaved (the save's values did not
+      // reset it or advance the baseline), while the confirmed write still
+      // advanced the SHA and settled the save state — no wedged
+      // "Saving…" line, and the save button is usable again.
+      expect(description.value).toBe("A newer description.");
+      expect(statusLine(editor)).toBe("Unsaved changes");
+      expect(shaLabel(editor)).toBe("Blob SHA new-sha-2");
+      expect(saveButton(editor).disabled).toBe(false);
+
+      // The next save serializes the NEWER draft, not the held save's
+      // values.
+      await act(async () => { saveButton(editor).click(); });
+      await flush();
+      const second = made.updateCalls[1];
+      if (second === undefined) throw new Error("second save was not issued");
+      expect(second.content).toContain('description: "A newer description."');
+      expect(second.content).toContain("Extra");
+      expect(second.content).toContain("Alpha body text for excerpt.");
+      expect(second.expectedSha).toBe("new-sha-2");
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("an in-flight save cannot be abandoned by switching repositories; the held save settles in the original repository", async () => {
+    const wiki: Repository = {
+      owner: "octo",
+      name: "wiki",
+      contentRoot: "",
+      canRead: true,
+      canWrite: true,
+      private: false,
+    };
+    const wikiFiles: Record<string, string> = {
+      "octo/wiki/alpha.md": `---
+title: "Alpha: First Post"
+description: "Wiki copy."
+date: 2026-01-05
+draft: true
+---
+# Alpha
+
+Wiki alpha body.
+`,
+    };
+    const made = makeContentClient({
+      repos: [BLOG, wiki],
+      files: { ...BLOG_FILES, ...wikiFiles },
+      sessionWithToken: true,
+      deferUpdate: true,
+    });
+    const mounted = await renderApp(made.client);
+    const originalConfirm = window.confirm;
+    let confirmCalls = 0;
+    window.confirm = () => {
+      confirmCalls += 1;
+      return true;
+    };
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      await setField(canvas(editor), "Extra\n");
+      await act(async () => { saveButton(editor).click(); });
+      expect(statusLine(editor)).toBe("Saving…");
+
+      // The save is in flight. Switching to the identical-title repository
+      // consults the shared exit guard: even a confirm does not proceed, so
+      // the in-flight save can never be abandoned and its result can never
+      // be adopted by another repository's editor.
+      await selectRepo(mounted.host, "octo", "wiki");
+      await flush();
+      expect(confirmCalls).toBe(1);
+      const stillEditor = mounted.host.querySelector<HTMLElement>(".article-editor");
+      expect(stillEditor).not.toBeNull();
+      expect(statusLine(stillEditor!)).toBe("Saving…");
+      expect(made.updateCalls).toHaveLength(1);
+
+      // The held save settles in the ORIGINAL repository.
+      made.resolveUpdate({ path: "alpha.md", sha: "new-sha-2" });
+      await flush();
+      const adopted = mounted.host.querySelector<HTMLElement>(".article-editor")!;
+      expect(statusLine(adopted)).toBe("Saved ✓");
+      expect(shaLabel(adopted)).toBe("Blob SHA new-sha-2");
+
+      // Now clean: the switch proceeds without a second prompt.
+      await selectRepo(mounted.host, "octo", "wiki");
+      await flush();
+      expect(confirmCalls).toBe(1);
+    } finally {
+      window.confirm = originalConfirm;
+      mounted.unmount();
+    }
+  });
 });
 
 describe("article editor — Task 4.4 error states", () => {
@@ -4886,6 +5014,15 @@ describe("article editor — Task 4.4 error states", () => {
     retryable: false,
     status: 403,
   };
+
+  // The real 409 stale-write contract: HTTP 409, error.code
+  // "CONTENT_ROOT_CHANGED", error.currentRevision = the repository's current
+  // content-root revision, error.retryable = false. Built by the shared
+  // contentRootChangedDetail builder so the server's exact envelope is traced
+  // through ApiClient into the editor. The editor observed revision 0 (BLOG
+  // carries no saved override); the repository's root has since changed to
+  // revision 1, so the editor's in-flight write is stale.
+  const CONTENT_ROOT_CHANGED_DETAIL = contentRootChangedDetail(1);
 
   // The remote version of alpha.md: the ONLY difference from the opened
   // version is a front-matter change (description). That is what lets the
@@ -5067,6 +5204,67 @@ Alpha body text for excerpt.
       expect(made.updateCalls.every((c) => c.expectedSha !== "sha-remote-new")).toBe(true);
       // The server answers 409 again — the dialog reopens.
       expect(conflictDialogOf(editor)).not.toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a 409 CONTENT_ROOT_CHANGED shows the recovery message, preserves the draft, and does not retry the write under the new root", async () => {
+    window.innerWidth = 1024;
+    // The editor observed contentRootRevision 0 (BLOG has no saved override,
+    // so its content-root revision is 0). The repository's content root has
+    // since changed to revision 1, so this editor's in-flight write is stale:
+    // the mock client answers 409 CONTENT_ROOT_CHANGED for any update.
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateReject: CONTENT_ROOT_CHANGED_DETAIL,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openLoadedBlog(mounted.host);
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const title = titleInputOf(editor);
+      const canvas = canvasOf(editor);
+      // Local draft edits that must survive the failed write.
+      await setField(title, "Alpha: First Post (local)");
+      await setField(canvas, "# Alpha\n\nLocal edit that must survive.\n");
+
+      await clickButton(saveButtonOf(editor));
+
+      // (3) Exactly one write was issued — the editor did NOT re-issue the
+      //     write under the new root (no automatic retry on a stale write,
+      //     and the server marks it non-retryable).
+      expect(made.updateCalls.length).toBe(1);
+
+      // (1) The recovery message is the server's CONTENT_ROOT_CHANGED copy,
+      //     surfaced in the error banner (role=alert) — not a generic
+      //     failure, and not a SHA-conflict choice dialog.
+      const banner = saveErrorBannerOf(editor);
+      expect(banner).not.toBeNull();
+      expect(banner!.getAttribute("role")).toBe("alert");
+      expect(banner!.querySelector("span")!.textContent).toBe(
+        "The content root for this repository changed while you were editing. The write was not applied. Review the article list and try saving again.",
+      );
+      // The status line reports the failed write (not "Saving…" / "Saved ✓").
+      expect(statusLineOf(editor)).toBe("Save failed.");
+      // The server marks the failure non-retryable: no banner retry is
+      // offered (the write must not be silently re-attempted under the new
+      // root).
+      expect(banner!.querySelector(".article-editor-save-retry")).toBeNull();
+      // A content-root conflict is not a SHA conflict: no conflict dialog
+      // opens and no expectedSha is adopted from the response.
+      expect(editor.querySelector(".article-editor-conflict")).toBeNull();
+
+      // (2) The exact local draft survives the failed write.
+      expect(title.value).toBe("Alpha: First Post (local)");
+      expect(canvas.value).toBe("# Alpha\n\nLocal edit that must survive.\n");
+
+      // The write flight is released: Save is available again for a manual
+      // retry, yet the editor never auto-issued a second write.
+      expect(saveButtonOf(editor).disabled).toBe(false);
+      expect(made.updateCalls.length).toBe(1);
     } finally {
       mounted.unmount();
     }

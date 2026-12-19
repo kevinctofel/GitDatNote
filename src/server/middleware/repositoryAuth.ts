@@ -72,6 +72,29 @@ export function matchContentRepositoryRef(pathname: string): ContentRepositoryRe
 }
 
 /**
+ * The per-repository content-root configuration route shape (exact path):
+ * `/api/repos/{owner}/{repo}/settings/content-root`. The setting is scoped
+ * to the authorized repository, exactly like the content surface it
+ * configures, and goes through the same `enforceContentBoundary` gate.
+ */
+const REPOSITORY_SETTINGS_PATTERN =
+  /^\/api\/repos\/([^/]+)\/([^/]+)\/settings\/content-root$/;
+
+/**
+ * Parse `{owner, repo}` from a content-root configuration path, or `null`
+ * when the path is not one. Owner/repo are validated again inside
+ * `authorizeRepository` before any upstream request.
+ */
+export function matchRepositorySettingsRef(pathname: string): ContentRepositoryRef | null {
+  const match = pathname.match(REPOSITORY_SETTINGS_PATTERN);
+  if (match === null) return null;
+  const owner = match[1] ?? '';
+  const repo = match[2] ?? '';
+  if (owner.length === 0 || repo.length === 0) return null;
+  return { owner, repo };
+}
+
+/**
  * The outcome of a content-boundary check.
  *
  * When the request is authorized, the result carries the exact session

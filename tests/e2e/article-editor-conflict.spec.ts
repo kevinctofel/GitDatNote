@@ -116,6 +116,30 @@ function shaConflict(currentSha: string) {
   };
 }
 
+/**
+ * The server's real 409 envelope for a stale content-root revision: the
+ * repository's content root changed after the repository list loaded, so the
+ * editor's in-flight write (observed revision 0) is stale. Carries the
+ * repository's current revision so the client can refresh its state.
+ */
+function contentRootChanged(currentRevision: number) {
+  return {
+    status: 409,
+    contentType: "application/json",
+    body: JSON.stringify({
+      error: {
+        code: "CONTENT_ROOT_CHANGED",
+        message:
+          "The content root for this repository changed while you were editing. " +
+            "The write was not applied. Review the article list and try saving again.",
+        retryable: false,
+        status: 409,
+        currentRevision,
+      },
+    }),
+  };
+}
+
 function okUpdate(sha: string) {
   return {
     status: 200,
@@ -411,5 +435,76 @@ Local edit that must survive.
     expect(next.expectedSha).toBe(REMOTE_SHA);
     await expect(statusLine(page)).toHaveText("Saved ✓");
     await expect(shaLabel(page)).toContainText("sha-after-reload-save");
+  });
+
+  test("a stale-root save (409 CONTENT_ROOT_CHANGED) preserves the draft, explains the conflict, and issues no automatic retry under the new root", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const filesRef = {
+      current: {
+        "alpha.md": { content: ALPHA, sha: "sha-x" },
+        "beta.md": { content: BETA, sha: "sha-x" },
+      },
+    };
+    const puts: CapturedPut[] = [];
+    await routeSession(page);
+    await routeRepos(page);
+    await routeContent(page, filesRef);
+    await page.route(`**/api/repos/${OWNER}/${BLOG}/content`, (route) => {
+      if (!capturePut(route, puts)) return route.fallback();
+      // The repository's content root changed after the repository list
+      // loaded: the editor's in-flight write (observed revision 0) is
+      // stale, and the server rejects it with 409 CONTENT_ROOT_CHANGED.
+      return route.fulfill(contentRootChanged(1));
+    });
+    await openArticlesAndSelectBlog(page);
+    await openEditorFor(page, "Alpha: First Post");
+
+    const localTitle = "Alpha: First Post (local)";
+    const localBody = "# Alpha\n\nLocal edit that must survive.\n";
+    await titleInput(page).fill(localTitle);
+    await canvas(page).fill(localBody);
+    await saveButton(page).click();
+
+    // Exactly one write was issued — the editor did NOT re-issue the write
+    // under the new root (no automatic retry on a stale write, and the
+    // server marks it non-retryable). The stale write carried revision 0.
+    await expect.poll(() => puts.length).toBe(1);
+    const sent = JSON.parse(puts[0]!.body ?? "null");
+    expect(sent.contentRootRevision).toBe(0);
+    expect(sent.path).toBe("alpha.md");
+
+    // (1) The conflict is explained to the user: the server's
+    // CONTENT_ROOT_CHANGED copy is surfaced in the error banner — not a
+    // generic failure, and not a SHA-conflict choice dialog.
+    const banner = page.locator(".article-editor-save-error");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText(
+      "The content root for this repository changed while you were editing. " +
+        "The write was not applied. Review the article list and try saving again.",
+    );
+    // The status line reports the failed write (not "Saving…" / "Saved ✓").
+    await expect(statusLine(page)).toHaveText("Save failed.");
+    // The server marks the failure non-retryable: no banner retry is
+    // offered (the write must not be silently re-attempted under the new
+    // root).
+    await expect(page.locator(".article-editor-save-retry")).toHaveCount(0);
+    // A content-root conflict is not a SHA conflict: no conflict dialog
+    // opens and no expectedSha is adopted from the response.
+    await expect(page.locator(".article-editor-conflict")).toHaveCount(0);
+    // The baseline SHA is unchanged — the 409's currentRevision was never
+    // adopted as the draft's baseline.
+    await expect(shaLabel(page)).toContainText("sha-x");
+
+    // (2) The exact local draft survives the failed write.
+    await expect(titleInput(page)).toHaveValue(localTitle);
+    await expect(canvas(page)).toHaveValue(localBody);
+
+    // (3) The write flight is released: Save is available again for a
+    // manual retry, yet the editor never auto-issued a second write.
+    await expect(saveButton(page)).toBeEnabled();
+    await page.waitForTimeout(300);
+    expect(puts.length).toBe(1);
   });
 });

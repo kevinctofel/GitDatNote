@@ -376,7 +376,7 @@ test.describe("article editor rename (slug) — task 4.7", () => {
     expect(rn.headers["x-csrf-token"]).toBe(CSRF_TOKEN);
     expect(rn.headers["content-type"]).toBe("application/json");
     const sent = JSON.parse(rn.body ?? "null");
-    expect(sent).toEqual({ fromPath: "alpha.md", toPath: "alpha-rename.md", expectedSha: BASE_SHA });
+    expect(sent).toEqual({ fromPath: "alpha.md", toPath: "alpha-rename.md", expectedSha: BASE_SHA, contentRootRevision: 0 });
 
     // Success: the button returns to "Rename", the slug and the remounted
     // editor's content/SHA are exact, and the editor is clean.
@@ -440,6 +440,7 @@ test.describe("article editor rename (slug) — task 4.7", () => {
       fromPath: "alpha.md",
       toPath: "alpha-rename.md",
       expectedSha: SAVED_SHA,
+      contentRootRevision: 0,
     });
 
     // Immediately after the remount (before any new edit): the exact saved
@@ -499,6 +500,7 @@ test.describe("article editor rename (slug) — task 4.7", () => {
       fromPath: "alpha.md",
       toPath: "alpha-rename.md",
       expectedSha: BASE_SHA,
+      contentRootRevision: 0,
     });
     await backToList(page);
   });
@@ -560,6 +562,7 @@ test.describe("article editor rename (slug) — task 4.7", () => {
       fromPath: "alpha.md",
       toPath: "alpha-rename.md",
       expectedSha: BASE_SHA,
+      contentRootRevision: 0,
     });
   });
 
@@ -629,6 +632,7 @@ test.describe("article editor rename (slug) — task 4.7", () => {
       fromPath: "shared.md",
       toPath: "shared2.md",
       expectedSha: BASE_SHA,
+      contentRootRevision: 0,
     });
     expect(renames1.length).toBe(0); // repository 1 was never touched
 
@@ -699,7 +703,7 @@ Server-changed body.
     await slugInput(page).fill("alpha-rename");
     await renameButton(page).click();
     await expect.poll(() => renames.length).toBe(1);
-    expect(JSON.parse(renames[0]!.body ?? "null")).toEqual({ fromPath: "alpha.md", toPath: "alpha-rename.md", expectedSha: BASE_SHA });
+    expect(JSON.parse(renames[0]!.body ?? "null")).toEqual({ fromPath: "alpha.md", toPath: "alpha-rename.md", expectedSha: BASE_SHA, contentRootRevision: 0 });
     await expect(conflictDialog(page)).toBeVisible();
 
     // Reload: the editor adopts the server copy and its SHA.
@@ -713,7 +717,7 @@ Server-changed body.
     await renameButton(page).click();
     await expect(renameButton(page)).toHaveText("Renaming…");
     await expect.poll(() => renames.length).toBe(2);
-    expect(JSON.parse(renames[1]!.body ?? "null")).toEqual({ fromPath: "alpha.md", toPath: "alpha-rename.md", expectedSha: SERVER_CHANGED_SHA });
+    expect(JSON.parse(renames[1]!.body ?? "null")).toEqual({ fromPath: "alpha.md", toPath: "alpha-rename.md", expectedSha: SERVER_CHANGED_SHA, contentRootRevision: 0 });
 
     // Success: remounted keyed by the new path, the exact server content is
     // preserved, and the rename SHA is adopted.

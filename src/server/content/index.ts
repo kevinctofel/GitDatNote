@@ -1118,6 +1118,64 @@ export function createContentAdapter(deps: ContentAdapterDeps): ContentAdapter {
     return { path: to.relativePath, sha: sourceSha };
   };
 
+  /**
+   * Content-root configuration — verify that a candidate content root
+   * exists in the repository before it is persisted.
+   *
+   * The candidate is a repository-root-relative directory path (the same
+   * convention as `readImage`): the shared validator runs with an EMPTY
+   * content root, so absolute paths, backslashes, control characters, and
+   * traversal outside the repository root are rejected before any upstream
+   * request. The empty root is rejected as well — a content root must name
+   * a directory below the repository root. The existence check is one
+   * read-only Contents API call (the established pre-check primitive): a
+   * missing path fails with `FILE_NOT_FOUND`, a path that is not a
+   * directory (file, symlink, or any unexpected shape) fails with
+   * `PATH_INVALID`. Authorization is enforced by the caller (the HTTP
+   * boundary's fresh per-repository check); this method performs none of
+   * its own. Returns the canonical repository path of the verified
+   * directory — the exact value the caller should persist.
+   */
+  const verifyContentDirectory = async (
+    owner: string,
+    repo: string,
+    path: string,
+  ): Promise<string> => {
+    const refError = validateRepoRef(owner, repo);
+    if (refError !== null) {
+      throw refError;
+    }
+    const validation = validateContentPath('', path, 'directory');
+    if (!validation.ok) {
+      throw new ContentAdapterError(validation.error);
+    }
+    if (validation.repositoryPath === '') {
+      // The empty root (the repository root itself) is not a savable
+      // content root: the built-in default is the fallback, not an
+      // override value.
+      throw new ContentAdapterError(
+        errorDetail('PATH_INVALID', 'The content root must be a directory below the repository root.'),
+      );
+    }
+    const existing = await fetchExistingEntry(
+      client,
+      owner,
+      repo,
+      validation.repositoryPath,
+    );
+    if (existing === 'not_found') {
+      throw new ContentAdapterError(errorDetail('FILE_NOT_FOUND'));
+    }
+    if (existing.type !== 'dir') {
+      // A file (or symlink) at the candidate path: it exists, but it is
+      // not a directory.
+      throw new ContentAdapterError(
+        errorDetail('PATH_INVALID', 'The content root must be a directory.'),
+      );
+    }
+    return validation.repositoryPath;
+  };
+
   return {
     contentRoot,
     getContent,
@@ -1127,5 +1185,6 @@ export function createContentAdapter(deps: ContentAdapterDeps): ContentAdapter {
     updateContent,
     renameContent,
     readImage,
+    verifyContentDirectory,
   };
 }

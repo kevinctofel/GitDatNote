@@ -7,8 +7,10 @@
  */
 
 /**
- * Default repository content root (design.md A-05). Task 3.2 uses this
- * fixed value; later tasks make it per-repository configurable.
+ * Default repository content root (design.md A-05). The built-in fallback
+ * applied when a repository has no saved content root override (the
+ * per-repository setting is saved through
+ * `/api/repos/{owner}/{repo}/settings/content-root`).
  */
 export const DEFAULT_CONTENT_ROOT = 'src/posts';
 
@@ -23,6 +25,17 @@ export interface Repository {
    * forward slashes (e.g. `Journal`, `src/posts`).
    */
   contentRoot: string;
+  /**
+   * Content-root configuration revision: `0` when the built-in default
+   * applies, `1` after the first saved override, incrementing with every
+   * save. Article write requests must carry the revision they observed so
+   * the server can reject a stale write after a root change (`409
+   * CONTENT_ROOT_CHANGED`) — the browser still never chooses the
+   * destination root; the value only proves the observed root is still
+   * current. Optional on the wire for backward compatibility; a missing
+   * value parses to `0` (the default root's revision).
+   */
+  contentRootRevision?: number;
   /** Whether the current user may read the repository. */
   canRead: boolean;
   /** Whether the current user may write to the repository. */
@@ -32,6 +45,35 @@ export interface Repository {
    * format (`"private"`).
    */
   private: boolean;
+}
+
+/**
+ * Where a repository's configured content root comes from
+ * (API `GET /api/repos/{owner}/{repo}/settings/content-root`).
+ */
+export type ContentRootSource = 'saved' | 'default';
+
+/**
+ * The per-repository content root setting (API contract).
+ *
+ * `contentRoot` is the effective content root — the saved override when
+ * one exists, otherwise the built-in default. `source` distinguishes the
+ * two so the client can tell a user-saved value from the fallback without
+ * string-comparing against the default.
+ */
+export interface ContentRootSetting {
+  /** Content root, relative to the repository root, forward slashes. */
+  contentRoot: string;
+  /** `'saved'` for a persisted user override, `'default'` for the fallback. */
+  source: ContentRootSource;
+  /**
+   * The configuration revision this root is at: `0` for the built-in
+   * default, `1` after the first save, incrementing with every save. The
+   * same value `GET /api/repositories` reports as
+   * `Repository.contentRootRevision` for this repository. Optional on the
+   * wire for backward compatibility.
+   */
+  revision?: number;
 }
 
 /** File content within the content root (API 200 file response). */
@@ -79,6 +121,7 @@ export type ErrorDomain =
   | 'FILE_NOT_FOUND'
   | 'FILE_EXISTS'
   | 'SHA_CONFLICT'
+  | 'CONTENT_ROOT_CHANGED'
   | 'CONTENT_TOO_LARGE'
   | 'RATE_LIMITED'
   | 'GITHUB_UNAVAILABLE'
@@ -127,6 +170,28 @@ export interface ShaConflictErrorDetail extends ErrorDetail {
 /** API error response body for `SHA_CONFLICT` (409). */
 export interface ShaConflictErrorResponse {
   error: ShaConflictErrorDetail;
+}
+
+/**
+ * The `error` object of a `CONTENT_ROOT_CHANGED` response: the standard
+ * fields plus the repository's current content-root revision. Article
+ * write requests must carry the content-root revision they observed (from
+ * `GET /api/repositories` or the settings read); the server re-resolves
+ * the root at write time — it never takes a destination from the browser —
+ * and rejects the write with `409 CONTENT_ROOT_CHANGED` when the observed
+ * revision is stale. The response carries the current revision so the
+ * client can refresh its state (re-fetch the repository list) and retry
+ * with the current value.
+ */
+export interface ContentRootChangedErrorDetail extends ErrorDetail {
+  code: 'CONTENT_ROOT_CHANGED';
+  /** The content-root configuration revision the repository is at now. */
+  currentRevision: number;
+}
+
+/** API error response body for `CONTENT_ROOT_CHANGED` (409). */
+export interface ContentRootChangedErrorResponse {
+  error: ContentRootChangedErrorDetail;
 }
 
 /**

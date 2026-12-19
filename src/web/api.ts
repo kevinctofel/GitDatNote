@@ -7,6 +7,7 @@ import {
 } from "../shared/errors";
 import type {
   ContentResult,
+  ContentRootSetting,
   ErrorDetail,
   ErrorDomain,
   ErrorResponse,
@@ -16,6 +17,7 @@ import type {
 import type { SessionState } from "./types";
 import {
   contentResultSchema,
+  contentRootSettingSchema,
   createResultSchema,
   repositoryListSchema,
   sessionStateSchema,
@@ -116,6 +118,65 @@ export class ApiClient {
     return this.request<Repository[]>("/api/repositories", repositoryListSchema);
   }
 
+  /**
+   * Read the per-repository content root setting via
+   * `GET /api/repos/{owner}/{repo}/settings/content-root`.
+   *
+   * Returns the effective content root with its provenance: `source:
+   * "saved"` for a user-saved override, `source: "default"` for the
+   * built-in fallback. No upstream GitHub request is made — the setting is
+   * pure server-side state, so this stays fast even when GitHub is
+   * unreachable.
+   */
+  async getContentRoot(
+    owner: string,
+    repo: string,
+  ): Promise<ContentRootSetting> {
+    return this.request<ContentRootSetting>(
+      `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings/content-root`,
+      contentRootSettingSchema,
+    );
+  }
+
+  /**
+   * Save the per-repository content root via
+   * `PUT /api/repos/{owner}/{repo}/settings/content-root`.
+   *
+   * The server validates the candidate with the shared path validator and
+   * verifies that it exists as a directory in the repository (one read-only
+   * upstream Contents API call) before persisting; a failed or rejected
+   * save never writes, so a previously saved setting stays intact. Success
+   * is 200 with the persisted `{ contentRoot, source: "saved" }` — the
+   * server confirmation the UI shows before claiming the change is saved.
+   *
+   * The session-specific CSRF token (foundation task 3.4) travels
+   * exclusively in the `X-CSRF-Token` header — never in the query string,
+   * request body, cookie, URL, or logs — and a missing or malformed token
+   * rejects before any network request is made.
+   */
+  async saveContentRoot(
+    owner: string,
+    repo: string,
+    contentRoot: string,
+    csrfToken: string,
+  ): Promise<ContentRootSetting> {
+    if (!CSRF_TOKEN_PATTERN.test(csrfToken)) {
+      throw new ApiError(errorDetail("CSRF_INVALID"));
+    }
+    return this.request<ContentRootSetting>(
+      `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings/content-root`,
+      contentRootSettingSchema,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken,
+        },
+        body: JSON.stringify({ contentRoot }),
+      },
+    );
+  }
+
   async readContent(
     owner: string,
     repo: string,
@@ -138,6 +199,14 @@ export class ApiClient {
    * failure maps to the shared `ErrorDetail` contract (e.g. 409
    * `FILE_EXISTS`).
    *
+   * `contentRootRevision` (optional, defaults to `0`) is the content-root
+   * configuration revision the client observed (from
+   * `GET /api/repositories` or the settings read). The server rejects the
+   * write with 409 `CONTENT_ROOT_CHANGED` (carrying the current revision)
+   * when the repository is at a newer revision — a stale write after a
+   * root change. The destination root itself is always server-resolved:
+   * this value is a staleness token, never a path the client chooses.
+   *
    * The session-specific CSRF token (foundation task 3.4) travels
    * exclusively in the `X-CSRF-Token` header — never in the query string,
    * request body, cookie, URL, or logs — and a missing or malformed token
@@ -151,6 +220,7 @@ export class ApiClient {
     content: string,
     csrfToken: string,
     message?: string,
+    contentRootRevision?: number,
   ): Promise<{ path: string; sha: string }> {
     if (!CSRF_TOKEN_PATTERN.test(csrfToken)) {
       throw new ApiError(errorDetail("CSRF_INVALID"));
@@ -159,6 +229,12 @@ export class ApiClient {
     if (message !== undefined) {
       body.message = message;
     }
+    // Stale-write guard token: the content-root revision the client
+    // observed (from the repository list or the settings read). The server
+    // rejects the write with 409 CONTENT_ROOT_CHANGED when the repository
+    // is at a newer revision; the destination root itself is always
+    // server-resolved — this value never names a path.
+    body.contentRootRevision = contentRootRevision ?? 0;
     return this.request<{ path: string; sha: string }>(
       `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/content`,
       createResultSchema,
@@ -187,6 +263,13 @@ export class ApiClient {
    * with the updated file's `{ path, sha }`; `sha` is the new blob SHA and
    * must become `expectedSha` for the next save.
    *
+   * `contentRootRevision` (optional, defaults to `0`) is the content-root
+   * configuration revision the client observed. The server rejects the
+   * write with 409 `CONTENT_ROOT_CHANGED` (carrying the current revision)
+   * when the repository is at a newer revision — a stale write after a
+   * root change. The destination root is always server-resolved; this
+   * value is a staleness token, never a path the client chooses.
+   *
    * Like `createContent`, the session-specific CSRF token travels
    * exclusively in the `X-CSRF-Token` header and a missing or malformed
    * token rejects before any network request is made.
@@ -199,6 +282,7 @@ export class ApiClient {
     expectedSha: string,
     csrfToken: string,
     message?: string,
+    contentRootRevision?: number,
   ): Promise<{ path: string; sha: string }> {
     if (!CSRF_TOKEN_PATTERN.test(csrfToken)) {
       throw new ApiError(errorDetail("CSRF_INVALID"));
@@ -207,6 +291,12 @@ export class ApiClient {
     if (message !== undefined) {
       body.message = message;
     }
+    // Stale-write guard token: the content-root revision the client
+    // observed (from the repository list or the settings read). The server
+    // rejects the write with 409 CONTENT_ROOT_CHANGED when the repository
+    // is at a newer revision; the destination root itself is always
+    // server-resolved — this value never names a path.
+    body.contentRootRevision = contentRootRevision ?? 0;
     return this.request<{ path: string; sha: string }>(
       `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/content`,
       createResultSchema,
@@ -271,6 +361,13 @@ export class ApiClient {
    * expectedSha }` and the session `X-CSRF-Token` header. `fromPath`/`toPath`
    * are relative to the configured content root. Returns the moved file's
    * `{ path, sha }`.
+   *
+   * `contentRootRevision` (optional, defaults to `0`) is the content-root
+   * configuration revision the client observed. The server rejects the
+   * write with 409 `CONTENT_ROOT_CHANGED` (carrying the current revision)
+   * when the repository is at a newer revision — a stale write after a
+   * root change. The destination root is always server-resolved; this
+   * value is a staleness token, never a path the client chooses.
    */
   async renameContent(
     owner: string,
@@ -280,6 +377,7 @@ export class ApiClient {
     expectedSha: string,
     csrfToken: string,
     message?: string,
+    contentRootRevision?: number,
   ): Promise<{ path: string; sha: string }> {
     if (!CSRF_TOKEN_PATTERN.test(csrfToken)) {
       throw new ApiError(errorDetail("CSRF_INVALID"));
@@ -288,6 +386,12 @@ export class ApiClient {
     if (message !== undefined) {
       body.message = message;
     }
+    // Stale-write guard token: the content-root revision the client
+    // observed (from the repository list or the settings read). The server
+    // rejects the write with 409 CONTENT_ROOT_CHANGED when the repository
+    // is at a newer revision; the destination root itself is always
+    // server-resolved — this value never names a path.
+    body.contentRootRevision = contentRootRevision ?? 0;
     return this.request<{ path: string; sha: string }>(
       `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/content/rename`,
       createResultSchema,

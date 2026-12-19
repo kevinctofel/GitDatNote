@@ -289,6 +289,26 @@ export interface ContentAdapter {
     expectedSha: string,
     message?: string,
   ): Promise<WriteResult>;
+
+  /**
+   * Content-root configuration — verify that a candidate content root
+   * (a repository-root-relative directory path) exists in the repository
+   * before it is persisted as the repository's content root.
+   *
+   * `path` is relative to the REPOSITORY ROOT (the candidate root itself),
+   * validated with the shared validator before any upstream request:
+   * absolute paths, backslashes, control characters, and any traversal that
+   * escapes the repository root are rejected with `PATH_INVALID`. The
+   * empty root is rejected as well — a content root must name a directory
+   * below the repository root (the built-in default is the fallback, not a
+   * savable value). One read-only upstream Contents API call: a missing
+   * path fails with `FILE_NOT_FOUND`; a path that exists but is not a
+   * directory (a file, a symlink) fails with `PATH_INVALID`.
+   *
+   * Returns the canonical repository path of the verified directory — the
+   * exact value the caller should persist.
+   */
+  verifyContentDirectory(owner: string, repo: string, path: string): Promise<string>;
 }
 
 /**

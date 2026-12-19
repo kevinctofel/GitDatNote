@@ -61,6 +61,24 @@ export interface AuthRouteDeps {
   readonly refresh: TokenRefreshService | null;
   /** `true` when cookies must carry `Secure` (production/HTTPS). */
   readonly cookieSecure: boolean;
+  /**
+   * Resolves the content root AND its configuration revision for a
+   * repository from a SINGLE read, so the picker stamps each entry with a
+   * root and a staleness token that come from the same snapshot. The root
+   * is the saved per-repository override, or the built-in default when no
+   * override is saved or the durable store is unavailable; the revision is
+   * `0` for the built-in default, `1` after the first saved override,
+   * incrementing with every save. Surfaced as
+   * `Repository.contentRoot` / `Repository.contentRootRevision` so article
+   * write requests can echo the revision they observed; the server rejects
+   * a write with `409 CONTENT_ROOT_CHANGED` when the repository is at a
+   * newer revision. Optional: without a resolver the built-in default root
+   * and revision `0` apply.
+   */
+  readonly contentRootSettingResolver?: (
+    owner: string,
+    repo: string,
+  ) => { contentRoot: string; revision: number };
 }
 
 type ErrorReason =
@@ -511,14 +529,29 @@ export async function handleRepositories(
       return;
     }
 
-    const body = repos.map((r) => ({
-      owner: r.owner,
-      name: r.name,
-      contentRoot: DEFAULT_CONTENT_ROOT,
-      canRead: r.canRead,
-      canWrite: r.canWrite,
-      private: r.isPrivate,
-    }));
+    const body = repos.map((r) => {
+      // A SINGLE read per entry supplies both the root and its revision, so
+      // the stamped root and its staleness token always come from the same
+      // snapshot (a setting change mid-listing cannot produce an entry whose
+      // root and revision disagree).
+      const setting = deps.contentRootSettingResolver?.(r.owner, r.name);
+      return {
+        owner: r.owner,
+        name: r.name,
+        // The server-resolved content root: the saved per-repository
+        // override when one exists, otherwise the built-in default. This is
+        // the single source of truth the repository picker and every
+        // article operation share.
+        contentRoot: setting?.contentRoot ?? DEFAULT_CONTENT_ROOT,
+        // The content-root configuration revision the client must echo back
+        // in article write requests (stale writes are rejected with 409
+        // CONTENT_ROOT_CHANGED after a root change).
+        contentRootRevision: setting?.revision ?? 0,
+        canRead: r.canRead,
+        canWrite: r.canWrite,
+        private: r.isPrivate,
+      };
+    });
     res.writeHead(200, JSON_HEADERS);
     res.end(JSON.stringify(body));
   } catch (err) {

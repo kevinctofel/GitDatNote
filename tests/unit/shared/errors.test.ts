@@ -1,23 +1,26 @@
 /**
  * Unit tests for `src/shared/errors.ts` (task 2.6).
  *
- * Covers all 11 documented error codes (status + retryability), safe
+ * Covers all 12 documented error codes (status + retryability), safe
  * messages, the standard response envelope, GitHub HTTP status mapping
  * (including the ambiguous 403 with/without rate-limit context and the 422
  * validation context), network error mapping, unknown upstream statuses,
- * and the `SHA_CONFLICT` response shape. Mock status codes and local data
- * only — no network requests.
+ * the `SHA_CONFLICT` response shape, and the `CONTENT_ROOT_CHANGED`
+ * response shape. Mock status codes and local data only — no network
+ * requests.
  */
 import { describe, expect, it } from 'vitest';
 
 import {
   ERROR_CODES,
   SAFE_MESSAGES,
+  contentRootChangedDetail,
   defaultDetail,
   errorDetail,
   mapGithubHttpError,
   mapGithubNetworkError,
   shaConflictDetail,
+  toContentRootChangedResponse,
   toErrorResponse,
   toShaConflictResponse,
 } from '../../../src/shared/errors.js';
@@ -32,6 +35,7 @@ const ALL_CODES: readonly ErrorDomain[] = [
   'FILE_NOT_FOUND',
   'FILE_EXISTS',
   'SHA_CONFLICT',
+  'CONTENT_ROOT_CHANGED',
   'CONTENT_TOO_LARGE',
   'RATE_LIMITED',
   'GITHUB_UNAVAILABLE',
@@ -47,6 +51,7 @@ const EXPECTED_META: Record<ErrorDomain, { status: number; retryable: boolean }>
   FILE_NOT_FOUND: { status: 404, retryable: false },
   FILE_EXISTS: { status: 409, retryable: false },
   SHA_CONFLICT: { status: 409, retryable: false },
+  CONTENT_ROOT_CHANGED: { status: 409, retryable: false },
   CONTENT_TOO_LARGE: { status: 422, retryable: false },
   RATE_LIMITED: { status: 429, retryable: true },
   GITHUB_UNAVAILABLE: { status: 502, retryable: true },
@@ -61,13 +66,16 @@ const EXPECTED_MESSAGES: Record<ErrorDomain, string> = {
   FILE_NOT_FOUND: 'The requested file was not found.',
   FILE_EXISTS: 'A file already exists at this path.',
   SHA_CONFLICT: 'The file changed after it was loaded. Please reload it and try again.',
+  CONTENT_ROOT_CHANGED:
+    'The content root for this repository changed while you were editing. ' +
+      'The write was not applied. Review the article list and try saving again.',
   CONTENT_TOO_LARGE: 'The content exceeds the maximum size of 1 MB.',
   RATE_LIMITED: 'The GitHub API rate limit was reached. Please try again shortly.',
   GITHUB_UNAVAILABLE: 'GitHub is temporarily unavailable. Please try again shortly.',
   INTERNAL_ERROR: 'An unexpected error occurred.',
 };
 
-describe('ERROR_CODES — status and retryability for all 11 codes', () => {
+describe('ERROR_CODES — status and retryability for all 12 codes', () => {
   it.each(ALL_CODES.map((code) => [code, EXPECTED_META[code]] as const))(
     '%s maps to status %i and retryable %j',
     (code, meta) => {
@@ -256,5 +264,25 @@ describe('SHA_CONFLICT response shape', () => {
   it('never echoes upstream payload content into the conflict message', () => {
     const response = toShaConflictResponse('some-raw-github-sha-value');
     expect(response.error.message).toBe(EXPECTED_MESSAGES.SHA_CONFLICT);
+  });
+});
+
+describe('CONTENT_ROOT_CHANGED response shape', () => {
+  it('contentRootChangedDetail carries currentRevision plus the standard fields', () => {
+    expect(contentRootChangedDetail(2)).toEqual({
+      code: 'CONTENT_ROOT_CHANGED',
+      message: EXPECTED_MESSAGES.CONTENT_ROOT_CHANGED,
+      retryable: false,
+      status: 409,
+      currentRevision: 2,
+    });
+  });
+
+  it('toContentRootChangedResponse wraps the detail in the envelope', () => {
+    const response = toContentRootChangedResponse(3);
+    expect(Object.keys(response)).toEqual(['error']);
+    expect(response.error.code).toBe('CONTENT_ROOT_CHANGED');
+    expect(response.error.status).toBe(409);
+    expect(response.error.currentRevision).toBe(3);
   });
 });
