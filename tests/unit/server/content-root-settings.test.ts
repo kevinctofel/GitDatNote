@@ -1316,12 +1316,7 @@ function makeTOCTOUStore(): {
       }
       return { status: 'saved', contentRoot: 'NewRoot', revision: 2 };
     },
-    set(
-      _owner: string,
-      _repo: string,
-      _contentRoot: string,
-      _nowMs: number,
-    ): number {
+    set(): number {
       throw new Error('set() not expected in this test');
     },
     close(): void {
