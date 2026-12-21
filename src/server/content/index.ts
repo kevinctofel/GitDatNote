@@ -300,7 +300,10 @@ function decodeStrictBase64(encoded: string): Buffer | null {
  * Malformed or truncated base64 and byte sequences that are not valid UTF-8
  * fail with the safe `INTERNAL_ERROR` contract — never a permissive fallback
  * that would rewrite the stored Markdown. Valid Unicode content is preserved
- * exactly. Raw payloads never appear in errors or logs.
+ * exactly, including a leading UTF-8 BOM (`U+FEFF`): it is kept in the decoded
+ * string (via `ignoreBOM: true`) so a BOM-prefixed article round-trips through
+ * listing, parsing, and save byte-for-byte. Raw payloads never appear in
+ * errors or logs.
  */
 function decodeContent(encoded: string): string {
   const bytes = decodeStrictBase64(encoded);
@@ -308,7 +311,7 @@ function decodeContent(encoded: string): string {
     throw unexpected();
   }
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     throw unexpected();
   }

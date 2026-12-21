@@ -17,6 +17,7 @@ import {
   parseArticleRow,
   sortArticleRows,
   type ArticleFilter,
+  type ArticleLoadWarning,
   type ArticleRow,
   type ArticleSortOrder,
 } from "../articles";
@@ -253,7 +254,15 @@ interface ArticleListProps {
 type ListState =
   | { kind: "loading" }
   | { kind: "error"; detail: ErrorDetail; repoKey: string }
-  | { kind: "ready"; rows: ArticleRow[]; repoKey: string }
+  | {
+      kind: "ready";
+      rows: ArticleRow[];
+      /** Files that could not be loaded (a read failure or invalid front
+       * matter); each names the file so the failure is never silently
+       * ignored. The other rows still render. */
+      warnings: ArticleLoadWarning[];
+      repoKey: string;
+    }
   // Access to the repository was revoked (REPO_NOT_ALLOWED on a content
   // read): a distinct banner offers the reconnect action and no rows —
   // stale or partial rows must never be shown as current (task 3.4,
@@ -278,12 +287,15 @@ function detailFromError(err: unknown): ErrorDetail {
       status: 422,
     };
   }
-  // Anything else is surfaced generically: the raw message can quote file
-  // content, so it is never displayed verbatim.
+  // Anything else is a repository-wide failure (the content-root listing
+  // itself, or an unexpected error): surfaced generically. The raw message
+  // can quote file content, so it is never displayed verbatim. A single
+  // file's read/parse failure never reaches here — those are per-file
+  // warnings (the rest of the list still renders).
   return {
     code: "INTERNAL_ERROR",
     message:
-      "One or more articles could not be read or parsed. The list is not shown in a partial state.",
+      "The article list could not be loaded. It is not shown in a partial state.",
     retryable: true,
     status: 500,
   };
@@ -2678,8 +2690,9 @@ export function ArticleList({
     setState({ kind: "loading" });
     void (async () => {
       try {
-        // List the configured content root, then read each immediate
-        // Markdown file child by its content-root-relative name.
+        // List the configured content root first — a repository-wide step.
+        // If the listing itself fails, the whole list is unavailable: an
+        // honest error, never a partial list presented as complete.
         const listing = await client.readContent(selected.owner, selected.name, "");
         if (listing.type !== "directory") {
           throw new ApiError({
@@ -2692,19 +2705,72 @@ export function ArticleList({
         const mdFiles = listing.children.filter(
           (child) => child.type === "file" && /\.md$/i.test(child.name),
         );
-        const files = await Promise.all(
-          mdFiles.map((child) =>
-            client.readContent(selected.owner, selected.name, child.name),
-          ),
+        // Read + parse each file independently. One file that cannot be
+        // read (a network error, or not a file) or that has invalid front
+        // matter becomes a warning naming the file — the other files still
+        // render, so a single bad file never hides the rest of the list.
+        // Revoked access (REPO_NOT_ALLOWED) re-throws so the outer catch
+        // surfaces it as the distinct repository-wide revoked banner.
+        const perFile = await Promise.all(
+          mdFiles.map(async (child) => {
+            let file;
+            try {
+              file = await client.readContent(selected.owner, selected.name, child.name);
+            } catch (err) {
+              if (
+                err instanceof ApiError &&
+                (err.detail.code === "REPO_NOT_ALLOWED" ||
+                  err.detail.code === "UNAUTHORIZED")
+              ) {
+                // Revoked (403) or session-gone (401): repository-wide
+                // authentication errors — never swallowed into a per-file
+                // warning (the session-loss / revoked path must see them).
+                throw err;
+              }
+              // A per-file read failure is an honest warning that names the
+              // file. The copy is fixed and safe: it omits the raw exception
+              // message and any file contents.
+              return {
+                kind: "warning" as const,
+                path: child.name,
+                message: `${child.name} could not be read (the file is unavailable).`,
+              };
+            }
+            if (file.type !== "file") {
+              return {
+                kind: "warning" as const,
+                path: child.name,
+                message: `Could not read ${child.name}: not a Markdown file.`,
+              };
+            }
+            try {
+              const row = parseArticleRow(child.name, file.content);
+              return { kind: "row" as const, path: child.name, row };
+            } catch (err) {
+              if (err instanceof InvalidFrontMatterError) {
+                // Safe copy: the warning names the file and gives a fixed
+                // reason. The raw parser exception message is omitted — it is
+                // technical and may change; only the stable user-facing copy
+                // (file name + reason) is shown.
+                return {
+                  kind: "warning" as const,
+                  path: child.name,
+                  message: `${child.name} could not be read (its front matter is invalid).`,
+                };
+              }
+              throw err; // unexpected: repository-wide
+            }
+          }),
         );
-        const rows = files.map((file, index) => {
-          if (file.type !== "file") {
-            throw new Error("content root child was not a file");
-          }
-          return parseArticleRow(mdFiles[index].name, file.content);
-        });
         if (requestId !== requestIdRef.current) return; // repository switched
-        setState({ kind: "ready", rows, repoKey });
+        const rows = perFile.filter((r) => r.kind === "row").map((r) => r.row);
+        const warnings = perFile
+          .filter(
+            (r): r is { kind: "warning"; path: string; message: string } =>
+              r.kind === "warning",
+          )
+          .map((r) => ({ path: r.path, message: r.message }));
+        setState({ kind: "ready", rows, warnings, repoKey });
       } catch (err) {
         if (requestId !== requestIdRef.current) return; // repository switched
         if (err instanceof ApiError && err.detail.code === "REPO_NOT_ALLOWED") {
@@ -3430,6 +3496,23 @@ export function ArticleList({
                     </select>
                   </label>
                 </div>
+
+                {state.warnings.length > 0 && (
+                  // A per-file load failure (a read error or invalid front
+                  // matter): a non-fatal warning banner names each file that
+                  // could not be loaded, so the failure is never silently
+                  // ignored — while the rows that did load still render.
+                  <div role="status" className="article-warnings">
+                    <h3 className="article-warnings-title">
+                      Some articles could not be loaded
+                    </h3>
+                    <ul className="article-warnings-list">
+                      {state.warnings.map((warning) => (
+                        <li key={warning.path}>{warning.message}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 <div
                   id={panelId}

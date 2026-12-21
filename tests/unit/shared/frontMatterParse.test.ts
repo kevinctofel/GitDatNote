@@ -24,6 +24,14 @@ const realArticleSrc = readFileSync(
   path.join(fixtureDir, 'secondbrain-goodbye-hugo-hello-gatsby.md'),
   'utf8',
 );
+// Synthetic fixture: a real-world article whose body carries embedded U+FEFF
+// characters (the RogTop repro). The front matter is clean; the BOM characters
+// live in the body. Used to verify the article list tolerates embedded U+FEFF
+// in the body and a metadata-only save preserves it byte-for-byte.
+const bomArticleSrc = readFileSync(
+  path.join(fixtureDir, 'secondbrain-article-embedded-bom.md'),
+  'utf8',
+);
 const realArticleBody =
   'After a month of [considering a switch of the Static Site Generator, or SSG, that creates the pages for this blog](/n/articles/the-great-gatsby-vs-hugo-for-static-site-generation/), I decided to make the switch. As of now, [Gatsby](https://www.gatsbyjs.org/), which replaces Hugo for me, is the tool creating the static files from the blog GitHub repo where the content is stored.\n';
 
@@ -91,6 +99,33 @@ describe('parseFrontMatter: SecondBrain article fixture', () => {
   it('re-emits an unedited document byte-for-byte', () => {
     const post = parseFrontMatter(articleSrc);
     expect(applyFrontMatterEdits(post, {})).toBe(articleSrc);
+  });
+
+  it('parses a document with an embedded U+FEFF body (title and body preserved)', () => {
+    const post = parseFrontMatter(bomArticleSrc);
+    expect(post.hasFrontMatter).toBe(true);
+    expect(post.fields.find((f) => f.key === 'title')?.value).toBe(
+      "It's Been a Week",
+    );
+    // The body round-trips byte-for-byte, U+FEFF characters preserved.
+    expect(post.body).toContain('\uFEFF');
+  });
+
+  it('re-emits an unedited embedded-U+FEFF document byte-for-byte (metadata-only save preserves the body)', () => {
+    const post = parseFrontMatter(bomArticleSrc);
+    // A metadata-only save (no body edit) must preserve the embedded U+FEFF
+    // body byte-for-byte.
+    expect(applyFrontMatterEdits(post, {})).toBe(bomArticleSrc);
+  });
+
+  it('edits an embedded-U+FEFF document\'s title without altering the body', () => {
+    const post = parseFrontMatter(bomArticleSrc);
+    const edited = applyFrontMatterEdits(post, { title: 'A Long Week' });
+    const reparsed = parseFrontMatter(edited);
+    expect(reparsed.fields.find((f) => f.key === 'title')?.value).toBe('A Long Week');
+    // The body is preserved byte-for-byte (embedded U+FEFF intact).
+    expect(reparsed.body).toBe(post.body);
+    expect(reparsed.body).toContain('\uFEFF');
   });
 
   it('edits known fields without discarding Eleventy metadata or altering the body', () => {
@@ -386,18 +421,71 @@ describe('malformed input is rejected', () => {
 });
 
 describe('unsafe control characters are rejected', () => {
-  it('rejects NUL, ESC, DEL, C1, and BOM in front matter and body', () => {
+  it('rejects NUL, ESC, DEL, C1, and BOM in front matter, and NUL/ESC/C1 in the body', () => {
+    // The front-matter block stays strict (a BOM is rejected there); the body
+    // still rejects NUL/ESC/DEL/C1 — only an embedded U+FEFF is tolerated.
     const bad = [
       `---\ntitle: a\x00b\n---\n`,
       `---\ntitle: X\n---\na\x00b`,
       `---\ntitle: X\n---\na\x1bb`,
       `---\ntitle: a\x7fb\n---\n`,
       `---\ntitle: X\n---\na\x85b`,
-      `\uFEFF---\ntitle: X\n---\n`,
+      `---\ntitle: \uFEFFX\n---\n`,
     ];
     for (const doc of bad) {
       expect(() => parseFrontMatter(doc)).toThrow(/unsafe control character/);
     }
+  });
+
+  it('accepts an embedded U+FEFF in the body (SecondBrain articles saved via other tools)', () => {
+    // The RogTop repro: a published article with U+FEFF scattered through the
+    // body. The front matter parses normally and the body round-trips
+    // byte-for-byte (BOM characters preserved, not stripped).
+    const doc =
+      `---\ntitle: "A Week"\ndate: 2022-12-04\n---\n` +
+      `It\uFEFF has\uFEFF been\uFEFF a\uFEFF week\uFEFF.\nMore\uFEFF text\uFEFF here\uFEFF.\n`;
+    const post = parseFrontMatter(doc);
+    expect(post.hasFrontMatter).toBe(true);
+    expect(post.fields.find((f) => f.key === 'title')?.value).toBe('A Week');
+    expect(post.body).toBe(
+      `It\uFEFF has\uFEFF been\uFEFF a\uFEFF week\uFEFF.\nMore\uFEFF text\uFEFF here\uFEFF.\n`,
+    );
+  });
+
+  it('a leading BOM before the YAML is stripped for parsing: draft: true is preserved', () => {
+    // A real-world file saved with a BOM before the front matter: the BOM is
+    // stripped for parsing (so `draft: true` is parsed, never silently shown
+    // as Published) and recorded so re-serialization preserves the prefix.
+    const post = parseFrontMatter('\uFEFF---\ntitle: X\ndraft: true\n---\nBody\n');
+    expect(post.hasFrontMatter).toBe(true);
+    expect(post.hasLeadingBom).toBe(true);
+    expect(post.fields.find((f) => f.key === 'title')?.value).toBe('X');
+    expect(getPostStatus(post)).toBe('draft');
+    expect(post.body).toBe('Body\n');
+  });
+
+  it('a leading BOM prefix is preserved byte-for-byte on a metadata-only save', () => {
+    const src = '\uFEFF---\ntitle: X\ndraft: true\n---\nBody\n';
+    const post = parseFrontMatter(src);
+    // Metadata-only save (no edits): the prefix, the front matter, and the
+    // body round-trip byte-for-byte.
+    expect(applyFrontMatterEdits(post, {})).toBe(src);
+    // An edit (title change) also preserves the prefix, the draft field, and
+    // the body byte-for-byte.
+    const edited = applyFrontMatterEdits(post, { title: 'Y' });
+    expect(edited.startsWith('\uFEFF---\n')).toBe(true);
+    expect(edited.endsWith('\nBody\n')).toBe(true);
+    expect(edited).toContain('draft: true');
+  });
+
+  it('a leading BOM with no front matter stays in the body (byte-for-byte)', () => {
+    // No front matter: the leading BOM is part of the body and round-trips
+    // byte-for-byte (no separate prefix is tracked).
+    const post = parseFrontMatter('\uFEFFjust a body\n');
+    expect(post.hasFrontMatter).toBe(false);
+    expect(post.hasLeadingBom).toBe(false);
+    expect(post.body).toBe('\uFEFFjust a body\n');
+    expect(applyFrontMatterEdits(post, {})).toBe('\uFEFFjust a body\n');
   });
 
   it('rejects tabs in front-matter values but allows them in the body', () => {

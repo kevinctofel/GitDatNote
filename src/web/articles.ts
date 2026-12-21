@@ -54,13 +54,27 @@ export class InvalidFrontMatterError extends Error {
 }
 
 /**
+ * A content-root Markdown file that could not be loaded into the list:
+ * the file read failed (network error, not a file) or its front matter is
+ * invalid. The list still renders the other files; this warning names the
+ * file so the failure is never silently ignored. `message` is safe to
+ * display — it carries only the file path and a reason, never file content.
+ */
+export interface ArticleLoadWarning {
+  /** Content-root-relative path of the file that could not be loaded. */
+  path: string;
+  /** Human-readable reason, naming the file (safe to display). */
+  message: string;
+}
+
+/**
  * Parse a Markdown file into an article row.
  *
  * @throws {InvalidFrontMatterError} when the front matter is missing its
  *   closing delimiter, is malformed, or carries an invalid `draft`/`date`
- *   value. Callers surface this as an honest list-level error — never a
- *   partial list presented as complete (spec: no partial list is ever
- *   presented as complete).
+ *   value. The article list surfaces this per file as an identifying
+ *   warning (the other files still render); a single file's invalid front
+ *   matter never hides the rest of the list.
  */
 export function parseArticleRow(path: string, content: string): ArticleRow {
   let post: ParsedPost;

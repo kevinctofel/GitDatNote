@@ -17,8 +17,12 @@
  *    is executed; there is no dynamic code path at all.
  *  - It rejects unsafe control characters: C0 (U+0000–U+001F) except LF/CR in
  *    the front-matter block (tab included), C0 except LF/CR/tab in the body,
- *    all C1 characters (U+0080–U+009F, including NEL), and BOM (U+FEFF),
- *    both in the source and after unescaping quoted values.
+ *    and all C1 characters (U+0080–U+009F, including NEL), both in the source
+ *    and after unescaping quoted values. BOM (U+FEFF) is tolerated in the
+ *    Markdown body — real-world posts (e.g. SecondBrain articles saved through
+ *    other tools) carry embedded BOM characters, and the body must round-trip
+ *    byte-for-byte — but is still rejected in the front-matter block, where it
+ *    is an encoding artifact that would break the YAML block.
  *  - It preserves every field's exact raw source lines, so `applyFrontMatterEdits`
  *    can re-emit fields the editor did not touch byte-for-byte — including
  *    Eleventy metadata, unquoted dates, comment lines, and block scalars.
@@ -61,6 +65,12 @@ export interface FrontMatterField {
 /** Result of parsing a Markdown document. */
 export interface ParsedPost {
   hasFrontMatter: boolean;
+  /**
+   * True when the document started with a BOM (U+FEFF) before the
+   * front-matter delimiter. The prefix is preserved on re-serialization so a
+   * metadata-only save round-trips the file byte-for-byte.
+   */
+  hasLeadingBom: boolean;
   fields: FrontMatterField[];
   /** The block's exact source lines in order (empty when there is no front matter). */
   blockLines: string[];
@@ -158,20 +168,31 @@ export function parseFrontMatter(markdown: string): ParsedPost {
     throw new Error('parseFrontMatter: expected a string');
   }
 
-  const firstNl = markdown.indexOf('\n');
-  const firstLine = (firstNl === -1 ? markdown : markdown.slice(0, firstNl)).replace(/\r$/, '');
+  // A leading BOM (U+FEFF) before the front-matter delimiter is a real-world
+  // encoding artifact (a file saved by a tool that prepends a BOM). We strip
+  // it for parsing and record it so re-serialization preserves the prefix —
+  // otherwise a `draft: true` field would be silently lost (the document would
+  // be read as a no-front-matter body and shown as Published).
+  const hasLeadingBom = markdown.startsWith('\uFEFF');
+  const doc = hasLeadingBom ? markdown.slice(1) : markdown;
+
+  const firstNl = doc.indexOf('\n');
+  const firstLine = (firstNl === -1 ? doc : doc.slice(0, firstNl)).replace(/\r$/, '');
   if (firstLine !== '---') {
-    scanUnsafeChars(markdown, true, 'body');
-    return { hasFrontMatter: false, fields: [], blockLines: [], body: markdown };
+    // No front matter: the whole document is the body. Any leading BOM stays
+    // in the body (round-tripped byte-for-byte); embedded BOMs are tolerated
+    // content.
+    scanUnsafeChars(doc, true, 'body', true);
+    return { hasFrontMatter: false, hasLeadingBom: false, fields: [], blockLines: [], body: markdown };
   }
 
-  // Locate the closing delimiter: the first following line that is exactly `---`.
-  let pos = firstNl === -1 ? markdown.length : firstNl + 1;
+  // Find the closing '---' line.
+  let pos = firstNl === -1 ? doc.length : firstNl + 1;
   let closeIdx = -1;
-  while (pos < markdown.length) {
-    const nl = markdown.indexOf('\n', pos);
-    const lineEnd = nl === -1 ? markdown.length : nl;
-    const line = markdown.slice(pos, lineEnd).replace(/\r$/, '');
+  while (pos < doc.length) {
+    const nl = doc.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? doc.length : nl;
+    const line = doc.slice(pos, lineEnd).replace(/\r$/, '');
     if (line === '---') {
       closeIdx = pos;
       break;
@@ -181,14 +202,18 @@ export function parseFrontMatter(markdown: string): ParsedPost {
   if (closeIdx === -1) {
     throw new Error('parseFrontMatter: unterminated front-matter block');
   }
-  const closeNl = markdown.indexOf('\n', closeIdx);
-  const closeEnd = closeNl === -1 ? markdown.length : closeNl + 1;
 
-  const blockText = markdown.slice(firstNl === -1 ? 0 : firstNl + 1, closeIdx);
-  const body = markdown.slice(closeEnd);
+  const closeNl = doc.indexOf('\n', closeIdx);
+  const closeEnd = closeNl === -1 ? doc.length : closeNl + 1;
+  const blockText = doc.slice(firstNl === -1 ? 0 : firstNl + 1, closeIdx);
+  const body = doc.slice(closeEnd);
 
+  // The front-matter block is validated strict (BOM rejected); the body is
+  // scanned with BOM tolerated so embedded U+FEFF in real-world articles does
+  // not prevent the list from loading. The body itself is returned
+  // byte-for-byte (BOM characters are preserved, not stripped).
   scanUnsafeChars(blockText, false, 'front-matter');
-  scanUnsafeChars(body, true, 'body');
+  scanUnsafeChars(body, true, 'body', true);
 
   const lines: string[] = [];
   if (blockText !== '') {
@@ -198,7 +223,7 @@ export function parseFrontMatter(markdown: string): ParsedPost {
   }
 
   const fields = parseFields(lines);
-  return { hasFrontMatter: true, fields, blockLines: lines, body };
+  return { hasFrontMatter: true, hasLeadingBom, fields, blockLines: lines, body };
 }
 
 /**
@@ -310,7 +335,9 @@ export function applyFrontMatterEdits(post: ParsedPost, edits: FrontMatterEdits)
   }
 
   const frontMatter = outLines.length > 0 ? `---\n${outLines.join('\n')}\n---\n` : '---\n---\n';
-  return frontMatter + post.body;
+  // Preserve a leading BOM prefix (a file saved with a BOM before the YAML):
+  // the prefix round-trips byte-for-byte through a metadata-only save.
+  return (post.hasLeadingBom ? '\uFEFF' : '') + frontMatter + post.body;
 }
 
 // ---------------------------------------------------------------------------
@@ -745,11 +772,18 @@ function parseBlockScalar(indicator: string, chomp: 'clip' | 'strip' | 'keep', c
 }
 
 /**
- * Reject C0 (except LF/CR, plus tab when allowed), C1 (incl. NEL), and BOM.
+ * Reject C0 (except LF/CR, plus tab when allowed) and C1 (incl. NEL). BOM
+ * (U+FEFF) is rejected too, unless `allowBom` is set: the Markdown body is
+ * scanned with `allowBom` because real-world articles (e.g. SecondBrain posts
+ * saved through other tools) carry embedded BOM characters, and the body must
+ * round-trip through the editor byte-for-byte. The front-matter block is
+ * always scanned strict (a BOM there is an encoding artifact that would break
+ * the YAML block), so front-matter validation stays unchanged.
  */
-function scanUnsafeChars(text: string, allowTab: boolean, region: string): void {
+function scanUnsafeChars(text: string, allowTab: boolean, region: string, allowBom = false): void {
   for (let i = 0; i < text.length; i += 1) {
     const c = text.charCodeAt(i);
+    if (c === 0xfeff && allowBom) continue;
     if ((c < 0x20 && c !== 0x0a && c !== 0x0d && !(allowTab && c === 0x09)) || (c >= 0x7f && c <= 0x9f) || c === 0xfeff) {
       throw new Error(`parseFrontMatter: unsafe control character (U+${c.toString(16).toUpperCase().padStart(4, '0')}) in ${region}`);
     }

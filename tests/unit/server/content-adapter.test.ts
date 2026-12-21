@@ -26,6 +26,10 @@ import type {
 } from '../../../src/shared/types.js';
 import { DEFAULT_CONTENT_ROOT } from '../../../src/shared/types.js';
 import { MAX_MARKDOWN_BYTES } from '../../../src/shared/validate.js';
+import {
+  applyFrontMatterEdits,
+  parseFrontMatter,
+} from '../../../src/shared/frontMatter.js';
 
 /* ------------------------------------------------------------------ */
 /* Fixtures                                                            */
@@ -486,6 +490,41 @@ describe('readContent', () => {
       getContent: () => rawFileResponse(`${flat.slice(0, 4)} ${flat.slice(4)}`, size),
     }).client, 'Journal');
     await expectAdapterError(() => b.readContent(OWNER, REPO, 'post.md'), 'INTERNAL_ERROR');
+  });
+
+  // A leading UTF-8 BOM must survive the GitHub decode path (ignoreBOM: true)
+  // so a BOM-prefixed article round-trips through decode -> parse -> save.
+  it('preserves a leading BOM through decode and a metadata-only save (byte-for-byte)', async () => {
+    // Start with the raw GitHub file bytes: a leading BOM (EF BB BF) before
+    // the front matter. The base64 payload is exactly what GitHub returns.
+    const body = 'Body line one.\nBody line two.\n';
+    const source = `\uFEFF---\ntitle: "BOM Post"\ndraft: true\ndate: 2024-01-01\n---\n${body}`;
+    const rawBytes = Buffer.from(source, 'utf8');
+    // The leading bytes are the UTF-8 BOM (EF BB BF).
+    expect(Array.from(rawBytes.subarray(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
+
+    const mock = createMock({
+      getContent: () => rawFileResponse(rawBytes.toString('base64'), rawBytes.length),
+    });
+    const a = adapter(mock.client, 'Journal');
+    const file = await a.readContent(OWNER, REPO, 'post.md');
+
+    // The BOM is preserved in the decoded string (not stripped), so the
+    // article round-trips byte-for-byte.
+    expect(file.content).toBe(source);
+    expect(file.content.startsWith('\uFEFF')).toBe(true);
+    expect(file.size).toBe(rawBytes.length);
+
+    // A metadata-only edit + save preserves the leading BOM and the body
+    // byte-for-byte (the parser re-emits the BOM prefix).
+    const post = parseFrontMatter(file.content);
+    expect(post.hasFrontMatter).toBe(true);
+    expect(post.hasLeadingBom).toBe(true);
+    expect(post.body).toBe(body);
+    const saved = applyFrontMatterEdits(post, {});
+    expect(saved.startsWith('\uFEFF---\n')).toBe(true);
+    expect(saved.endsWith(body)).toBe(true);
+    expect(saved).toContain('draft: true');
   });
 
   // (20, part) Upstream error mapping: 401 stays distinguishable, 429 vs

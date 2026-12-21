@@ -152,6 +152,8 @@ interface ContentClientOptions {
   deferCreate?: boolean;
   /** Fixture key (`owner/name/relative-path`) that rejects on read. */
   failFile?: string;
+  /** Fixture key whose read rejects with a 401 UNAUTHORIZED (session-gone). */
+  unauthorizedFile?: string;
   /** Second-and-later file reads of this fixture key reject with this detail. */
   readRejectFor?: string;
   readRejectDetail?: ErrorDetail;
@@ -280,6 +282,18 @@ function makeContentClient(options: ContentClientOptions): ContentClient {
             message: "GitHub is temporarily unavailable.",
             retryable: true,
             status: 502,
+          }),
+        );
+      }
+      if (options.unauthorizedFile === key) {
+        // Session-gone: a 401 UNAUTHORIZED must stay on the authentication
+        // error path (repository-wide), never a per-file warning.
+        return Promise.reject(
+          new ApiError({
+            code: "UNAUTHORIZED",
+            message: "Your session is no longer valid. Please sign in again.",
+            retryable: false,
+            status: 401,
           }),
         );
       }
@@ -906,8 +920,8 @@ describe("article list — rows and fields (design §5.2)", () => {
   });
 });
 
-describe("article list — honest errors (no partial list as complete)", () => {
-  it("a failed file read is an honest error with retry, and no rows render", async () => {
+describe("article list — per-file load failures (one bad file never hides the rest)", () => {
+  it("a failed file read is an honest warning naming the file, and the other rows render", async () => {
     const { client } = makeContentClient({
       repos: [BLOG],
       files: BLOG_FILES,
@@ -917,44 +931,116 @@ describe("article list — honest errors (no partial list as complete)", () => {
     try {
       await openArticles(mounted.host);
       await selectRepo(mounted.host, "octo", "blog");
-      expect(rowTitles(mounted.host)).toEqual([]);
-      expect(mounted.host.querySelector(".article-error")).not.toBeNull();
-      expect(mounted.host.querySelector("[role='alert']")?.textContent).toContain(
-        "unavailable",
-      );
-      const retry = Array.from(
-        mounted.host.querySelectorAll<HTMLButtonElement>("button"),
-      ).find((b) => b.textContent?.trim() === "Try again");
-      expect(retry).not.toBeNull();
+      // alpha.md's read failed -> it is named in a warning; the other three
+      // rows still render (a single bad file never hides the list).
+      expect(rowTitles(mounted.host)).toEqual([
+        "Beta: Second Post",
+        "Gamma: No Date",
+        "no-title",
+      ]);
+      const warnings = mounted.host.querySelector(".article-warnings");
+      expect(warnings).not.toBeNull();
+      expect(warnings?.textContent).toContain("alpha.md");
+      expect(warnings?.textContent).toContain("unavailable");
+      // Safe copy: the raw exception message ("GitHub is temporarily
+      // unavailable.") is omitted from the warning — only the fixed, safe
+      // copy (file name + reason) is shown.
+      expect(warnings?.textContent).not.toContain("temporarily unavailable");
+      expect(warnings?.textContent).not.toContain("GitHub");
+      // A per-file read failure is not a repository-wide error envelope.
+      expect(mounted.host.querySelector(".article-error")).toBeNull();
     } finally {
       mounted.unmount();
     }
   });
 
-  it("invalid front matter is an honest error, and no partial list renders", async () => {
+  it("invalid front matter is an honest warning naming the file, and the other rows render", async () => {
     const broken = {
       ...BLOG_FILES,
-      "octo/blog/broken.md": `---
-title: "Broken"
-unterminated: front matter
-`,
+      "octo/blog/broken.md": `---\ntitle: "Broken"\nunterminated: front matter\n`,
     };
     const { client } = makeContentClient({ repos: [BLOG], files: broken });
     const mounted = await renderApp(client);
     try {
       await openArticles(mounted.host);
       await selectRepo(mounted.host, "octo", "blog");
+      // broken.md has invalid front matter -> it is named in a warning; the
+      // other four rows still render (no whole-list error).
+      expect(rowTitles(mounted.host)).toEqual([
+        "Beta: Second Post",
+        "Alpha: First Post",
+        "Gamma: No Date",
+        "no-title",
+      ]);
+      const warnings = mounted.host.querySelector(".article-warnings");
+      expect(warnings).not.toBeNull();
+      expect(warnings?.textContent).toContain("broken.md");
+      expect(warnings?.textContent).toContain("front matter");
+      // Safe copy: the raw parser reason ("parseFrontMatter: unterminated
+      // front-matter block") is omitted from the warning — only the fixed,
+      // safe copy (file name + reason) is shown.
+      expect(warnings?.textContent).not.toContain("unterminated front-matter block");
+      expect(warnings?.textContent).not.toContain("parseFrontMatter");
+      // Invalid front matter in one file is not a repository-wide error.
+      expect(mounted.host.querySelector(".article-error")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a U+FEFF body file lists as a row with no warning", async () => {
+    // SecondBrain articles saved through other tools carry embedded U+FEFF
+    // in the body; they must load as rows, not fail the list.
+    const withBom = {
+      ...BLOG_FILES,
+      "octo/blog/bom.md":
+        `---\ntitle: "BOM Body"\ndate: 2026-02-20\n---\nBody\uFEFFwith\uFEFFembedded\uFEFF BOM.\n`,
+    };
+    const { client } = makeContentClient({ repos: [BLOG], files: withBom });
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      expect(rowTitles(mounted.host)).toContain("BOM Body");
+      // No warning: the U+FEFF body is valid Markdown content.
+      expect(mounted.host.querySelector(".article-warnings")).toBeNull();
+      expect(mounted.host.querySelector(".article-error")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a repository-wide failure (the content-root listing) stays an error, not a warning", async () => {
+    // The content-root listing itself fails -> an honest repository-wide
+    // error: no rows, no warnings, an error envelope.
+    const { client, rejectDeferredListing } = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      deferListingFor: "octo/blog/<root>",
+    });
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      rejectDeferredListing("octo/blog/<root>", {
+        code: "GITHUB_UNAVAILABLE",
+        message: "GitHub is temporarily unavailable.",
+        retryable: true,
+        status: 502,
+      });
+      await flush();
       expect(rowTitles(mounted.host)).toEqual([]);
       expect(mounted.host.querySelector(".article-error")).not.toBeNull();
-      expect(mounted.host.querySelector(".article-error")?.textContent).toContain(
-        "front matter",
+      expect(mounted.host.querySelector(".article-warnings")).toBeNull();
+      expect(mounted.host.querySelector("[role='alert']")?.textContent).toContain(
+        "unavailable",
       );
     } finally {
       mounted.unmount();
     }
   });
 
-  it("the error is tied to the repository that failed: switching repositories recovers a healthy list", async () => {
+  it("the warning is tied to the repository that failed: switching repositories recovers a healthy list", async () => {
     const { client } = makeContentClient({
       repos: [BLOG, JOURNAL],
       files: { ...BLOG_FILES, ...JOURNAL_FILES },
@@ -964,12 +1050,65 @@ unterminated: front matter
     try {
       await openArticles(mounted.host);
       await selectRepo(mounted.host, "octo", "blog");
-      expect(mounted.host.querySelector(".article-error")).not.toBeNull();
-      expect(rowTitles(mounted.host)).toEqual([]);
-      // Switching repositories replaces the failure with the new list.
+      // beta.md's read failed -> a warning, and the other rows render.
+      expect(mounted.host.querySelector(".article-warnings")).not.toBeNull();
+      expect(rowTitles(mounted.host)).toContain("Alpha: First Post");
+      // Switching repositories replaces the failure with a healthy list.
       await selectRepo(mounted.host, "octo", "journal");
-      expect(mounted.host.querySelector(".article-error")).toBeNull();
+      expect(mounted.host.querySelector(".article-warnings")).toBeNull();
       expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a leading BOM before the YAML lists as a draft row, never Published", async () => {
+    // A real-world file saved with a BOM before the front matter: the BOM is
+    // stripped for parsing, so `draft: true` is honored — the row lists as a
+    // draft, never silently shown as Published.
+    const files: Record<string, string> = {
+      "octo/blog/bom-draft.md":
+        "\uFEFF---\ntitle: \"BOM Draft\"\ndraft: true\n---\nBody text.\n",
+    };
+    const { client } = makeContentClient({ repos: [BLOG], files });
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const row = mounted.host.querySelector(".article-row");
+      expect(row).not.toBeNull();
+      expect(row?.textContent).toContain("BOM Draft");
+      // draft: true is honored (the BOM did not hide the YAML): the badge is
+      // a draft, never a silent Published.
+      expect(row?.querySelector(".article-badge-draft")).not.toBeNull();
+      expect(row?.querySelector(".article-badge-published")).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("a per-file 401 UNAUTHORIZED stays on the authentication error path, never a warning", async () => {
+    // A 401 on a single file read is a session-gone (authentication) error,
+    // not a per-file read failure: it is surfaced as a repository-wide error
+    // (the safe session-lost message), never swallowed into a warning.
+    const { client } = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      unauthorizedFile: "octo/blog/alpha.md",
+    });
+    const mounted = await renderApp(client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      // No per-file warning: the 401 is an authentication error, not a
+      // "file could not be read" warning.
+      expect(mounted.host.querySelector(".article-warnings")).toBeNull();
+      // The 401 is surfaced as a repository-wide error carrying the safe
+      // session-lost message (no rows are shown in a partial state).
+      const error = mounted.host.querySelector(".article-error");
+      expect(error).not.toBeNull();
+      expect(error?.textContent).toContain("session is no longer valid");
+      expect(rowTitles(mounted.host)).toEqual([]);
     } finally {
       mounted.unmount();
     }
@@ -1077,7 +1216,7 @@ describe("article list — repository/session coupling", () => {
     }
   });
 
-  it("switching from a failed repository to one whose listing is pending never shows the old error under the new label", async () => {
+  it("switching from a failed repository to one whose listing is pending never shows the old warning under the new label", async () => {
     const { client, resolveDeferredListing } = makeContentClient({
       repos: [BLOG, JOURNAL],
       files: { ...BLOG_FILES, ...JOURNAL_FILES },
@@ -1087,22 +1226,27 @@ describe("article list — repository/session coupling", () => {
     const mounted = await renderApp(client);
     try {
       await openArticles(mounted.host);
-      // The blog listing fails: an honest error tied to the blog.
+      // The blog's beta.md read fails: an honest warning tied to the blog,
+      // and the other rows render (a single bad file never hides the list).
       await selectRepo(mounted.host, "octo", "blog");
-      expect(mounted.host.querySelector(".article-error")).not.toBeNull();
-      expect(rowTitles(mounted.host)).toEqual([]);
+      expect(mounted.host.querySelector(".article-warnings")).not.toBeNull();
+      expect(rowTitles(mounted.host)).toEqual([
+        "Alpha: First Post",
+        "Gamma: No Date",
+        "no-title",
+      ]);
 
       // Switch to the journal before its listing settles: the old blog
-      // error must not appear under the journal label.
+      // warning must not appear under the journal label.
       await selectRepo(mounted.host, "octo", "journal");
-      expect(mounted.host.querySelector(".article-error")).toBeNull();
+      expect(mounted.host.querySelector(".article-warnings")).toBeNull();
       expect(rowTitles(mounted.host)).toEqual([]);
       expect(mounted.host.querySelector(".article-list-skeleton")).not.toBeNull();
 
-      // The journal's own response settles: its rows, still no error.
+      // The journal's own response settles: its rows, still no warning.
       resolveDeferredListing("octo/journal/<root>");
       await flush();
-      expect(mounted.host.querySelector(".article-error")).toBeNull();
+      expect(mounted.host.querySelector(".article-warnings")).toBeNull();
       expect(rowTitles(mounted.host)).toEqual(["Journal One"]);
     } finally {
       mounted.unmount();

@@ -680,7 +680,7 @@ Edited draft body.
     await expect(shaLabel(page)).toContainText("sha-after-save");
   });
 
-  test("an unparseable file fails the list load closed: a safe error names the file and a fixed parser reason, never file content, no rows, no PUT", async ({ page }) => {
+  test("an unparseable file is a warning naming the file: the other rows render, no content is echoed, no PUT", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     let putCount = 0;
     const files = { "alpha.md": ALPHA, "broken.md": BROKEN };
@@ -700,19 +700,90 @@ Edited draft body.
       .locator("select#repository-select-sidebar")
       .selectOption(`${OWNER}/${BLOG}`);
 
-    // The list fails closed: a safe error banner naming the file and a
-    // fixed parser reason (never the file's content), and no rows.
-    const alert = page.getByRole("alert");
+    // A per-file failure never hides the rest: broken.md is named in a
+    // warning (not a repository-wide error), and the valid alpha.md row
+    // renders. The warning carries the file name and a fixed, safe reason
+    // (never the file's content, never the raw parser exception).
+    const warning = page.locator(".article-warnings");
+    await expect(warning).toBeVisible();
     await expect(
-      alert.getByRole("heading", { name: "Could not load articles" }),
-    ).toBeVisible();
-    await expect(alert).toContainText(
-      'Article "broken.md" has invalid front matter',
+      warning.locator(".article-warnings-title"),
+    ).toHaveText("Some articles could not be loaded");
+    await expect(warning).toContainText(
+      "broken.md could not be read (its front matter is invalid)",
     );
-    // No file content is echoed anywhere in the error.
-    expect((await alert.textContent()) ?? "").not.toContain("Body text");
-    await expect(page.locator(".article-row")).toHaveCount(0);
+    // No file content is echoed anywhere in the warning.
+    expect((await warning.textContent()) ?? "").not.toContain("Body text");
+    // The raw parser exception message is omitted (safe copy).
+    expect((await warning.textContent()) ?? "").not.toContain("parseFrontMatter");
+    expect((await warning.textContent()) ?? "").not.toContain(
+      "unterminated front-matter block",
+    );
+    // The other (valid) row renders; the broken file is not a repository-wide
+    // error, and nothing is written to the repo.
+    await expect(page.locator(".article-row")).toHaveCount(1);
+    await expect(page.locator(".article-row")).toContainText("Alpha: First Post");
+    await expect(page.locator(".article-error")).toHaveCount(0);
     expect(putCount).toBe(0);
+  });
+
+  test("an embedded-U+FEFF article lists, opens, previews, and a metadata-only save preserves the body byte-for-byte", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const puts: CapturedPut[] = [];
+    const BOM = "\uFEFF";
+    // The RogTop repro: a published article whose body carries embedded U+FEFF
+    // characters. The front matter is clean; the BOM characters live in the
+    // body.
+    const BOM_ARTICLE =
+      `---\ntitle: "It's Been a Week"\ndescription: "A real-world article."\n` +
+      `date: 2022-12-04\n---\n` +
+      `It${BOM} has${BOM} been${BOM} a${BOM} week${BOM}.\nMore${BOM} text${BOM} here${BOM}.\n`;
+    await routeSession(page, true);
+    await routeRepos(page, true);
+    await routeContent(page, { "bom.md": BOM_ARTICLE });
+    await page.route(`**/api/repos/${OWNER}/${BLOG}/content`, (route) => {
+      if (!capturePut(route, puts)) return route.fallback();
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ path: "bom.md", sha: "sha-after-save" }),
+      });
+    });
+
+    // Listing: the U+FEFF body article renders as a row (no warning, no error).
+    await openArticlesAndSelectBlog(page);
+    await expect(page.locator(".article-row")).toHaveCount(1);
+    await expect(page.locator(".article-row")).toContainText("It's Been a Week");
+    await expect(page.locator(".article-warnings")).toHaveCount(0);
+    await expect(page.locator(".article-error")).toHaveCount(0);
+
+    // Opening: the editor loads; the title is set and the canvas carries the
+    // embedded U+FEFF body.
+    await openEditorFor(page, "It's Been a Week");
+    const editor = page.locator(".article-editor");
+    await expect(editor).toBeVisible();
+    await expect(titleInput(page)).toHaveValue("It's Been a Week");
+    await expect.poll(async () => (await canvas(page).inputValue()) ?? "").toContain(BOM);
+
+    // Previewing: the real marked pipeline renders the U+FEFF body.
+    await editor.getByRole("button", { name: "Preview", exact: true }).click();
+    const article = editor.locator(".article-editor-preview .markdown-preview");
+    await expect(article).toBeVisible();
+    await expect(article).toContainText("week");
+
+    // Saving (metadata-only): change only the title; the body round-trips
+    // byte-for-byte (embedded U+FEFF intact), never stripped or mangled.
+    await editor.getByRole("button", { name: "Write", exact: true }).click();
+    await titleInput(page).fill("A Long Week");
+    await saveButton(page).click();
+    await expect.poll(() => puts.length).toBe(1);
+    const sent = JSON.parse(puts[0]!.body ?? "null");
+    expect(sent.path).toBe("bom.md");
+    expect(sent.message).toBe('Update "A Long Week"');
+    expect(sent.content).toBe(
+      BOM_ARTICLE.replace("title: \"It's Been a Week\"", "title: \"A Long Week\""),
+    );
+    expect(sent.content).toContain(BOM);
   });
 
   test("unsaved edits block Back behind a confirm: cancel keeps the editor with edits intact, confirm returns to the list", async ({ page }) => {

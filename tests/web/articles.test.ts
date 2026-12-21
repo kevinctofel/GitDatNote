@@ -194,3 +194,39 @@ describe("filterArticleRows — task 3.2 client-side filter + search", () => {
     expect(filterArticleRows(rows, "all", "zzz")).toEqual([]);
   });
 });
+
+describe("parseArticleRow — embedded U+FEFF body and invalid front matter", () => {
+  it("produces a row for a body with embedded U+FEFF (the article is not hidden)", () => {
+    // The RogTop repro: a published article with U+FEFF scattered through the
+    // body. The row parses (no throw); the excerpt is derived from the body.
+    const markdown =
+      `---\ntitle: "A Week"\ndescription: "It has been a week."\ndate: 2022-12-04\n---\n` +
+      `It\uFEFF has\uFEFF been\uFEFF a\uFEFF week\uFEFF.\n`;
+    const row = parseArticleRow("2022-12-04-its-been-a-week.md", markdown);
+    expect(row.title).toBe("A Week");
+    expect(row.date instanceof Date).toBe(true);
+    expect(row.date?.getUTCFullYear()).toBe(2022);
+    expect(row.status).toBe("published");
+    // The excerpt reflects the (U+FEFF-bearing) body text.
+    expect(row.excerpt).toContain("week");
+  });
+
+  it("throws InvalidFrontMatterError naming the file (never the file's content)", () => {
+    // A genuinely invalid front matter is surfaced per file: the error names
+    // the file and a fixed parser reason, never the file's content — so it is
+    // safe to display as a warning while the other rows still render.
+    const broken = `---\ntitle: "Broken"\nunterminated: front matter\n`;
+    try {
+      parseArticleRow("broken.md", broken);
+      expect.unreachable("parseArticleRow should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(InvalidFrontMatterError);
+      expect((err as InvalidFrontMatterError).message).toContain("broken.md");
+      expect((err as InvalidFrontMatterError).message).toContain("front matter");
+      // No file content leaks into the message.
+      expect((err as InvalidFrontMatterError).message).not.toContain(
+        "unterminated: front matter",
+      );
+    }
+  });
+});
