@@ -31,7 +31,11 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
  *   never rewritten to the image route nor dropped;
  * - safe repository references make no preliminary request to their
  *   authored SPA-relative URL (recorded across every request the page
- *   makes), while rejected references make no request of any kind.
+ *   makes), while rejected references make no request of any kind;
+ * - task 6.3: an existing article renders a repository-relative and an
+ *   absolute http(s) image together in the sanitized preview, while
+ *   script-scheme (`javascript:`), local-file (`file:`), and `data:`
+ *   sources are stripped before insertion and never requested.
  */
 
 const OWNER = "octo";
@@ -83,6 +87,34 @@ date: 2026-04-04
 An external http(s) image reference.
 
 ![external](https://ext.example/external.png)
+`;
+
+/**
+ * Task 6.3: an EXISTING article mixing every image source class the
+ * preview must handle — a repository-relative reference and an absolute
+ * http(s) reference (both must render in the same sanitized preview),
+ * plus disallowed script-scheme, local-file, and data sources (which
+ * must be stripped before insertion and never requested).
+ */
+const MIXED_MD = `---
+title: "Mixed Image Sources"
+date: 2026-06-01
+---
+# Mixed
+
+Both supported sources render in the same sanitized preview.
+
+![safe](Images/photo.png)
+
+![external](https://ext.example/external.png)
+
+Disallowed sources are stripped before insertion.
+
+![script](javascript:alert(1))
+
+![local](file:///etc/passwd)
+
+![data](data:image/png;base64,iVBORw0KGgo=)
 `;
 
 /**
@@ -905,5 +937,78 @@ test.describe("article preview repository images (task 4.2)", () => {
         "content/Images/quoted.png",
       ]),
     );
+  });
+
+  test("task 6.3: an existing article renders repository-relative and absolute images together; disallowed sources are stripped and never requested", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const requests = trackImageRequests(page);
+    const allRequests = trackAllRequests(page);
+    const EXT_IMAGE = "https://ext.example/external.png";
+    // Local mock for the allowed external image (no live external contact).
+    await page.route("https://ext.example/**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: Buffer.from(GREEN_PNG_B64, "base64"),
+      }),
+    );
+    await routeFixtures(page, [
+      {
+        name: BLOG,
+        contentRoot: "content",
+        files: { "mixed.md": MIXED_MD },
+        images: { "content/Images/photo.png": RED_PNG_B64 },
+      },
+    ]);
+
+    const editor = await openEditorFor(page, BLOG, "Mixed Image Sources");
+    const preview = await switchToPreview(editor);
+
+    // The repository-relative image resolves against the article directory
+    // to the authenticated image route and decodes real pixels.
+    const safe = preview.locator('img[alt="safe"]');
+    await expect(safe).toHaveAttribute("src",
+      `/api/repos/${OWNER}/${BLOG}/content/image?path=${encodeURIComponent("content/Images/photo.png")}`,
+    );
+    await waitForLoaded(safe);
+    expect(await readPixel(safe)).toEqual([255, 0, 0]);
+
+    // The absolute http(s) image keeps its authored URL and loads from the
+    // local mock: both supported image kinds render in the SAME sanitized
+    // preview of the existing article.
+    const ext = preview.locator('img[alt="external"]');
+    await expect(ext).toHaveCount(1);
+    await expect(ext).toHaveAttribute("src", EXT_IMAGE);
+    await waitForLoaded(ext);
+    await waitForDecoded(ext);
+
+    // Disallowed sources: no img in the live DOM retains a script-scheme,
+    // local-file, or data src value — the src was stripped before
+    // insertion (a browser cannot request what is not in the DOM).
+    const blockedSrcs = await preview
+      .locator("img")
+      .evaluateAll((els) =>
+        els
+          .map((el) => el.getAttribute("src") ?? "")
+          .filter((src) => /^(javascript|file|data):/i.test(src)),
+      );
+    expect(blockedSrcs).toEqual([]);
+
+    // Request trace: the browser never requested a disallowed source — no
+    // request of any kind carries a script-scheme, local-file, or data
+    // URL — while exactly the two supported images were requested.
+    for (const marker of [
+      "javascript:",
+      "file:",
+      "/etc/passwd",
+      "alert(1)",
+      "data:image",
+      "iVBORw0KGgo",
+    ]) {
+      expect(allRequests.filter((url) => url.includes(marker)), marker).toEqual([]);
+    }
+    expect(requests).toHaveLength(1);
+    expect(imageRoutePath(requests[0])).toBe("content/Images/photo.png");
+    expect(allRequests.filter((url) => url.includes("ext.example"))).toEqual([EXT_IMAGE]);
   });
 });

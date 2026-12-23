@@ -458,4 +458,24 @@ describe("finalizePreviewImages through marked -> DOMPurify (full pipeline)", ()
     expect(quoted?.getAttribute("data-note")).toBe("x > y");
     expect(quoted?.getAttribute("src")).toBe(vroute("content/Images/quoted.png"));
   });
+
+  it("never lets a script-scheme, local-file, or data img src survive the full pipeline (task 6.3)", () => {
+    const md = [
+      "![script](javascript:alert(1))",
+      "![local](file:///etc/passwd)",
+      "![data](data:image/png;base64,iVBORw0KGgo=)",
+      "![safe](Images/photo.png)",
+    ].join("\n\n");
+    const out = finalizePreviewImages(renderMarkdownSafe(md), VCONTEXT);
+    // No trace of a blocked src value survives: the sanitizer strips the
+    // script-scheme and local-file attributes, and the finalizer drops
+    // any rejected reference (including data:) before insertion, so the
+    // browser can never request them.
+    for (const marker of ["javascript:", "file:", "data:image", "alert(1)", "/etc/passwd", "iVBORw0KGgo"]) {
+      expect(out, marker).not.toContain(marker);
+    }
+    // The safe relative image still resolves through the route.
+    const imgs = docImgs(out);
+    expect(byAlt(imgs, "safe")?.getAttribute("src")).toBe(vroute("content/Images/photo.png"));
+  });
 });
