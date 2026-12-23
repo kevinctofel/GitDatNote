@@ -7399,3 +7399,355 @@ describe("article editor — task 6.1 insert image dialog", () => {
     }
   });
 });
+
+describe("article editor — task 6.2 image metadata controls", () => {
+  // Local helpers mirroring the 6.1 block (they are block-scoped there).
+  function focusElement(el: Element): void {
+    (el as HTMLElement).focus();
+  }
+
+  async function setValue(el: Element, value: string): Promise<void> {
+    await act(async () => {
+      const proto =
+        el instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      setter?.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+  }
+
+  async function clickElement(el: Element): Promise<void> {
+    await act(async () => {
+      (el as HTMLElement).click();
+    });
+    await flush();
+  }
+
+  async function openEditor(host: HTMLElement, title: string): Promise<HTMLElement> {
+    const row = Array.from(host.querySelectorAll(".article-row")).find((r) =>
+      r.textContent?.includes(title),
+    );
+    expect(row).toBeDefined();
+    const action = row?.querySelector(".article-row-action");
+    await act(async () => {
+      action?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
+      );
+    });
+    await flush();
+    const editor = host.querySelector<HTMLElement>(".article-editor");
+    expect(editor).not.toBeNull();
+    return editor!;
+  }
+
+  function imageDialog(host: HTMLElement): HTMLElement | null {
+    return host.querySelector<HTMLElement>(".insert-image-dialog");
+  }
+
+  function insertImageButton(editor: HTMLElement): HTMLButtonElement {
+    const buttons = Array.from(
+      editor.querySelectorAll<HTMLButtonElement>(".article-editor-tool"),
+    );
+    const button = buttons.find((b) => b.textContent?.trim() === "Insert Image");
+    expect(button).toBeDefined();
+    return button!;
+  }
+
+  function urlInput(dialog: HTMLElement): HTMLInputElement {
+    const input = dialog.querySelector<HTMLInputElement>(
+      '.insert-image-input[inputmode="url"]',
+    );
+    expect(input).not.toBeNull();
+    return input!;
+  }
+
+  function altInput(dialog: HTMLElement): HTMLInputElement {
+    const inputs = Array.from(
+      dialog.querySelectorAll<HTMLInputElement>(".insert-image-input"),
+    );
+    // The URL input carries inputmode="url"; the alt input is the other one.
+    const input = inputs.find((i) => i.getAttribute("inputmode") !== "url");
+    expect(input).toBeDefined();
+    return input!;
+  }
+
+  function insertButton(dialog: HTMLElement): HTMLButtonElement {
+    const button = dialog.querySelector<HTMLButtonElement>(".insert-image-insert");
+    expect(button).not.toBeNull();
+    return button!;
+  }
+
+  function decorativeCheckbox(dialog: HTMLElement): HTMLInputElement {
+    const input = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    expect(input).not.toBeNull();
+    return input!;
+  }
+
+  function errorText(dialog: HTMLElement): string | null {
+    const error = dialog.querySelector(".insert-image-error");
+    return error ? (error.textContent ?? "") : null;
+  }
+
+  function statusLine(editor: HTMLElement): string {
+    return editor.querySelector(".article-editor-save-status")?.textContent ?? "";
+  }
+
+  it("renders the Decorative option and inert, visibly unavailable metadata controls", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+
+      await clickElement(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host);
+      expect(dialog).not.toBeNull();
+
+      // The decorative option is a real checkbox — unchecked by default,
+      // keyboard-reachable (inside the focus trap), and distinct from the
+      // informative alt input, which starts enabled. The checkbox state,
+      // not a blank text field, is what marks an image as explicitly
+      // decorative (design §8).
+      const checkbox = decorativeCheckbox(dialog!);
+      expect(checkbox.checked).toBe(false);
+      expect(checkbox.disabled).toBe(false);
+      expect(checkbox.closest("label")?.textContent?.trim()).toContain("Decorative image");
+      const focusables = Array.from(
+        dialog!.querySelectorAll<HTMLElement>(
+          'button, input, textarea, select, [tabindex]',
+        ),
+      ).filter(
+        (el) =>
+          !el.hasAttribute("disabled") && el.getAttribute("tabindex") !== "-1",
+      );
+      expect(focusables).toContain(checkbox);
+      expect(altInput(dialog!).disabled).toBe(false);
+
+      // The hint explains the two choices: alt text is required, or the
+      // checkbox marks the image explicitly decorative (empty alt).
+      const hint = dialog!.querySelector(".insert-image-hint");
+      expect(hint?.textContent).toContain("required");
+      expect(hint?.textContent).toContain("Decorative image");
+      expect(altInput(dialog!).getAttribute("aria-describedby")).toBeTruthy();
+      expect(checkbox.getAttribute("aria-describedby")).toBeTruthy();
+
+      // Caption, filename, dimensions, and size: present, inert (real
+      // disabled state), and visibly labeled unavailable — and excluded
+      // from the focus trap by the disabled filter.
+      const metadata = dialog!.querySelector(".insert-image-metadata");
+      expect(metadata).not.toBeNull();
+      expect(metadata!.getAttribute("role")).toBe("group");
+      expect(metadata!.getAttribute("aria-labelledby")).toBeTruthy();
+      expect(
+        metadata!.querySelector(".insert-image-metadata-note")?.textContent,
+      ).toContain("Unavailable");
+      const labels = Array.from(metadata!.querySelectorAll("label")).map(
+        (label) => label.textContent?.trim(),
+      );
+      expect(labels).toEqual(["Caption", "Filename", "Dimensions", "Size"]);
+      const inputs = Array.from(
+        metadata!.querySelectorAll<HTMLInputElement>("input"),
+      );
+      expect(inputs).toHaveLength(4);
+      for (const input of inputs) {
+        expect(input.disabled).toBe(true);
+        expect(input.value).toBe("");
+      }
+
+      // The preview is an inert placeholder — visibly labeled unavailable,
+      // and it must not load the image itself.
+      const preview = dialog!.querySelector(".insert-image-preview");
+      expect(preview?.textContent).toContain("Unavailable");
+      expect(dialog!.querySelector("img")).toBeNull();
+
+      // Operating the inert controls changes nothing and calls no API.
+      for (const input of inputs) {
+        input.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      preview!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await flush();
+      for (const input of inputs) {
+        expect(input.value).toBe("");
+      }
+      expect(made.updateCalls).toHaveLength(0);
+      expect(made.createCalls).toHaveLength(0);
+      expect(made.renameCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("inserts ![](url) for decorative even with retained alt text; toggling off restores it", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+      const at = original.indexOf("body text");
+      expect(at).toBeGreaterThan(0);
+
+      focusElement(canvas);
+      canvas.setSelectionRange(at, at);
+      await clickElement(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+      await setValue(urlInput(dialog), "https://example.com/i.png");
+      await setValue(altInput(dialog), "Kept alt");
+
+      // Decorative on: the alt input is disabled, but the typed text is
+      // kept in the field — not cleared — and the hint documents the mode.
+      const checkbox = decorativeCheckbox(dialog);
+      await clickElement(checkbox);
+      expect(checkbox.checked).toBe(true);
+      expect(altInput(dialog).disabled).toBe(true);
+      expect(altInput(dialog).value).toBe("Kept alt");
+      expect(dialog.querySelector(".insert-image-hint")?.textContent).toContain(
+        "empty alt",
+      );
+
+      // Toggling decorative off restores the informative text, enabled.
+      await clickElement(checkbox);
+      expect(checkbox.checked).toBe(false);
+      expect(altInput(dialog).disabled).toBe(false);
+      expect(altInput(dialog).value).toBe("Kept alt");
+
+      // Decorative on again: insertion ignores the retained alt text and
+      // produces the explicit empty-alt Markdown at the saved caret.
+      await clickElement(checkbox);
+      expect(checkbox.checked).toBe(true);
+      await clickElement(insertButton(dialog));
+
+      const markdown = "![](https://example.com/i.png)";
+      expect(canvas.value).toBe(
+        original.slice(0, at) + markdown + original.slice(at),
+      );
+      expect(canvas.selectionStart).toBe(at + markdown.length);
+      expect(canvas.selectionEnd).toBe(at + markdown.length);
+      expect(statusLine(editor)).toBe("Unsaved changes");
+      expect(made.updateCalls).toHaveLength(0);
+      expect(made.createCalls).toHaveLength(0);
+      expect(made.renameCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("rejects blank or whitespace-only informative alt with an announced error on the alt field, then succeeds once Decorative is checked", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+      const at = original.indexOf("body text");
+      expect(at).toBeGreaterThan(0);
+
+      focusElement(canvas);
+      canvas.setSelectionRange(at, at);
+      await clickElement(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+      await setValue(urlInput(dialog), "https://example.com/i.png");
+
+      // Blank informative alt: rejected. The dialog stays open, the error is
+      // announced and associated with the alt field, focus moves there, and
+      // the draft is untouched.
+      await clickElement(insertButton(dialog));
+      expect(errorText(dialog)).toBe(
+        "Enter alt text describing the image, or check Decorative image if it is purely decorative.",
+      );
+      expect(imageDialog(mounted.host)).not.toBeNull();
+      const errorEl = dialog.querySelector<HTMLElement>(".insert-image-error");
+      expect(errorEl?.getAttribute("role")).toBe("alert");
+      const alt = altInput(dialog);
+      expect(alt.getAttribute("aria-invalid")).toBe("true");
+      expect(alt.getAttribute("aria-describedby")?.split(" ")).toContain(errorEl!.id);
+      expect(document.activeElement).toBe(alt);
+      expect(canvas.value).toBe(original);
+
+      // Whitespace-only alt counts as blank — same rejection.
+      await setValue(alt, "   ");
+      await clickElement(insertButton(dialog));
+      expect(errorText(dialog)).toBe(
+        "Enter alt text describing the image, or check Decorative image if it is purely decorative.",
+      );
+      expect(document.activeElement).toBe(altInput(dialog));
+      expect(canvas.value).toBe(original);
+
+      // Checking Decorative immediately clears the outstanding alt error
+      // and its invalid state — before Insert — while the informative text
+      // is retained in the (now disabled) field.
+      await clickElement(decorativeCheckbox(dialog));
+      expect(errorText(dialog)).toBe(null);
+      expect(alt.getAttribute("aria-invalid")).toBe("false");
+      expect(alt.value).toBe("   ");
+      // Insertion then proceeds with empty alt at the saved caret, draft only.
+      await clickElement(insertButton(dialog));
+      const markdown = "![](https://example.com/i.png)";
+      expect(canvas.value).toBe(
+        original.slice(0, at) + markdown + original.slice(at),
+      );
+      expect(statusLine(editor)).toBe("Unsaved changes");
+      expect(made.updateCalls).toHaveLength(0);
+      expect(made.createCalls).toHaveLength(0);
+      expect(made.renameCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("still validates the URL while decorative mode is on", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+
+      await clickElement(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+      await clickElement(decorativeCheckbox(dialog));
+      expect(decorativeCheckbox(dialog).checked).toBe(true);
+
+      await clickElement(insertButton(dialog));
+      expect(errorText(dialog)).toBe("Enter an image URL.");
+      expect(imageDialog(mounted.host)).not.toBeNull();
+      expect(canvas.value).toBe(original);
+      expect(made.updateCalls).toHaveLength(0);
+      expect(made.createCalls).toHaveLength(0);
+      expect(made.renameCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+});

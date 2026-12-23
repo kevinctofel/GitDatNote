@@ -1792,3 +1792,96 @@
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
+
+/* ============================================================
+ * Task 6.2 — decorative option and image metadata controls
+ * (design §8). The Decorative checkbox marks an image as
+ * explicitly decorative (empty alt); the metadata controls
+ * (caption, filename, dimensions, size, preview) stay inert
+ * until the image-management API exists: real `disabled`
+ * state, the dashed unavailable treatment mirroring
+ * .insert-image-tab--unavailable, and the textual "Unavailable"
+ * note (not color alone).
+ * ============================================================ */
+
+.insert-image-checkbox {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--touch-target-min);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.insert-image-checkbox input {
+  width: 1.125rem;
+  height: 1.125rem;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.insert-image-checkbox input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.insert-image-hint {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.insert-image-metadata {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.insert-image-metadata-label {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.insert-image-metadata-note {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+
+/* Same box as .insert-image-input, plus the disabled treatment that
+ * mirrors .insert-image-tab--unavailable: dashed border, muted color,
+ * not-allowed cursor. The textual note above says why. */
+.insert-image-metadata-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--touch-target-primary);
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: not-allowed;
+}
+
+.insert-image-preview {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 4rem;
+  padding: var(--space-3);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  text-align: center;
+}

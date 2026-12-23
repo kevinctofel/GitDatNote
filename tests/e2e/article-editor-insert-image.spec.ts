@@ -385,3 +385,184 @@ test.describe("article editor Insert Image (task 6.1) — real sanitizer in a re
     expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
   });
 });
+
+test.describe("article editor Insert Image (task 6.2) — decorative alt and inert metadata controls", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await routeConnectedFixtures(page);
+  });
+
+  test("decorative image inserts ![](url), renders with an explicit empty alt attribute, and the inert metadata controls issue no requests", async ({ page }) => {
+    const writes = trackContentWrites(page);
+    const imageRequests: string[] = [];
+    page.on("request", (req) => {
+      if (req.url().includes("example.com/pic_")) imageRequests.push(req.url());
+    });
+
+    const editor = await openEditor(page);
+    const at = await caretAtBodyText(editor);
+    await editor.getByRole("button", { name: "Insert Image" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+
+    // The metadata controls are inert and visibly labeled unavailable.
+    // Operating them — even with directly dispatched events — must not
+    // request the image, call the content API, or imply success.
+    const metadata = dialog.locator(".insert-image-metadata");
+    await expect(metadata).toContainText("Unavailable");
+    const metadataInputs = metadata.locator("input");
+    await expect(metadataInputs).toHaveCount(4);
+    for (const input of await metadataInputs.all()) {
+      await expect(input).toBeDisabled();
+      await input.dispatchEvent("click");
+      await input.dispatchEvent("input");
+    }
+    const preview = dialog.locator(".insert-image-preview");
+    await expect(preview).toContainText("Unavailable");
+    await preview.dispatchEvent("click");
+    await expect(dialog.locator("img")).toHaveCount(0);
+    expect(imageRequests).toEqual([]);
+    expect(writes).toEqual([]);
+
+    // Decorative mode: type informative alt first, then declare decorative
+    // — the retained text must NOT be used for the insertion.
+    await dialog.locator('.insert-image-input[inputmode="url"]').fill(IMAGE_URL);
+    const altField = dialog.locator(".insert-image-input").nth(1);
+    await altField.fill(IMAGE_ALT);
+    const decorative = dialog.getByRole("checkbox", { name: "Decorative image" });
+    await decorative.check();
+    await expect(altField).toBeDisabled();
+
+    await dialog.getByRole("button", { name: "Insert", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // The draft carries the explicit empty-alt Markdown — not the retained
+    // alt text — at the saved caret, draft only.
+    const DECORATIVE_MARKDOWN = `![](${IMAGE_URL})`;
+    const canvas = editor.locator(".article-editor-canvas");
+    await expect(canvas).toHaveValue(
+      new RegExp(
+        `^${ARTICLE_BODY.slice(0, at).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${DECORATIVE_MARKDOWN.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`,
+      ),
+    );
+    const caret = await canvas.evaluate((el) => {
+      const canvas = el as HTMLTextAreaElement;
+      return canvas.selectionStart;
+    });
+    expect(caret).toBe(at + DECORATIVE_MARKDOWN.length);
+    await expect(editor.locator(".article-editor-save-status")).toHaveText(
+      "Unsaved changes",
+    );
+    expect(writes).toEqual([]);
+
+    // Preview: the image renders with an explicit EMPTY alt attribute —
+    // present, not omitted — through the real marked → DOMPurify pipeline,
+    // requested exactly once (by the preview, never by a dialog control).
+    await editor.getByRole("button", { name: "Preview", exact: true }).click();
+    const article = editor.locator(".article-editor-preview .markdown-preview");
+    await expect(article).toBeVisible();
+    const img = article.locator(`img[src="${IMAGE_URL}"]`);
+    await expect(img).toHaveCount(1);
+    const altAttr = await img.getAttribute("alt");
+    expect(altAttr).not.toBeNull();
+    expect(altAttr).toBe("");
+    await waitForLoaded(img);
+    await waitForDecoded(img);
+    expect(imageRequests).toEqual([IMAGE_URL]);
+    expect(writes).toEqual([]);
+  });
+
+  test("toggling decorative off restores the informative alt text, which round-trips exactly", async ({ page }) => {
+    const writes = trackContentWrites(page);
+    const editor = await openEditor(page);
+    await editor.getByRole("button", { name: "Insert Image" }).click();
+    const dialog = page.getByRole("dialog");
+
+    await dialog.locator('.insert-image-input[inputmode="url"]').fill(IMAGE_URL);
+    const altField = dialog.locator(".insert-image-input").nth(1);
+    await altField.fill(IMAGE_ALT);
+    const decorative = dialog.getByRole("checkbox", { name: "Decorative image" });
+
+    // Decorative on disables the alt input; the typed text is kept.
+    await decorative.check();
+    await expect(altField).toBeDisabled();
+    // Toggling off restores the informative text the user already entered.
+    await decorative.uncheck();
+    await expect(altField).toBeEnabled();
+    await expect(altField).toHaveValue(IMAGE_ALT);
+
+    await dialog.getByRole("button", { name: "Insert", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // The informative alt round-trips exactly through Markdown → preview.
+    const canvas = editor.locator(".article-editor-canvas");
+    await expect(canvas).toContainText(EXPECTED_MARKDOWN);
+    await editor.getByRole("button", { name: "Preview", exact: true }).click();
+    const article = editor.locator(".article-editor-preview .markdown-preview");
+    await expect(article).toBeVisible();
+    const img = article.locator(`img[src="${IMAGE_URL}"]`);
+    await expect(img).toHaveCount(1);
+    const altAttr = await img.getAttribute("alt");
+    expect(altAttr).toBe(IMAGE_ALT);
+    expect(writes).toEqual([]);
+  });
+
+  test("blank informative alt is rejected with zero content writes, then succeeds once Decorative is checked and renders an explicit empty alt", async ({ page }) => {
+    const writes = trackContentWrites(page);
+    const editor = await openEditor(page);
+    const sourceBefore = await editor.locator(".article-editor-canvas").inputValue();
+
+    await editor.getByRole("button", { name: "Insert Image" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.locator('.insert-image-input[inputmode="url"]').fill(IMAGE_URL);
+
+    // Whitespace-only informative alt counts as blank: the submission is
+    // rejected — the error is announced, associated with the alt field,
+    // which receives focus — with the dialog open, the draft unchanged,
+    // and zero content writes.
+    const altField = dialog.locator(".insert-image-input").nth(1);
+    await altField.fill("   ");
+    await dialog.getByRole("button", { name: "Insert", exact: true }).click();
+    const error = dialog.locator(".insert-image-error");
+    await expect(error).toHaveText(
+      "Enter alt text describing the image, or check Decorative image if it is purely decorative.",
+    );
+    await expect(error).toHaveAttribute("role", "alert");
+    await expect(altField).toHaveAttribute("aria-invalid", "true");
+    await expect(altField).toBeFocused();
+    await expect(dialog).toBeVisible();
+    await expect(editor.locator(".article-editor-canvas")).toHaveValue(sourceBefore);
+    expect(writes).toEqual([]);
+
+    // Checking Decorative immediately clears the outstanding alert and the
+    // alt field's invalid state — before Insert is pressed — while the
+    // informative text is retained and the draft stays unchanged.
+    await dialog.getByRole("checkbox", { name: "Decorative image" }).check();
+    await expect(error).toHaveCount(0);
+    await expect(altField).toHaveAttribute("aria-invalid", "false");
+    await expect(altField).toHaveValue("   ");
+    await expect(editor.locator(".article-editor-canvas")).toHaveValue(sourceBefore);
+    expect(writes).toEqual([]);
+
+    // Insertion then succeeds: the image goes in as ![](url) with an empty
+    // alt, still draft only — and the preview renders it with an explicit
+    // empty alt attribute.
+    await dialog.getByRole("button", { name: "Insert", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(editor.locator(".article-editor-canvas")).toContainText(
+      `![](${IMAGE_URL})`,
+    );
+    expect(writes).toEqual([]);
+    await editor.getByRole("button", { name: "Preview", exact: true }).click();
+    const article = editor.locator(".article-editor-preview .markdown-preview");
+    await expect(article).toBeVisible();
+    const img = article.locator(`img[src="${IMAGE_URL}"]`);
+    await expect(img).toHaveCount(1);
+    const altAttr = await img.getAttribute("alt");
+    expect(altAttr).not.toBeNull();
+    expect(altAttr).toBe("");
+    await waitForLoaded(img);
+    await waitForDecoded(img);
+    expect(writes).toEqual([]);
+  });
+});
