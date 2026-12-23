@@ -3761,7 +3761,8 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
       expect(caret!.getAttribute("aria-label")).not.toBeNull();
 
       // Exactly the approved initial toolbar: Bold, Italic, Insert Link,
-      // Insert Image — all visibly unavailable (no deferred full toolbar).
+      // Insert Image — all held disabled by the editability guards in this
+      // scenario (no deferred full toolbar).
       const toolbar = editor.querySelector<HTMLElement>(".article-editor-toolbar");
       expect(toolbar).not.toBeNull();
       expect(toolbar!.getAttribute("role")).toBe("toolbar");
@@ -3776,9 +3777,14 @@ describe("article editor — Task 4.1 layout, inspector, and honest controls", (
         expect(tool.disabled).toBe(true);
         expect(tool.getAttribute("title")).not.toBeNull();
       }
-      expect(
-        tools[3].getAttribute("title"),
-      ).toContain("later phase"); // image insertion depends on Phase 6
+      // Task 6.1: Insert Image is no longer a permanently-disabled
+      // placeholder — it opens the Insert Image dialog — but it keeps the
+      // same editability guards as the rest of the toolbar, so in this
+      // tokenless scenario it stays disabled with the same honest
+      // session-denial reason as Save/Publish.
+      expect(tools[3].getAttribute("title")).toBe(
+        "Saving requires a connected session with write access.",
+      );
     } finally {
       mounted.unmount();
     }
@@ -6761,6 +6767,633 @@ Wiki alpha body.
       expect(tagAdd.value).toBe(""); // the added tag was committed, not left as a draft
       const pillTexts = Array.from(editor.querySelectorAll(".article-editor-tag-pill")).map((p) => p.textContent ?? "");
       expect(pillTexts.some((t) => t.startsWith("journal"))).toBe(true);
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+describe("article editor — task 6.1 insert image dialog", () => {
+  // Local helpers mirroring the 4.5 block (they are block-scoped there).
+  function focusElement(el: Element): void {
+    (el as HTMLElement).focus();
+  }
+
+  async function setValue(el: Element, value: string): Promise<void> {
+    await act(async () => {
+      const proto =
+        el instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      setter?.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+  }
+
+  async function pressKey(el: Element, key: string, init?: { metaKey?: boolean; shiftKey?: boolean }): Promise<void> {
+    await act(async () => {
+      el.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key,
+          bubbles: true,
+          metaKey: init?.metaKey ?? false,
+          shiftKey: init?.shiftKey ?? false,
+        }),
+      );
+    });
+    await flush();
+  }
+
+  async function openEditor(host: HTMLElement, title: string): Promise<HTMLElement> {
+    const row = Array.from(host.querySelectorAll(".article-row")).find((r) =>
+      r.textContent?.includes(title),
+    );
+    expect(row).toBeDefined();
+    const action = row?.querySelector(".article-row-action");
+    await act(async () => {
+      action?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
+      );
+    });
+    await flush();
+    const editor = host.querySelector<HTMLElement>(".article-editor");
+    expect(editor).not.toBeNull();
+    return editor!;
+  }
+
+  function imageDialog(host: HTMLElement): HTMLElement | null {
+    return host.querySelector<HTMLElement>(".insert-image-dialog");
+  }
+
+  function insertImageButton(editor: HTMLElement): HTMLButtonElement {
+    const buttons = Array.from(
+      editor.querySelectorAll<HTMLButtonElement>(".article-editor-tool"),
+    );
+    const button = buttons.find((b) => b.textContent?.trim() === "Insert Image");
+    expect(button).toBeDefined();
+    return button!;
+  }
+
+  function urlInput(dialog: HTMLElement): HTMLInputElement {
+    const input = dialog.querySelector<HTMLInputElement>(
+      '.insert-image-input[inputmode="url"]',
+    );
+    expect(input).not.toBeNull();
+    return input!;
+  }
+
+  function altInput(dialog: HTMLElement): HTMLInputElement {
+    const inputs = Array.from(
+      dialog.querySelectorAll<HTMLInputElement>(".insert-image-input"),
+    );
+    // The URL input carries inputmode="url"; the alt input is the other one.
+    const input = inputs.find((i) => i.getAttribute("inputmode") !== "url");
+    expect(input).toBeDefined();
+    return input!;
+  }
+
+  function insertButton(dialog: HTMLElement): HTMLButtonElement {
+    const button = dialog.querySelector<HTMLButtonElement>(".insert-image-insert");
+    expect(button).not.toBeNull();
+    return button!;
+  }
+
+  function cancelButton(dialog: HTMLElement): HTMLButtonElement {
+    const button = dialog.querySelector<HTMLButtonElement>(".insert-image-cancel");
+    expect(button).not.toBeNull();
+    return button!;
+  }
+
+  function errorText(dialog: HTMLElement): string | null {
+    const error = dialog.querySelector(".insert-image-error");
+    return error ? (error.textContent ?? "") : null;
+  }
+
+  function statusLine(editor: HTMLElement): string {
+    return editor.querySelector(".article-editor-save-status")?.textContent ?? "";
+  }
+
+  async function clickButton(el: HTMLButtonElement): Promise<void> {
+    await act(async () => {
+      el.click();
+    });
+    await flush();
+  }
+
+  it("opens an accessible dialog on the From URL tab with focus in the URL field", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+
+      // Closed state: no dialog in the DOM.
+      expect(imageDialog(mounted.host)).toBeNull();
+
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host);
+      expect(dialog).not.toBeNull();
+      expect(dialog!.getAttribute("role")).toBe("dialog");
+      expect(dialog!.getAttribute("aria-modal")).toBe("true");
+
+      // The accessible name comes from the visible "Insert Image" title.
+      const labelId = dialog!.getAttribute("aria-labelledby");
+      const title = document.getElementById(labelId ?? "");
+      expect(title?.textContent).toBe("Insert Image");
+
+      // Three source tabs; opens on From URL.
+      const tabs = Array.from(dialog!.querySelectorAll<HTMLButtonElement>(".insert-image-tab"));
+      expect(tabs.map((t) => t.textContent?.trim())).toEqual([
+        "Upload Unavailable",
+        "From repository Unavailable",
+        "From URL",
+      ]);
+      const tablist = dialog!.querySelector(".insert-image-tabs");
+      expect(tablist?.getAttribute("role")).toBe("tablist");
+      expect(tablist?.getAttribute("aria-label")).toBe("Image source");
+      for (const tab of tabs) {
+        expect(tab.getAttribute("role")).toBe("tab");
+      }
+      expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+      expect(tabs[0].getAttribute("aria-selected")).toBe("false");
+      expect(tabs[1].getAttribute("aria-selected")).toBe("false");
+
+      // The panel is labelled by the selected tab.
+      const panel = dialog!.querySelector(".insert-image-panel");
+      expect(panel?.getAttribute("aria-labelledby")).toBe(tabs[2].id);
+
+      // Focus opens in the URL field.
+      expect(document.activeElement).toBe(urlInput(dialog!));
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("announces the unavailable tabs to assistive technology and keeps them inert", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+      const tabs = Array.from(dialog.querySelectorAll<HTMLButtonElement>(".insert-image-tab"));
+
+      // Upload and From repository are aria-disabled (focusable, so the
+      // state is discoverable) AND carry a textual "Unavailable" note —
+      // the state is not conveyed by color or cursor alone.
+      expect(tabs[0].getAttribute("aria-disabled")).toBe("true");
+      expect(tabs[1].getAttribute("aria-disabled")).toBe("true");
+      expect(tabs[0].textContent).toContain("Unavailable");
+      expect(tabs[1].textContent).toContain("Unavailable");
+      expect(tabs[2].getAttribute("aria-disabled")).toBeNull();
+
+      // Clicking an unavailable tab neither selects it nor makes any API
+      // request and never implies an image was uploaded.
+      await clickButton(tabs[0]);
+      await clickButton(tabs[1]);
+      expect(tabs[0].getAttribute("aria-selected")).toBe("false");
+      expect(tabs[1].getAttribute("aria-selected")).toBe("false");
+      expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+      expect(made.updateCalls).toHaveLength(0);
+      expect(made.createCalls).toHaveLength(0);
+      expect(made.renameCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("inserts ![alt](url) at the saved caret, marks the draft dirty, and writes nothing", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+      const at = original.indexOf("body text");
+      expect(at).toBeGreaterThan(0);
+
+      // Put the caret mid-body, then open the dialog — the selection is
+      // captured here and the insertion must land exactly there.
+      focusElement(canvas);
+      canvas.setSelectionRange(at, at);
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+      await setValue(urlInput(dialog), "https://example.com/i.png");
+      await setValue(altInput(dialog), "My alt");
+      await clickButton(insertButton(dialog));
+
+      const markdown = "![My alt](https://example.com/i.png)";
+      expect(canvas.value).toBe(
+        original.slice(0, at) + markdown + original.slice(at),
+      );
+      // The caret sits just past the inserted Markdown.
+      expect(canvas.selectionStart).toBe(at + markdown.length);
+      expect(canvas.selectionEnd).toBe(at + markdown.length);
+      // Focus returned to the editor body.
+      expect(document.activeElement).toBe(canvas);
+
+      // Draft-only: the status line flips to unsaved, but no content write
+      // of any kind was made (no save, publish, or repository write).
+      expect(statusLine(editor)).toBe("Unsaved changes");
+      expect(made.updateCalls).toHaveLength(0);
+      expect(made.createCalls).toHaveLength(0);
+      expect(made.renameCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("replaces the current selection with the image Markdown", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+      const start = original.indexOf("body");
+      const end = start + "body".length;
+
+      focusElement(canvas);
+      canvas.setSelectionRange(start, end);
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+      await setValue(urlInput(dialog), "https://example.com/i.png");
+      await setValue(altInput(dialog), "Alt");
+      await clickButton(insertButton(dialog));
+
+      const markdown = "![Alt](https://example.com/i.png)";
+      expect(canvas.value).toBe(
+        original.slice(0, start) + markdown + original.slice(end),
+      );
+      expect(made.updateCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("keeps balanced-parenthesis URLs and punctuation in alt text structurally valid", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+      const at = original.indexOf("body text");
+
+      focusElement(canvas);
+      canvas.setSelectionRange(at, at);
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+      await setValue(
+        urlInput(dialog),
+        "https://en.wikipedia.org/wiki/Foo_(bar).png",
+      );
+      await setValue(altInput(dialog), 'Cat "x" & [y]');
+      await clickButton(insertButton(dialog));
+
+      // Alt punctuation is encoded as HTML character references; the
+      // URL survives verbatim.
+      const markdown = '![Cat "x" &amp; &#91;y&#93;](https://en.wikipedia.org/wiki/Foo_(bar).png)';
+      expect(canvas.value).toContain(markdown);
+      expect(canvas.value).toBe(
+        original.slice(0, at) + markdown + original.slice(at),
+      );
+      expect(made.updateCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("validates the URL field with specific, announced feedback and never inserts", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+
+      // Empty URL: specific prompt, announced, aria-invalid, dialog stays open.
+      await clickButton(insertButton(dialog));
+      expect(errorText(dialog)).toBe("Enter an image URL.");
+      expect(dialog.querySelector(".insert-image-error")?.getAttribute("role")).toBe("alert");
+      expect(urlInput(dialog).getAttribute("aria-invalid")).toBe("true");
+      const errorId = urlInput(dialog).getAttribute("aria-describedby");
+      expect(errorId).not.toBeNull();
+      expect(document.getElementById(errorId ?? "")?.textContent).toContain(
+        "Enter an image URL.",
+      );
+      expect(imageDialog(mounted.host)).not.toBeNull();
+      expect(canvas.value).toBe(original);
+
+      // Non-http(s) scheme.
+      await setValue(urlInput(dialog), "ftp://example.com/i.png");
+      await clickButton(insertButton(dialog));
+      expect(errorText(dialog)).toBe(
+        "The image URL must start with http:// or https://.",
+      );
+      expect(canvas.value).toBe(original);
+
+      // Internal whitespace.
+      await setValue(urlInput(dialog), "https://example.com/a b.png");
+      await clickButton(insertButton(dialog));
+      expect(errorText(dialog)).toContain("Percent-encode spaces as %20");
+
+      // Unbalanced parentheses.
+      await setValue(urlInput(dialog), "https://example.com/a)b.png)");
+      await clickButton(insertButton(dialog));
+      expect(errorText(dialog)).toBe("The image URL contains unbalanced parentheses.");
+
+      // Host-less URL (empty authority): the platform parser refuses it.
+      await setValue(urlInput(dialog), "http://:8080/i.png");
+      await clickButton(insertButton(dialog));
+      expect(errorText(dialog)).toBe(
+        "The image URL is not a valid absolute URL. Enter a complete address, e.g. https://example.com/i.png.",
+      );
+
+      // Nothing was inserted and nothing was written.
+      expect(canvas.value).toBe(original);
+      expect(made.updateCalls).toHaveLength(0);
+      expect(made.createCalls).toHaveLength(0);
+      expect(made.renameCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Cancel closes with the draft unchanged and focus back on the toolbar button", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+      await setValue(urlInput(dialog), "https://example.com/i.png");
+      await setValue(altInput(dialog), "typed but not inserted");
+
+      await clickButton(cancelButton(dialog));
+      expect(imageDialog(mounted.host)).toBeNull();
+      expect(canvas.value).toBe(original);
+      expect(statusLine(editor)).not.toBe("Unsaved changes");
+      expect(document.activeElement).toBe(insertImageButton(editor));
+      expect(made.updateCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("Escape closes like Cancel", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+      await setValue(urlInput(dialog), "https://example.com/i.png");
+
+      await pressKey(dialog, "Escape");
+      expect(imageDialog(mounted.host)).toBeNull();
+      expect(canvas.value).toBe(original);
+      expect(document.activeElement).toBe(insertImageButton(editor));
+      expect(made.updateCalls).toHaveLength(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("traps Tab focus inside the dialog", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+
+      // Focusable order inside the panel: Upload tab, From repository tab,
+      // From URL tab, URL input, alt input, Cancel, Insert.
+      const tabs = Array.from(dialog.querySelectorAll<HTMLButtonElement>(".insert-image-tab"));
+      const first = tabs[0];
+      const last = insertButton(dialog);
+
+      // Tab from the last control wraps to the first.
+      focusElement(last);
+      await pressKey(dialog, "Tab");
+      expect(document.activeElement).toBe(first);
+
+      // Shift+Tab from the first wraps to the last.
+      focusElement(first);
+      await pressKey(dialog, "Tab", { shiftKey: true });
+      expect(document.activeElement).toBe(last);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("does not let editor shortcuts fire from inside the dialog", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      const original = canvas.value;
+
+      await clickButton(insertImageButton(editor));
+      const dialog = imageDialog(mounted.host)!;
+
+      // Ctrl/Cmd+S inside the modal must not trigger a save.
+      await pressKey(dialog, "s", { metaKey: true });
+      expect(made.updateCalls).toHaveLength(0);
+      expect(canvas.value).toBe(original);
+      expect(imageDialog(mounted.host)).not.toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("stays disabled in a read-only editor with the honest session reason", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({ repos: [BLOG], files: BLOG_FILES });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+
+      const button = insertImageButton(editor);
+      expect(button.disabled).toBe(true);
+      expect(button.getAttribute("title")).toBe(
+        "Saving requires a connected session with write access.",
+      );
+      await clickButton(button);
+      expect(imageDialog(mounted.host)).toBeNull();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("disables the toolbar button while a save is in flight", async () => {
+    window.innerWidth = 1024;
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      deferUpdate: true,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      await setValue(canvas, `${canvas.value}\nEdited during the in-flight check.`);
+
+      const button = insertImageButton(editor);
+      expect(button.disabled).toBe(false);
+
+      const save = editor.querySelector<HTMLButtonElement>(".article-editor-save")!;
+      await clickButton(save);
+      expect(button.disabled).toBe(true);
+
+      made.resolveUpdate();
+      await flush();
+      expect(button.disabled).toBe(false);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("disables the toolbar button while a save conflict is open and re-enables it after Keep editing", async () => {
+    window.innerWidth = 1024;
+    // The real 409 update contract (mirrors the Task 4.4 fixture —
+    // block-scoped there): HTTP 409, code "SHA_CONFLICT", currentSha.
+    const shaConflictDetail = {
+      code: "SHA_CONFLICT",
+      message: "The file changed after it was loaded. Please reload and try again.",
+      retryable: false,
+      status: 409,
+      currentSha: "sha-remote-new",
+    } as ErrorDetail & { currentSha: string };
+    const made = makeContentClient({
+      repos: [BLOG],
+      files: BLOG_FILES,
+      sessionWithToken: true,
+      updateReject: shaConflictDetail,
+    });
+    const mounted = await renderApp(made.client);
+    try {
+      await openArticles(mounted.host);
+      await selectRepo(mounted.host, "octo", "blog");
+      const editor = await openEditor(mounted.host, "Alpha: First Post");
+      const canvas = editor.querySelector<HTMLTextAreaElement>(".article-editor-canvas")!;
+      await setValue(canvas, `${canvas.value}\nEdited before the conflict.`);
+      const edited = canvas.value;
+
+      const button = insertImageButton(editor);
+      // Enabled with a clean draft before any conflict exists.
+      expect(button.disabled).toBe(false);
+
+      // The save is rejected with the real 409 SHA_CONFLICT envelope,
+      // which opens the block-local conflict choice.
+      const save = editor.querySelector<HTMLButtonElement>(".article-editor-save")!;
+      await clickButton(save);
+      expect(editor.querySelector(".article-editor-conflict")).not.toBeNull();
+
+      // While the conflict choice is open, the toolbar button is disabled
+      // (mirroring the openImageDialog/insertImageFromDialog guards) and
+      // a click cannot open the dialog or write anything.
+      expect(button.disabled).toBe(true);
+      await clickButton(button);
+      expect(imageDialog(mounted.host)).toBeNull();
+      expect(made.updateCalls).toHaveLength(1);
+      expect(made.createCalls).toHaveLength(0);
+      expect(made.renameCalls).toHaveLength(0);
+
+      // "Keep editing" resolves the conflict (the warning banner remains);
+      // the button is usable again with the draft intact.
+      const keep = editor.querySelector<HTMLButtonElement>(".article-editor-conflict-keep")!;
+      await clickButton(keep);
+      expect(editor.querySelector(".article-editor-conflict")).toBeNull();
+      expect(button.disabled).toBe(false);
+      expect(canvas.value).toBe(edited);
     } finally {
       mounted.unmount();
     }

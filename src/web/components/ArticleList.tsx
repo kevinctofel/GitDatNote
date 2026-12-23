@@ -8,6 +8,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import { ApiClient, ApiError } from "../api";
 import {
   ARTICLE_STATUS_LABEL,
@@ -21,6 +22,7 @@ import {
   type ArticleRow,
   type ArticleSortOrder,
 } from "../articles";
+import { buildImageMarkdown, insertImageMarkdown } from "../image-insertion";
 import { useRepository } from "../repo-context";
 import type { ErrorDetail, ShaConflictErrorDetail } from "../../shared/types";
 import {
@@ -36,6 +38,7 @@ import {
   type ParsedPost,
 } from "../../shared/frontMatter";
 import { useShellLayout } from "../shell-layout";
+import { InsertImageDialog } from "./InsertImageDialog";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { generateSlug } from "../../shared/slug";
 import { validateContentPath } from "../../shared/validate";
@@ -947,6 +950,16 @@ function EditorView({
   const seoPanelId = useId();
   const optionsPanelId = useId();
 
+  // Task 6.1: the Insert Image dialog. Opening it captures the canvas
+  // selection so the insertion lands exactly where the caret/selection was;
+  // closing returns focus to the toolbar button. The dialog itself never
+  // writes — insertion splices Markdown into the unsaved draft only.
+  const [imageDialogOpen, setImageDialogOpen] = useState(false);
+  const insertImageButtonRef = useRef<HTMLButtonElement>(null);
+  const savedImageSelectionRef = useRef<{ start: number; end: number } | null>(
+    null,
+  );
+
   // Opening the article places focus on Back (task 3.5 contract).
   useEffect(() => {
     backRef.current?.focus();
@@ -1228,11 +1241,78 @@ function EditorView({
     }, 0);
   }
 
+  // Task 6.1: the Insert Image dialog's open/close/insert handlers. The
+  // dialog never writes to the repository: opening captures the canvas
+  // selection, Insert splices `![alt](url)` into the unsaved draft at that
+  // selection under the same body-write guards as applyFormat/insertLink
+  // (no save, publish, or content write is triggered), and Cancel/Escape
+  // closes with the draft untouched and focus back on the toolbar button.
+  function openImageDialog() {
+    if (
+      !canEdit ||
+      saveState === "saving" ||
+      reloading ||
+      conflict !== null ||
+      renaming
+    )
+      return;
+    const canvas = canvasRef.current;
+    savedImageSelectionRef.current =
+      canvas === null
+        ? null
+        : { start: canvas.selectionStart ?? 0, end: canvas.selectionEnd ?? 0 };
+    setImageDialogOpen(true);
+  }
+
+  function closeImageDialog() {
+    setImageDialogOpen(false);
+    insertImageButtonRef.current?.focus();
+  }
+
+  function insertImageFromDialog(url: string, alt: string) {
+    if (
+      !canEdit ||
+      saveState === "saving" ||
+      reloading ||
+      conflict !== null ||
+      renaming
+    )
+      return;
+    const saved = savedImageSelectionRef.current;
+    const fallback = body.length;
+    const result = insertImageMarkdown(
+      body,
+      saved?.start ?? fallback,
+      saved?.end ?? fallback,
+      buildImageMarkdown(url, alt),
+    );
+    // Restore the caret just past the inserted Markdown. A controlled
+    // textarea's value assignment moves the caret to the end, so the
+    // restore must happen AFTER the commit lands — the previous
+    // setTimeout(0) scheduling raced the commit and sometimes lost
+    // (caret stuck at the end). flushSync makes the commit synchronous,
+    // so the restore below is deterministic.
+    const caret = result.caret;
+    flushSync(() => {
+      setBody(result.text);
+      setImageDialogOpen(false);
+    });
+    const canvas = canvasRef.current;
+    if (canvas !== null) {
+      canvas.focus();
+      canvas.setSelectionRange(caret, caret);
+    }
+  }
+
   // Task 4.5: editor keyboard shortcuts, scoped to the editor root so the
   // shell's shortcuts elsewhere are unaffected. Ctrl/Cmd+S saves,
   // Ctrl/Cmd+Shift+D toggles focus-free, and Ctrl/Cmd+B / I / K apply
   // Markdown formatting to the canvas (write mode only).
   function handleEditorKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    // Task 6.1: while the Insert Image dialog is open it owns the keyboard —
+    // editor shortcuts (save, focus-free, formatting) must not fire from
+    // inside the modal.
+    if (imageDialogOpen) return;
     // Escape exits focus-free mode (restoring the inspector exactly as it
     // was — the open/closed state and tab were never touched).
     if (event.key === "Escape" && focusFree && conflict === null) {
@@ -2151,6 +2231,16 @@ function EditorView({
         </div>
       )}
 
+      {/* Task 6.1: the Insert Image dialog (design §8). Upload and From
+          repository stay visibly unavailable until the image-management API
+          exists; From URL inserts portable `![alt](url)` Markdown into the
+          unsaved draft only — never a save, publish, or repository write. */}
+      <InsertImageDialog
+        open={imageDialogOpen}
+        onCancel={closeImageDialog}
+        onInsert={insertImageFromDialog}
+      />
+
       <div
         className={`article-editor-grid${
           inspectorOpen ? "" : " article-editor-grid--collapsed"
@@ -2255,8 +2345,21 @@ function EditorView({
                 <button
                   type="button"
                   className="article-editor-tool"
-                  disabled
-                  title="Image upload arrives in a later phase."
+                  ref={insertImageButtonRef}
+                  disabled={
+                    !canEdit ||
+                    viewMode !== "write" ||
+                    saveState === "saving" ||
+                    reloading ||
+                    conflict !== null ||
+                    renaming
+                  }
+                  title={
+                    canEdit
+                      ? "Insert an image from a URL."
+                      : (writeBlockedReason ?? undefined)
+                  }
+                  onClick={openImageDialog}
                 >
                   Insert Image
                 </button>

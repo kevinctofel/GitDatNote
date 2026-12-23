@@ -426,7 +426,12 @@ export function finalizePreviewImages(
 
 /**
  * True when `src` is an absolute `http:` or `https:` URL.
+ *
+ * Exported for the Insert Image dialog (task 6.1), which validates its URL
+ * field against exactly this acceptance set: an image inserted here must
+ * render in the preview, and the preview finalizer keeps only http(s) srcs
+ * without whitespace, quotes, or angle brackets.
  */
-function isHttpUrl(src: string): boolean {
+export function isHttpUrl(src: string): boolean {
   return /^https?:\/\/[^\s"'<>]+$/.test(src);
 }
