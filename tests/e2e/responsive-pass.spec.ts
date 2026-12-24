@@ -726,20 +726,31 @@ test.describe("Task 7.1 — responsive & touch pass", () => {
     page,
   }) => {
     // Method (recorded for the task report):
-    // - Browser: Chromium (Playwright), HEADED MODE IS NOT POSSIBLE HERE —
-    //   this environment has no display server ($DISPLAY/$WAYLAND_DISPLAY
-    //   unset), recorded as an explicit gap against the review request.
-    // - Zoom method: CSS `zoom: 2` on the document root — the layout
-    //   mechanism behind browser zoom — starting width 1280px (effective
-    //   640 CSS px). Native browser-zoom UI (Ctrl+= / zoom menu) is not
-    //   scriptable through Playwright/CDP; pinch-zoom is covered separately
-    //   via CDP Emulation.setPageScaleFactor.
+    // - Browser: Chromium (Playwright). HEADED MODE IS AVAILABLE on this
+    //   host (DISPLAY :0 via XWayland; Chromium launched with
+    //   --ozone-platform=x11) — an earlier note here claiming no display
+    //   server was available was wrong and is corrected.
+    // - Zoom method for THIS test: CSS `zoom: 2` on the document root (a
+    //   layout reflow check), starting width 1280px (effective 640 CSS
+    //   px). Pinch-zoom is covered separately via CDP
+    //   Emulation.setPageScaleFactor.
+    // - Native 200% browser zoom was verified SEPARATELY in a headed
+    //   browser: real OS-level key events (XTEST Ctrl+= x5) drove
+    //   Chromium's zoom engine — measured devicePixelRatio 2.0,
+    //   innerWidth 640 — and Chromium's own main menu (Alt+E) showed
+    //   Zoom = 200%. The manual walkthrough at that zoom (Articles;
+    //   editor + inspector; Insert Image; Settings; post-connect
+    //   onboarding; keyboard and pointer operation; a below-the-fold
+    //   control; Save against a mocked PUT) passed with no clipping and
+    //   no unreachable controls.
     // - Known limitation found while writing this test: under CSS zoom this
     //   Chromium build's hit-testing maps pointer events to the wrong
     //   element (elementFromPoint and mouse clicks both land off-target), so
     //   pointer-driven operation cannot be verified at CSS zoom. The flows
     //   below therefore operate the controls by KEYBOARD — coordinate-
-    //   independent, and still real operation of the named actions.
+    //   independent, and still real operation of the named actions. Under
+    //   NATIVE zoom (the separate headed check) pointer hit-targets map
+    //   correctly and were verified with the pointer.
     // - Actions verified: open the inspector overlay and close/re-open it
     //   (Enter on the toggle), open the Insert Image dialog (Enter) and
     //   Escape-close it, reach the below-the-fold Save control (focus
