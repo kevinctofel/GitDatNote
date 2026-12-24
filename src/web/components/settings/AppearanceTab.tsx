@@ -30,10 +30,16 @@ export function AppearanceTab() {
     Math.max(0, PALETTES.indexOf(palette)),
   );
   const swatchRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  // Task 7.2 / design.md §9.6: theme and accent changes are status changes
+  // and must be announced politely. The live region is always mounted (empty
+  // initially) so the first change has a region to update.
+  const [announcement, setAnnouncement] = useState("");
 
   function selectSwatch(index: number): void {
-    setPalette(PALETTES[index]);
+    const next = PALETTES[index];
+    setPalette(next);
     setFocusIndex(index);
+    setAnnouncement(`${paletteLabel(next)} accent applied`);
   }
 
   /** Roving focus within the accent group: arrows (and Home/End) move
@@ -85,7 +91,10 @@ export function AppearanceTab() {
               type="button"
               className="choice theme-choice"
               aria-pressed={mode === option.id}
-              onClick={() => setMode(option.id)}
+              onClick={() => {
+                setMode(option.id);
+                setAnnouncement(`${option.label} theme applied`);
+              }}
             >
               <ThemeIcon mode={option.id} />
               <span className="choice-label">{option.label}</span>
@@ -134,6 +143,11 @@ export function AppearanceTab() {
           ))}
         </div>
       </section>
+
+      {/* Polite status region for theme/accent announcements (task 7.2). */}
+      <p className="sr-only" role="status">
+        {announcement}
+      </p>
     </div>
   );
 }

@@ -302,6 +302,23 @@ describe("Appearance tab (task 1.4)", () => {
     unmount();
   });
 
+  it("announces theme and accent changes through a polite status region (task 7.2)", async () => {
+    const { host, unmount } = await mountSettings();
+    // The live region is always mounted, empty until a change is announced.
+    const region = host.querySelector(".appearance [role='status']");
+    expect(region).not.toBeNull();
+    expect(region?.textContent).toBe("");
+
+    await click(themeChoices(host)[1]); // Dark
+    expect(region?.textContent).toBe("Dark theme applied");
+    expect(rootAttribute("data-theme")).toBe("dark");
+
+    await click(swatches(host)[4]); // Clay
+    expect(region?.textContent).toBe("Clay accent applied");
+    expect(rootAttribute("data-palette")).toBe("clay");
+    unmount();
+  });
+
   it("supports arrow-key navigation within the accent group with one tab stop", async () => {
     const { host, unmount } = await mountSettings();
     const list = swatches(host);

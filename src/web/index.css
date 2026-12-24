@@ -196,7 +196,12 @@ select {
 .api-error-recovery-action {
   margin-right: 0.5rem;
 }
+/* Global focus indicator (design.md §9.2): always the resolved --focus-ring
+ * token, so every palette × mode combination — including the approved Clay
+ * light-mode exception (--accent-strong) — draws its ring from the token
+ * contract. Component-scoped :focus-visible rules override this where they
+ * exist. The pre-7.2 fallback hardcoded #0b5fff and bypassed the token. */
 :focus-visible {
-  outline: 2px solid #0b5fff;
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
