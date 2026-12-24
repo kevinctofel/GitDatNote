@@ -1361,6 +1361,16 @@
   cursor: pointer;
 }
 
+/* Task 7.1: the row action is the Articles screen's primary mobile action —
+   design §7/§9 requires primary mobile touch targets ≥ 44px. The button is a
+   full-width block, so a minimum height grows the tap area without touching
+   the ≥ 1024px desktop layout. */
+@media (max-width: 1023px) {
+  .article-row-action {
+    min-height: 44px;
+  }
+}
+
 /* Hover keeps the current non-color channel (underline on the
    currentColor) — the approved text-primary/surface-panel pairing is
    unchanged. */
@@ -1771,6 +1781,15 @@
   cursor: pointer;
 }
 
+/* Task 7.1: Insert is the dialog's primary action — design §7/§9 requires
+   primary mobile touch targets ≥ 44px (the 24px token floor above stays the
+   general minimum; desktop layout is untouched). */
+@media (max-width: 1023px) {
+  .insert-image-insert {
+    min-height: 44px;
+  }
+}
+
 .insert-image-cancel {
   background: transparent;
   color: var(--text-primary);
@@ -1815,8 +1834,12 @@
 }
 
 .insert-image-checkbox input {
-  width: 1.125rem;
-  height: 1.125rem;
+  /* Task 7.1: the checkbox's own hit area meets the 24px touch-target
+     minimum (it was 1.125rem = 18px). The label wrapper already enforces
+     min-height: var(--touch-target-min); this keeps the input itself
+     compliant as well. */
+  width: 1.5rem;
+  height: 1.5rem;
   accent-color: var(--accent);
   cursor: pointer;
 }

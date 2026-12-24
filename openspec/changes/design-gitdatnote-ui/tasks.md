@@ -85,7 +85,7 @@ The UI read/write flows depend on front-matter capabilities the shared module do
 
 ## Phase 7 — Responsive and accessibility hardening
 
-- [ ] 7.1 Responsive pass across all screens at 320/768/1024/1280: no horizontal overflow, no hover-dependent functions, touch targets ≥24px (primary ≥44px mobile), 200% zoom intact. Verify: scripted layout checks + manual pass.
+- [x] 7.1 Responsive pass across all screens at 320/768/1024/1280: no horizontal overflow, no hover-dependent functions, touch targets ≥24px (primary ≥44px mobile), 200% zoom intact. Verify: scripted layout checks + manual pass.
 - [ ] 7.2 WCAG 2.2 AA acceptance pass against design.md §9: keyboard-only walkthrough, focus visibility, labels, contrast assertions, `aria-live` announcements, reduced-motion behavior, no color-alone information. Verify: checklist documented in the change's `audit.md`; failing items fixed before marking the task done.
 - [ ] 7.3 Extend the Playwright E2E suite (foundation task 5.2) with UI acceptance scenarios: dashboard list/filter/search, editor save/publish, theme persistence, onboarding step validation, image dialog states. Verify: E2E runs green in CI.
 
