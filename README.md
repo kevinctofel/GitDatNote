@@ -5,17 +5,22 @@ GitHub-based blogging accessible to nontechnical creators: write, preview, and
 publish articles directly in a GitHub repository — no local Git workflow
 required.
 
-This repository currently contains the **foundation** of GitDatNote 2.0. It is
-not yet a finished blogging product: the full article editor, turnkey blog
-creation, and the complete publishing workflow are **not yet implemented** (see
+This repository contains a working GitDatNote 2.0 app surface: GitHub
+onboarding, the article dashboard, a Markdown editor with draft/publish,
+appearance settings, and URL-based image insertion. It is not yet a finished
+blogging product — turnkey blog creation, the GitHub Pages publishing
+workflow, and image management remain **deferred** (see
 [Current limitations and next steps](#current-limitations-and-next-steps)).
 
 ## Current implementation status
 
 Implemented today:
 
-- **React frontend** — connection-state UI (loading / connected / disconnected /
-  error) with a GitHub Connect action and a clearly labeled sample-data preview.
+- **React frontend** — app shell with sidebar navigation (Articles / Drafts /
+  Published / Sites / Settings / Help), connection-state UI (loading /
+  connected / disconnected / error), the GitHub Connect action, the four-step
+  onboarding wizard, the article dashboard, the Markdown editor, and the
+  Settings hub with appearance preferences.
 - **Node.js backend** — built-in `http` server (no framework), structured
   request logging, and a standard JSON error envelope.
 - **GitHub App user authorization** — OAuth code flow with PKCE and the
@@ -27,16 +32,33 @@ Implemented today:
   invalidation on rejection.
 - **Repository discovery** — lists the repositories the connected user and the
   GitHub App installation may access, with read/write capability per repo.
-- **GitHub-backed content API** — read, create, and update Markdown files in a
-  repository's content root, with repository-authorization, path-validation,
-  size-limit, and SHA conflict protection.
+- **GitHub-backed content API** — read, create, update, and safely rename
+  Markdown files in a repository's content root, with repository-authorization,
+  path-validation, size-limit, and SHA conflict protection, plus persisted
+  per-repository content-root settings.
 - **Markdown preview** — client-side rendering with sanitized output (see
   [Security architecture](#security-architecture)).
 - **Security boundaries** — CSRF protection, session cookies, repository
   authorization, and sanitized logging (below).
-- **Automated testing** — 800+ unit tests, browser E2E tests, and an offline
-  integration safety suite; a credentialed live-GitHub suite exists behind an
-  explicit opt-in gate (see [Testing](#testing)).
+- **Article dashboard** — lists the Markdown articles in the repository's
+  content root with All / Drafts / Published filter tabs (with counts),
+  client-side search, newest/oldest sorting, text status badges, and
+  front-matter article dates.
+- **Markdown editor** — write/preview canvas, tabbed inspector (Details is
+  functional; SEO and Options are structural), draft creation, save and
+  publish with SHA-conflict protection, safe slug rename, an unsaved-exit
+  guard, and keyboard shortcuts (see [Using the app](#using-the-app)).
+- **Appearance settings** — Light / Dark / System themes and six accent
+  palettes, persisted per browser (Settings → Appearance).
+- **Image insertion (URL only)** — insert Markdown images from validated
+  http(s) URLs with informative alt text or an explicit Decorative mode;
+  upload and repository browsing are deferred until the image API exists
+  (see [Images](#images)).
+- **Automated testing** — Vitest unit/component tests (1,617), Playwright
+  browser E2E tests (166), and an offline integration safety suite (54); a
+  credentialed live-GitHub suite exists behind an explicit opt-in gate (see
+  [Testing](#testing)). These are point-in-time counts; see
+  [Validation and development status](#validation-and-development-status).
 
 ## Prerequisites
 
@@ -74,9 +96,10 @@ npm run dev
 ```
 
 Then open <http://localhost:5173>. Without GitHub App configuration you will
-see the **disconnected state** and can use the "Preview the connected layout
-(sample data)" affordance to see the connected layout with fixture data — no
-live GitHub connection is made and no server credentials are involved.
+see the **disconnected state**, which offers the **Connect GitHub** action and
+the entry point into the four-step site setup (the onboarding wizard). With a
+configured GitHub App, follow the wizard to connect, choose a repository, and
+set the content root — see [Using the app](#using-the-app).
 
 - Backend: `http://127.0.0.1:3000` (default `HOST`/`PORT`)
 - Frontend: `http://localhost:5173`
@@ -228,6 +251,243 @@ With `NODE_ENV=production`, the session cookie is always sent with the
   **restricted token**. Never point it at a production repository (e.g.
   SecondBrain or the GitDatNote source repository). Full instructions and the
   opt-in environment variables are in [`integration/README.md`](integration/README.md).
+
+## Using the app
+
+The sections below describe what the running app actually offers, at the
+commit recorded in [Validation and development
+status](#validation-and-development-status). Capabilities that are not
+implemented are called out as deferred rather than described as if they
+worked.
+
+### Appearance settings
+
+Open **Settings** (gear) in the sidebar navigation. The Settings hub has five
+tabs — General, Appearance, Publishing, GitHub, and About — and **Appearance**
+is the functional one; the others are structural placeholders with deferred
+content.
+
+- **Theme mode:** Light, Dark, or **System** (the default). System follows the
+  operating system's `prefers-color-scheme` setting and updates live while the
+  app is open.
+- **Accent palette:** six palettes — **Lavender** (default), Sage, Ocean,
+  Slate, Clay, and Teal. Every mode card and swatch is a real button with
+  keyboard navigation, and each change updates a polite status live region
+  (`role="status"`) with the selection you made (for example, "Dark theme
+  applied", "Clay accent applied"). Delivery of those announcements inside a
+  real screen reader is unverified — see the accessibility limitations below.
+- **Persistence:** mode and palette are stored per browser in `localStorage`
+  under the key `gitdatnote.appearance.v1` (a `{ mode, palette }` record).
+  There is no server-side profile: another browser (or a cleared profile)
+  starts from the defaults — System theme, Lavender palette.
+
+### Article dashboard
+
+The article list reads the Markdown files under the repository's content root
+(see [Repository and content safety](#repository-and-content-safety)):
+
+- Each row shows the article title, an excerpt, a text **Draft/Published**
+  badge, and the front-matter article date when present. The app does not
+  invent timestamps — the GitHub content API does not expose per-file commit
+  dates.
+- The list's **All / Drafts / Published** filter tabs carry counts; **search**
+  filters the loaded rows client-side (a "Clear search" action appears when
+  nothing matches); **sort** orders by newest or oldest article date, default
+  newest. The sidebar's **Articles**, **Drafts**, and **Published** items
+  provide the corresponding navigation.
+- **New Article** creates a Markdown draft (write access and a valid session
+  are required); the editor opens only after the server confirms creation, and
+  duplicate in-flight creates are suppressed.
+- Honest empty states cover: no articles yet, no search matches, no repository
+  selected, read-only repository, revoked access, and GitHub unavailable.
+
+### Editor
+
+- **Write / Preview** — the header toggle switches between the Markdown source
+  canvas and a sanitized rendered preview (see
+  [Markdown sanitization](#markdown-sanitization)).
+- **Inspector** — a tabbed side panel (a full-height overlay below 1024 px):
+  **Details** is functional (slug, status, description, tags, article date);
+  the article **title** is edited in the editor header, not in Details.
+  **SEO** and **Options** are structural placeholders with deferred content. The
+  **Featured image** control is a clearly disabled placeholder ("Available
+  when image upload is available") — image management is deferred (see
+  [Images](#images)).
+- **Save** writes through the content API with SHA-conflict protection;
+  unrelated front matter is preserved byte-for-byte and the draft/published
+  status is always explicit. **Publish** is a labeled split control and
+  deliberately has no keyboard shortcut.
+- **Rename** — when the repository is writable, the slug field is editable
+  with a clearly labeled **Rename** control. Renaming is rejected while the
+  article has unsaved edits: **save the outstanding edits first** — the app
+  does not auto-save (your slug proposal is kept and applied after the save).
+  The rename itself is an atomic server-side move guarded by the current SHA,
+  and the editor adopts the server's returned path. A `409` SHA conflict
+  surfaces the same conflict dialog as a save — never an automatic merge or
+  overwrite; a destination collision is a different outcome (see below).
+- **Conflict recovery** — two distinct `409` outcomes. A **SHA conflict** (the
+  remote file changed under you) opens a dialog offering **Keep editing** (your
+  local draft is preserved and a visible warning remains) or **Reload** (loads
+  the server's current copy). A **destination collision** (`FILE_EXISTS` —
+  another article already occupies the new filename) cannot be resolved by
+  reloading: the rename is not applied, the attempted slug is kept, and you
+  must choose a different slug — the destination is never overwritten. Reload
+  responses are sequenced: a stale response superseded by a later Reload is
+  discarded, while the current reload response is applied to the draft.
+- **Permissions and errors** — `canWrite` is authoritative: a read-only
+  repository opens the editor read-only ("This repository is read-only for
+  you."), and access revoked mid-edit flips the editor to read-only with an
+  explicit message. Failed saves and publishes report the server's error
+  honestly — the draft and your edits are kept. A retry control appears only
+  when the server's error envelope marks the failure retryable (a local
+  front-matter parse failure is not retryable — retrying cannot fix content);
+  retrying repeats the failed operation — a failed save retries its write, a
+  failed reload retries its read. An unsaved-changes guard confirms before
+  leaving with unsaved work.
+
+#### Keyboard shortcuts
+
+Editor shortcuts apply while focus is inside the editor and are suppressed
+while the Insert Image dialog is open (the dialog owns the keyboard). The
+save, formatting, and focus-free shortcuts additionally require an editable
+editor — `handleEditorKeyDown` returns early in read-only mode (`Escape`
+still exits focus-free mode):
+
+| Keys | Action |
+|---|---|
+| `Ctrl/Cmd+S` | Save — intercepted in the editable editor; an intentional no-op when there is nothing to save or a save is blocked. In read-only mode the handler returns before the save branch, so the key is not intercepted |
+| `Ctrl/Cmd+B` | Bold the selection (write mode, body canvas) |
+| `Ctrl/Cmd+I` | Italicize the selection (write mode, body canvas) |
+| `Ctrl/Cmd+K` | Insert or edit a link (write mode, body canvas) |
+| `Ctrl/Cmd+Shift+D` | Toggle focus-free mode (body canvas) |
+| `Escape` | Leave focus-free mode |
+
+There is no Publish shortcut (the labeled split Publish control only), and
+`Ctrl/Cmd+P` is deliberately left unbound so the browser's Print behavior is
+preserved. Insert Image has no reserved shortcut.
+
+### GitHub onboarding and repository configuration
+
+The four-step onboarding wizard, entered from the disconnected state, walks
+through:
+
+1. **Connect GitHub** — starts the existing OAuth authorization flow; the
+   wizard advances only after the server confirms the connection.
+2. **Choose a repository** — the authoritative repository list with honest
+   capabilities: each repository is badged *read & write*, *read-only*, or
+   *no access* from its actual permissions. Repositories without read access
+   remain selectable, but the wizard blocks progression (Next stays
+   disabled), explains the missing access, and offers **Refresh repository
+   list** as the recovery control; progress stays blocked until a refreshed
+   list confirms read access for the same repository. If read access is
+   revoked mid-flow, the same access-revoked panel and recovery apply.
+3. **Configure the publishing site** — content root and image directory
+   inputs, validated client-side (no absolute paths, traversal, or NUL
+   bytes).
+   - The **content root** is a **persisted setting**: saving stores a
+     per-repository override via
+     `PUT /api/repos/{owner}/{repo}/settings/content-root`, and the summary
+     states whether the root is unsaved, saved on the server, or the server
+     default. Without a saved override, a repository resolves to the built-in
+     default **`src/posts`**; any existing repository-relative directory (for
+     example `Articles`) can be saved as the root. The server re-validates
+     every save, and article writes carry a per-repository
+     `contentRootRevision` token so a stale root cannot silently write
+     elsewhere (see [Repository and content
+     safety](#repository-and-content-safety)).
+   - The **image directory** is a **proposed-only draft** in this version: it
+     is not persisted ("The image directory is proposed only — it is not
+     persisted in this version."), and persistence awaits the image API.
+4. **You're ready** — a summary of the connected account, repository, and
+   configuration that distinguishes proposed from server-confirmed values,
+   then opens the real Articles dashboard. No step reports success for
+   persistence that did not happen.
+
+### Images
+
+- **Insert Image** (editor toolbar; no reserved shortcut) opens on the
+  **From URL** tab: paste an http(s) URL and insert Markdown with
+  **informative alt text** (required; whitespace-only counts as blank), or
+  check **Decorative image** to insert an explicitly empty alt. Toggling
+  Decorative off restores informative text typed earlier. Insertion URLs are
+  validated more strictly than the preview's own acceptance set: the
+  validator shares the preview pipeline's absolute http(s) checks and layers
+  on an explicit nonempty authority, platform URL parsing (a hostname is
+  required; host-less forms and malformed ports are rejected), balanced
+  parentheses, and Markdown-destination safety (no backslashes or control
+  characters). Anything the dialog inserts is therefore also preview-safe,
+  but not every preview-safe URL is insertable.
+- **Upload** and **From repository** are **disabled**: shown with an
+  "Unavailable" note and inert (not clickable), so the limitation is visible
+  rather than hidden.
+- The **caption, filename, dimensions, size, and preview** controls in the
+  dialog are likewise disabled placeholders in this version.
+- **Existing Markdown images preview safely:** external http(s) URLs are
+  rendered as authored — without requiring a recognized filename extension —
+  while repository-relative references are served through the app's
+  authenticated image route (resolved against the article's directory) only
+  when the final path has a supported image extension (`png`, `jpg`, `jpeg`,
+  `gif`, `webp`). Every other reference — data URLs, `javascript:`,
+  protocol-relative URLs, repository-relative files with an unsupported or
+  missing extension, and traversal or absolute paths — is dropped before the
+  preview is inserted.
+- **Image-management functionality is deferred until the image API exists:**
+  there is no upload, no repository image browsing, no featured-image
+  editing, and no caption or metadata support yet.
+
+### Responsive and accessibility behavior
+
+- **Layouts** — mobile (< 640 px), tablet (640–1023 px), and desktop
+  (≥ 1024 px). The inspector becomes a full-height overlay below 1024 px; the
+  onboarding wizard stacks below 640 px. No horizontal overflow was observed
+  at 320, 768, 1024, or 1280 px in real Chromium.
+- **Keyboard and focus** — acceptance verification observed every action
+  reachable and operable by keyboard; a 2 px focus ring (≥ 3:1 contrast in
+  both themes) marked the focused control; dialogs and the inspector overlay
+  contained and restored focus; `Escape` closed drawers and dialogs; list
+  rows, filter tabs, and row menus are semantic, keyboard-navigable controls.
+  These are observed acceptance-verification results, not universal
+  accessibility guarantees.
+- **Touch and zoom** — acceptance verification measured touch targets at
+  ≥ 24 px (primary targets ≥ 44 px on mobile), found no hover-only
+  functionality, observed 200 % zoom preserving layout and function with no
+  horizontal scroll, and confirmed `prefers-reduced-motion` disables
+  transitions and animated decoration.
+- **Scope and limitations** — accessibility verification in this change is
+  **structural and DOM-level only** (ARIA roles and attributes, live-region
+  text, focus containment, measured computed style, and contrast assertions
+  per palette × mode). **No assistive-technology interoperability testing was
+  performed** — no screen reader was run and axe-core is not installed by
+  design — so actual AT behavior (announcement delivery, reading order,
+  name/role computation inside a real screen reader) remains unverified.
+  **GitDatNote does not claim full WCAG 2.2 AA conformance.** The recorded
+  criterion results and limitations live in the change's
+  [audit.md](openspec/changes/design-gitdatnote-ui/audit.md).
+
+## Validation and development status
+
+Point-in-time record of the verification state for the app surface described
+above (recorded 2026-12-24 at commit
+`349909259361a8e324cf78fb9e7a6ad4f5576375` on `feat/gitdatnote-2`):
+
+- **Hosted CI (GitHub Actions, workflow "CI"):** run
+  [51649050878](https://github.com/kevinctofel/GitDatNote/actions/runs/51649050878)
+  completed **success on the first attempt** at that commit. Both matrix jobs
+  (Node.js 24 and Node.js 26) ran lint → typecheck (web + server) → Vitest →
+  web build → server build → Playwright browser install → browser E2E, all
+  green: **Playwright 166/166** in both jobs and **Vitest 1,616 passed + 1
+  pre-existing conditional skip** in both jobs. This is the hosted-CI evidence
+  whose verification the OpenSpec task 7.3 note recorded as pending; the run
+  above closes that record (the pending statement is preserved there as the
+  historical state at task completion).
+- **Local results (distinct from hosted CI):** Vitest **1617/1617** (42 test
+  files), Playwright **166/166** with `CI=1` and `--workers=2` (the review
+  mandate passes the flag; `playwright.config.ts` pins `workers: 1` and was
+  not modified), and the offline integration safety suite **54/54**.
+- The offline integration suite is a **local-only gate** — hosted CI has no
+  step for it. The single conditional Vitest skip
+  (`tests/unit/server/session.test.ts`) is environment-conditional and
+  pre-existing (the baseline run reports identical counts).
 
 ## Security architecture
 
@@ -385,19 +645,35 @@ and tests. Claims are limited to what the current code actually does.
 
 ## Current limitations and next steps
 
-The foundation is verified and tested, but GitDatNote 2.0 is **not yet a
-finished blogging product**:
+GitDatNote 2.0 now includes a working app surface — onboarding, the article
+dashboard, the Markdown editor with draft/publish, appearance settings, and
+URL-based image insertion — but it is **not yet a finished blogging product**:
 
-- **No article editor UI** — the content API (read/create/update with SHA
-  conflict protection) is implemented and tested, but there is no
-  user-facing editor yet.
 - **No turnkey blog creation** — the App intentionally cannot create
   repositories; users work with repositories they already have access to.
-- **No full publishing workflow** — the connected view is a layout preview
-  with sample data; writing and publishing flows arrive in later changes.
+  Starter-template provisioning is a later change.
+- **No full publishing workflow** — articles publish by updating their
+  front-matter status and committing to the repository, but there is no
+  GitHub Pages deployment status, job log, or retry flow in the app yet.
+- **Image management is deferred until the image API exists** — no device
+  upload, no repository image browsing, no featured-image editing, and no
+  caption, filename, dimension, size, or metadata support. The Insert Image
+  dialog's Upload and From repository options are visibly disabled, and the
+  editor's Featured image control states "Available when image upload is
+  available."
+- **The image directory setting is proposed-only** — it is not persisted in
+  this version (the content root is persisted).
+- **Placeholder tabs** — the inspector's SEO and Options tabs and the
+  Settings hub's General, Publishing, GitHub, and About tabs are structural
+  placeholders with deferred content.
 - The current authorization flow does not yet use `GITHUB_APP_ID` or
   `GITHUB_APP_PRIVATE_KEY` (reserved for App-level operations such as
   repository creation, out of scope for this change).
+- **Accessibility verification is structural and DOM-level only** — no
+  assistive-technology interoperability testing was performed and no full
+  WCAG 2.2 AA conformance is claimed (see
+  [Using the app](#using-the-app) and the change's `audit.md`).
 
-See the OpenSpec change `modernize-gitdatnote-foundation` for the tracked
-plan.
+The tracked plan for this work lives in the OpenSpec change
+`design-gitdatnote-ui`; the earlier `modernize-gitdatnote-foundation` change
+is complete and archived under `openspec/changes/archive/`.

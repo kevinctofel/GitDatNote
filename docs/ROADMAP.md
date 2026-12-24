@@ -2,6 +2,8 @@
 
 The initial active change deliberately establishes **foundation only**. Following capabilities are **planned, not yet implemented or approved**. Write separate OpenSpec proposals and deltas for each after finishing the preceding slice.
 
+> **Status update (2026-12-24):** the table below is preserved as the historical plan. The foundation change (`modernize-gitdatnote-foundation`) is complete and archived, and the order-2 slice was implemented by the change `design-gitdatnote-ui` (the suggested id `implement-article-editor` was not used): article dashboard, Markdown editor with front matter and draft/publish, onboarding wizard, appearance settings, and URL-based image insertion with responsive/accessibility hardening. Image upload and management remain **deferred until the image API exists**; orders 3–5 remain planned, and order 6's stabilization overlaps with delivered work but its exit gate (a nontechnical first-publish usability test) has not been performed. See the change's `tasks.md` for the authoritative task state.
+
 | Order | Suggested change id | Target | Exit gate |
 |---|---|---|---|
 | 1 | modernize-gitdatnote-foundation | TypeScript app baseline, minimal secure backend, GitHub connection, repo content adapter, tests | Authorized file read/write against controlled test repo, secure session and conflict handling |
