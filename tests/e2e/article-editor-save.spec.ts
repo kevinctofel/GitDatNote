@@ -680,6 +680,177 @@ Edited draft body.
     await expect(shaLabel(page)).toContainText("sha-after-save");
   });
 
+  test("a failed Publish never claims success: the pill stays Draft, the edits survive, and retry publishes for real (task 7.3)", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    let putCount = 0;
+    const puts: CapturedPut[] = [];
+    const apiMutations: { method: string; path: string }[] = [];
+    page.on("request", (request) => {
+      if (
+        request.url().includes("/api/") &&
+        request.method() !== "GET" &&
+        request.method() !== "HEAD"
+      ) {
+        apiMutations.push({
+          method: request.method(),
+          path: new URL(request.url()).pathname,
+        });
+      }
+    });
+    await routeSession(page, true);
+    await routeRepos(page, true);
+    await routeContent(page, BLOG_FILES);
+    await page.route(`**/api/repos/${OWNER}/${BLOG}/content`, (route) => {
+      if (!capturePut(route, puts)) return route.fallback();
+      putCount += 1;
+      if (putCount === 1) {
+        return route.fulfill({
+          status: 502,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: {
+              code: "GITHUB_UNAVAILABLE",
+              message: "GitHub is unreachable right now.",
+              retryable: true,
+              status: 502,
+            },
+          }),
+        });
+      }
+      return route.fulfill(okUpdate("sha-after-publish"));
+    });
+    // v1 review item 3 (task 7.2 fixture-isolation pattern): the awaited
+    // catch-all is registered AFTER the fixtures above, so Playwright
+    // consults it FIRST (routes match in reverse registration order; this
+    // spec registers no beforeEach fixtures). The exact intended mutation
+    // (PUT of the article content) and the fixture GET paths delegate via
+    // route.fallback() to those earlier handlers; every other /api/
+    // request is recorded and blocked, so no unexpected API call or stray
+    // mutation can escape detection.
+    const unexpected: string[] = [];
+    const strayMutations: string[] = [];
+    await page.route(/\/api\//, async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const method = request.method();
+      const key = `${method} ${url.pathname}${url.search}`;
+      if (
+        method === "PUT" &&
+        url.pathname === `/api/repos/${OWNER}/${BLOG}/content`
+      ) {
+        await route.fallback();
+        return;
+      }
+      if (method !== "GET" && method !== "HEAD") {
+        strayMutations.push(key);
+        await route.abort("blockedbyclient");
+        return;
+      }
+      if (
+        url.pathname === "/api/session" ||
+        url.pathname === "/api/repositories" ||
+        (url.pathname === `/api/repos/${OWNER}/${BLOG}/content` &&
+          url.searchParams.has("path"))
+      ) {
+        await route.fallback();
+        return;
+      }
+      unexpected.push(key);
+      await route.abort("blockedbyclient");
+    });
+    await openArticlesAndSelectBlog(page);
+    await openEditorFor(page, "Alpha: First Post");
+
+    // The article starts as a draft; nothing flips before the API
+    // actually succeeds.
+    await expect(
+      page.locator(".article-editor-status-pill--draft"),
+    ).toHaveText("Draft");
+    await canvas(page).fill("# Alpha\n\nEdited draft body, publishing.\n");
+    await publishButton(page).click();
+
+    // The failed publish reports the server message honestly: no
+    // "Saved ✓", no Published pill, and the edits are intact.
+    await expect(statusLine(page)).toHaveText("Save failed.");
+    const banner = page.locator(".article-editor-save-error");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("GitHub is unreachable right now.");
+    await expect(
+      page.locator(".article-editor-status-pill--published"),
+    ).toHaveCount(0);
+    await expect(
+      page.locator(".article-editor-status-pill--draft"),
+    ).toHaveText("Draft");
+    await expect(canvas(page)).toHaveValue(
+      "# Alpha\n\nEdited draft body, publishing.\n",
+    );
+    await expect(publishButton(page)).toBeEnabled();
+
+    // The FAILED initial Publish PUT already carried the exact publish
+    // payload (v1 review item 2): repository destination and article
+    // path, the edited content, expectedSha, contentRootRevision, the
+    // Publish commit message, and the CSRF header — the failure happened
+    // in transit, not in the request.
+    await expect.poll(() => puts.length).toBe(1);
+    const first = puts[0]!;
+    expect(first.method).toBe("PUT");
+    expect(new URL(first.url).pathname).toBe(
+      `/api/repos/${OWNER}/${BLOG}/content`,
+    );
+    expect(first.headers["x-csrf-token"]).toBe(CSRF_TOKEN);
+    expect(JSON.parse(first.body ?? "null")).toEqual({
+      path: "alpha.md",
+      content: `---\ntitle: "Alpha: First Post"\ndescription: "The very first article."\ndate: 2026-01-05\n---\n# Alpha\n\nEdited draft body, publishing.\n`,
+      expectedSha: "sha-x",
+      message: 'Publish "Alpha: First Post"',
+      contentRootRevision: 0,
+    });
+
+    // Retry issues the real publish request and only then flips state.
+    await banner.locator(".article-editor-save-retry").click();
+    await expect.poll(() => putCount).toBe(2);
+    const retry = JSON.parse(puts[1]!.body ?? "null");
+    // The retry PUT carries the exact repository destination too (v1
+    // review item 2): both the failed initial PUT and this retry.
+    expect(new URL(puts[1]!.url).pathname).toBe(
+      `/api/repos/${OWNER}/${BLOG}/content`,
+    );
+    expect(retry).toEqual({
+      path: "alpha.md",
+      content: `---\ntitle: "Alpha: First Post"\ndescription: "The very first article."\ndate: 2026-01-05\n---\n# Alpha\n\nEdited draft body, publishing.\n`,
+      expectedSha: "sha-x",
+      message: 'Publish "Alpha: First Post"',
+      contentRootRevision: 0,
+    });
+    expect(puts[1]!.headers["x-csrf-token"]).toBe(CSRF_TOKEN);
+    await expect(statusLine(page)).toHaveText("Saved ✓");
+    await expect(
+      page.locator(".article-editor-status-pill--published"),
+    ).toHaveText("Published");
+    await expect(
+      page.locator(".article-editor-status-pill--draft"),
+    ).toHaveCount(0);
+    await expect(shaLabel(page)).toContainText("sha-after-publish");
+
+    // Exactly the two intended content PUTs and no other mutation.
+    expect(putCount).toBe(2);
+    expect(puts.every((put) => put.method === "PUT")).toBe(true);
+    expect(apiMutations.length).toBe(2);
+    expect(
+      apiMutations.every(
+        (call) =>
+          call.method === "PUT" &&
+          call.path === `/api/repos/${OWNER}/${BLOG}/content`,
+      ),
+    ).toBe(true);
+    // The blocking catch-all recorded nothing else: no unexpected API
+    // request and no stray mutation anywhere in the flow.
+    expect(unexpected, "no unexpected API requests").toEqual([]);
+    expect(strayMutations, "no stray mutations").toEqual([]);
+  });
+
   test("an unparseable file is a warning naming the file: the other rows render, no content is echoed, no PUT", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     let putCount = 0;

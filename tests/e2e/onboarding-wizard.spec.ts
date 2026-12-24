@@ -314,6 +314,157 @@ test.describe("four-step GitHub onboarding (task 5.1, browser E2E)", () => {
     ).toBeVisible();
   });
 
+  test("a repository without read access cannot be used to bypass the authorization prerequisites (task 7.3)", async ({
+    page,
+  }) => {
+    await routeSession(page, true);
+    // A deterministic list mixing a readable writable repository with one
+    // the account cannot read at all — a valid, nonempty repository
+    // identity (v1 review item 1): octo-tester/restricted. The shared
+    // fixture has no unreadable repository, so this test routes its own
+    // list. The recovery refresh serves the SAME identity with read access
+    // restored; a release gate holds that refresh in flight so "Next
+    // remains blocked until readable access is confirmed" is observed
+    // deterministically — no fixed sleeps.
+    const RESTRICTED = {
+      owner: "octo-tester",
+      name: "restricted",
+      contentRoot: "src/posts",
+      canRead: false,
+      canWrite: false,
+      private: false,
+    };
+    const READABLE = {
+      owner: "octo-tester",
+      name: "blog",
+      contentRoot: "src/posts",
+      canRead: true,
+      canWrite: true,
+      private: false,
+    };
+    let listCalls = 0;
+    let releaseRefresh: () => void = () => {};
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    await page.route(/\/api\/repositories/, async (route) => {
+      listCalls += 1;
+      const repos =
+        listCalls === 1
+          ? [RESTRICTED, READABLE]
+          : [{ ...RESTRICTED, canRead: true }, READABLE];
+      if (listCalls > 1) await refreshGate;
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(repos),
+      });
+    });
+    const api = trackApiRequests(page);
+    await routeContentRootSetting(page);
+    // v1 review item 3 (task 7.2 fixture-isolation pattern): the awaited
+    // catch-all is registered AFTER the fixtures above, so Playwright
+    // consults it FIRST (routes match in reverse registration order; these
+    // specs register no beforeEach fixtures). The exact fixture paths
+    // delegate via route.fallback() to those earlier handlers; every other
+    // /api/ request is recorded and blocked, so no unexpected API call can
+    // escape detection.
+    const unexpected: string[] = [];
+    const mutations: string[] = [];
+    await page.route(/\/api\//, async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const method = request.method();
+      const key = `${method} ${url.pathname}${url.search}`;
+      if (method !== "GET" && method !== "HEAD") {
+        mutations.push(key);
+        await route.abort("blockedbyclient");
+        return;
+      }
+      if (
+        url.pathname === "/api/session" ||
+        url.pathname === "/api/repositories" ||
+        /\/settings\/content-root$/.test(url.pathname)
+      ) {
+        await route.fallback();
+        return;
+      }
+      unexpected.push(key);
+      await route.abort("blockedbyclient");
+    });
+
+    await page.goto("/");
+    await openWizard(page);
+    await expectStep(page, "Choose a repository");
+
+    // The unreadable repository is listed honestly under its real identity
+    // with a "no access" badge — never presented as usable.
+    const restrictedOption = page
+      .locator("li.onboarding-repo-option")
+      .filter({ hasText: "octo-tester/restricted" });
+    await expect(restrictedOption).toBeVisible();
+    await expect(restrictedOption).toContainText("no access");
+
+    // Selecting it explicitly selects the radio, and progression stays
+    // gated: Next remains disabled because read access is unavailable
+    // (selectedRepoConfirmed requires a confirmed read permission).
+    const restrictedRadio = restrictedOption.getByRole("radio");
+    await restrictedRadio.check();
+    await expect(restrictedRadio).toBeChecked();
+    await expect(
+      page.getByRole("button", { name: "Next" }),
+    ).toBeDisabled();
+
+    // The access-revoked explanation and guidance are displayed with the
+    // provider's existing recovery control — the same authorized refresh
+    // the load-failure banner uses, issuing exactly one more
+    // GET /api/repositories. No new endpoint, no authorization bypass.
+    const revoked = page.locator(".onboarding-access-revoked");
+    await expect(revoked).toBeVisible();
+    await expect(revoked).toContainText("no longer has read access to");
+    await expect(revoked).toContainText("octo-tester/restricted");
+    await expect(revoked).toContainText("then refresh the list");
+    const refreshButton = revoked.getByRole("button", {
+      name: "Refresh repository list",
+    });
+
+    // Restore read access for the SAME repository identity through the
+    // displayed refresh control. While the refreshed list is in flight the
+    // selection is unconfirmed (status "loading"), so Next stays blocked.
+    await refreshButton.click();
+    await expect(
+      page.getByRole("button", { name: "Next" }),
+    ).toBeDisabled();
+
+    // The refreshed list confirms read access for octo-tester/restricted —
+    // the provider adopts changed permissions for the same owner/name —
+    // and only then does progression unlock and the alert clear.
+    releaseRefresh();
+    await expect(
+      page.getByRole("button", { name: "Next" }),
+    ).toBeEnabled();
+    await expect(revoked).toHaveCount(0);
+    await page.getByRole("button", { name: "Next" }).click();
+    await expectStep(page, "Configure the publishing site");
+
+    // Reads only: the initial list plus exactly the one recovery refresh,
+    // every observed API call a GET, nothing unexpected, and no
+    // state-changing request anywhere. This test stops at the Configure
+    // step — Configure is the wizard's step, NOT the Articles dashboard.
+    // The actual dashboard handoff and saved content-root configuration
+    // are verified by tests/e2e/onboarding-completion.spec.ts ("a valid
+    // selection completes ... and opens the real Articles dashboard with
+    // the selection retained"; "an unsaved content-root change blocks
+    // completion: ... the dashboard opens with the saved configuration") —
+    // referenced, not duplicated.
+    expect(api.calls.every((call) => call.method === "GET")).toBe(true);
+    expect(
+      api.calls.filter((call) => call.path === "/api/repositories"),
+    ).toHaveLength(2);
+    expect(unexpected, "no unexpected API requests").toEqual([]);
+    expect(mutations, "no mutations").toEqual([]);
+  });
+
   test("keyboard focus follows step changes", async ({ page }) => {
     await routeSession(page, true);
     await routeRepos(page);

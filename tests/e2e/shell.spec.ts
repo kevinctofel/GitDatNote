@@ -28,6 +28,44 @@ async function routeSignedOutSession(page: Page): Promise<void> {
   );
 }
 
+/**
+ * Task 7.3 v1 review (item 3): the task 7.2 fixture-isolation pattern for
+ * the signed-out shell — a single awaited catch-all API handler dispatched
+ * by exact pathname and method. The signed-out shell may only probe
+ * GET /api/session (answered with the real server's exact signed-out
+ * contract); every other /api/ request is recorded and blocked, so no
+ * unexpected request or mutation can escape detection. It is registered
+ * as the ONLY /api/ route in the test, and these specs register no
+ * beforeEach fixtures, so Playwright route-handler registration order is
+ * not a factor.
+ */
+async function routeSignedOutIsolation(
+  page: Page,
+): Promise<{ unexpected: string[]; mutations: string[] }> {
+  const log = { unexpected: [] as string[], mutations: [] as string[] };
+  await page.route(/\/api\//, async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const key = `${request.method()} ${url.pathname}${url.search}`;
+    if (request.method() !== "GET" && request.method() !== "HEAD") {
+      log.mutations.push(key);
+      await route.abort("blockedbyclient");
+      return;
+    }
+    if (url.pathname === "/api/session") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ connected: false }),
+      });
+      return;
+    }
+    log.unexpected.push(key);
+    await route.abort("blockedbyclient");
+  });
+  return log;
+}
+
 test.describe("application shell", () => {
   test("no horizontal overflow at 320/768/1024/1280 px", async ({ page }) => {
     for (const width of VIEWPORTS) {
@@ -444,5 +482,158 @@ test.describe("application shell", () => {
         page.evaluate(() => getComputedStyle(document.body).backgroundColor),
       )
       .toBe("rgb(247, 246, 250)");
+  });
+
+  test("theme and accent selections persist across a browser reload with matching selected states (task 7.3)", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // Appearance is browser-local: prove the persistence contract needs
+    // no backend (the spec's "No new persistence backend" requirement)
+    // with the task 7.2 fixture-isolation pattern — the awaited
+    // catch-all below serves only the signed-out session probe and
+    // records and blocks every other /api/ request.
+    const apiLog = await routeSignedOutIsolation(page);
+    await page.goto("/");
+    await page.locator(".shell-sidebar .settings-entry").click();
+    await expect(page.locator("#settings-hub")).toBeVisible();
+    await page
+      .locator("#settings-hub button", { hasText: "Appearance" })
+      .click();
+
+    const darkCard = page.locator(".theme-choice", { hasText: "Dark" });
+    const sageSwatch = page.locator(".accent-grid .swatch", {
+      hasText: "Sage",
+    });
+
+    // Immediate application: the root attributes, pressed states, and
+    // Current markers all agree with the selection.
+    await darkCard.click();
+    await sageSwatch.click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.documentElement.dataset.theme),
+      )
+      .toBe("dark");
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.documentElement.dataset.palette),
+      )
+      .toBe("sage");
+    await expect(darkCard).toHaveAttribute("aria-pressed", "true");
+    await expect(sageSwatch).toHaveAttribute("aria-pressed", "true");
+    await expect(darkCard.locator(".choice-current")).toHaveText("Current");
+    await expect(
+      sageSwatch.locator(".choice-current"),
+    ).toHaveText("Current");
+    // The persisted preference is the documented versioned local key.
+    await expect
+      .poll(async () => {
+        const raw = await page.evaluate(() =>
+          window.localStorage.getItem("gitdatnote.appearance.v1"),
+        );
+        return raw === null ? null : JSON.parse(raw);
+      })
+      .toEqual({ mode: "dark", palette: "sage" });
+
+    // A real browser reload keeps both selections: tokens, selected
+    // states, and the storage contract all survive.
+    await page.reload();
+    await page.locator(".shell-sidebar .settings-entry").click();
+    await page
+      .locator("#settings-hub button", { hasText: "Appearance" })
+      .click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.documentElement.dataset.theme),
+      )
+      .toBe("dark");
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.documentElement.dataset.palette),
+      )
+      .toBe("sage");
+    await expect(darkCard).toHaveAttribute("aria-pressed", "true");
+    await expect(sageSwatch).toHaveAttribute("aria-pressed", "true");
+    await expect(darkCard.locator(".choice-current")).toHaveText("Current");
+    await expect(
+      sageSwatch.locator(".choice-current"),
+    ).toHaveText("Current");
+    await expect
+      .poll(() =>
+        page.evaluate(() => getComputedStyle(document.body).backgroundColor),
+      )
+      .toBe("rgb(23, 22, 27)");
+
+    // Appearance changes never touch the backend: the only served API
+    // request is the signed-out session probe. The blocking catch-all
+    // recorded nothing — no unexpected API request, no mutation.
+    expect(apiLog.unexpected, "no unexpected API requests").toEqual([]);
+    expect(apiLog.mutations, "no mutations").toEqual([]);
+  });
+
+  test("System mode follows the OS appearance live while explicit modes override it (task 7.3)", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // Task 7.3 v1 review (item 3): the same awaited catch-all isolation —
+    // this flow must not touch any API beyond the signed-out probe.
+    const apiLog = await routeSignedOutIsolation(page);
+    await page.goto("/");
+    // Default state: System with no stored data. With the OS reporting
+    // dark, the app renders dark tokens without any explicit selection.
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect
+      .poll(() =>
+        page.evaluate(() => getComputedStyle(document.body).backgroundColor),
+      )
+      .toBe("rgb(23, 22, 27)");
+    // The System contract: no data-theme attribute, so the OS media
+    // query rule applies.
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          document.documentElement.hasAttribute("data-theme"),
+        ),
+      )
+      .toBe(false);
+
+    // Explicit Light overrides the OS: the attribute returns and the
+    // app stays light while the OS reports dark.
+    await page.locator(".shell-sidebar .settings-entry").click();
+    await page
+      .locator("#settings-hub button", { hasText: "Appearance" })
+      .click();
+    await page.locator(".theme-choice", { hasText: "Light" }).click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.documentElement.dataset.theme),
+      )
+      .toBe("light");
+    await expect
+      .poll(() =>
+        page.evaluate(() => getComputedStyle(document.body).backgroundColor),
+      )
+      .toBe("rgb(247, 246, 250)");
+
+    // Returning to System removes the attribute again and follows the
+    // current OS preference (dark here) without a reload.
+    await page.locator(".theme-choice", { hasText: "System" }).click();
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          document.documentElement.hasAttribute("data-theme"),
+        ),
+      )
+      .toBe(false);
+    await expect
+      .poll(() =>
+        page.evaluate(() => getComputedStyle(document.body).backgroundColor),
+      )
+      .toBe("rgb(23, 22, 27)");
+
+    // No unexpected API request and no mutation anywhere in the flow.
+    expect(apiLog.unexpected, "no unexpected API requests").toEqual([]);
+    expect(apiLog.mutations, "no mutations").toEqual([]);
   });
 });

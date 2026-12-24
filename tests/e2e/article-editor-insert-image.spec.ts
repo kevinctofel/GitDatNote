@@ -312,6 +312,68 @@ test.describe("article editor Insert Image (task 6.1) — real sanitizer in a re
     expect(writes).toEqual([]);
   });
 
+  test("the Cancel button closes the dialog like Escape: the draft is unchanged and focus returns to the toolbar button (task 7.3)", async ({
+    page,
+  }) => {
+    const writes = trackContentWrites(page);
+    // v1 review item 3 (task 7.2 fixture-isolation pattern): this file's
+    // beforeEach registered routeConnectedFixtures BEFORE the test body,
+    // so this awaited catch-all — registered last — is consulted FIRST for
+    // every /api/ request (Playwright matches routes in reverse
+    // registration order). The exact fixture paths (session probe,
+    // repository list, content reads) delegate via route.fallback() to
+    // those earlier handlers; every other /api/ request is recorded and
+    // blocked. The trackContentWrites listener alone only sees /api/repos/
+    // mutations — with this catch-all, no unexpected API call can escape
+    // detection.
+    const unexpected: string[] = [];
+    const mutations: string[] = [];
+    await page.route(/\/api\//, async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const method = request.method();
+      const key = `${method} ${url.pathname}${url.search}`;
+      if (method !== "GET" && method !== "HEAD") {
+        mutations.push(key);
+        await route.abort("blockedbyclient");
+        return;
+      }
+      if (
+        url.pathname === "/api/session" ||
+        url.pathname === "/api/repositories" ||
+        (url.pathname === `/api/repos/${OWNER}/${BLOG}/content` &&
+          url.searchParams.has("path"))
+      ) {
+        await route.fallback();
+        return;
+      }
+      unexpected.push(key);
+      await route.abort("blockedbyclient");
+    });
+    const editor = await openEditor(page);
+    const insertImage = editor.getByRole("button", { name: "Insert Image" });
+    const sourceBefore = await editor.locator(".article-editor-canvas").inputValue();
+
+    await insertImage.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await dialog.locator('.insert-image-input[inputmode="url"]').fill(IMAGE_URL);
+
+    // The Cancel button (the Escape test above proves the keyboard path;
+    // this proves the labeled button affordance is wired to the same
+    // close-and-restore behavior).
+    await dialog.locator(".insert-image-cancel").click();
+    await expect(dialog).toHaveCount(0);
+    await expect(editor.locator(".article-editor-canvas")).toHaveValue(sourceBefore);
+    await expect(insertImage).toBeFocused();
+    // Zero repository mutations (the existing check) AND zero unexpected
+    // API requests AND zero blocked mutations (the v1 review item 3
+    // catch-all above): the Cancel flow is purely local.
+    expect(writes).toEqual([]);
+    expect(unexpected, "no unexpected API requests").toEqual([]);
+    expect(mutations, "no mutations").toEqual([]);
+  });
+
   test("an empty URL is rejected with announced, specific feedback and inserts nothing", async ({ page }) => {
     const writes = trackContentWrites(page);
     const editor = await openEditor(page);
