@@ -139,3 +139,78 @@ Five documentation corrections from the v1 review, each re-verified against sour
 3. **Image-validation wording** — `validateInsertImageUrl` (`src/web/image-insertion.ts`) shares the preview's `isHttpUrl` acceptance set and layers stricter checks (explicit nonempty authority checked before the platform parser, `new URL` hostname/port validation, balanced parentheses, no backslashes or control characters); repository-relative preview references require a supported extension (`png`/`jpg`/`jpeg`/`gif`/`webp`), while external http(s) URLs keep their authored value with no extension requirement. README no longer claims the two acceptance sets are identical.
 4. **Accessibility wording** — theme/accent changes "update" the polite `role="status"` region (delivery inside a real screen reader remains unverified); keyboard/focus/touch/zoom claims are framed as observed acceptance-verification results, not universal guarantees. The explicit limitations (structural/DOM-level verification, no screen-reader interoperability testing, no full WCAG 2.2 AA conformance claim) are preserved verbatim.
 5. **Preserved** — the v1 coverage, the hosted-CI reconciliation (run 51649050878), the historical task 7.3 record, and all prior exports are unchanged; `gitdatnote-task-8.1-review-v1.diff` preserved untouched.
+---
+
+## Task 8.2 — original design artifact preservation record (2026-12-24)
+
+Status: **recorded for independent review — the Task 8.2 checkbox remains unchecked pending review.** Documentation-only task; the only file changed by this task is this `audit.md`. No production code, tests, dependencies, CI configuration, or normative specifications were modified; neither design artifact was regenerated, edited, moved, or replaced.
+
+### Design artifacts and their roles
+
+| Artifact | Role |
+|---|---|
+| `docs/Design/GitDatNote 2.0 UI Showcase.png` | **Primary visual authority** for the GitDatNote 2.0 UI — the design reference cited by the task 7.2 acceptance pass recorded above. |
+| `docs/Design/GitDatNote 2.0 Vision Analysis.txt` | **Supporting vision analysis** for that design. |
+
+Both artifacts are already committed to the development branch (tracked in Git); recording that fact is the canonical Task 8.2 requirement, and this section is that record.
+
+### Preservation verification (read-only Git and filesystem operations, 2026-12-24)
+
+Executed on `review/task-8.2`, cut from the verified baseline `355478eb3c2902fff1e6952f610afe75ea9b67f6` (the live `origin/feat/gitdatnote-2` tip was confirmed equal to it before branching).
+
+| Property | `GitDatNote 2.0 UI Showcase.png` | `GitDatNote 2.0 Vision Analysis.txt` |
+|---|---|---|
+| Repository-relative path | `docs/Design/GitDatNote 2.0 UI Showcase.png` | `docs/Design/GitDatNote 2.0 Vision Analysis.txt` |
+| Tracking status | tracked; `git status` clean | tracked; `git status` clean |
+| File size | 1,487,034 bytes | 3,896 bytes |
+| SHA-256 (working tree) | `43850a847a56710efb7c3bdb60e2a13271901741473665f1c13588fbf5b756c5` | `156da3640774bbd44b2e461ced6814f711d817442a866b02105f300e2fc38cfc` |
+| Git blob SHA at baseline `355478eb…` | `31985262c2bf78450d752d24646995ea88195398` | `a58d47b57c9a24e6c648e91a28446b257b09849a` |
+| Git blob SHA now (`git hash-object`) | equal to baseline | equal to baseline |
+| Earliest introducing commit | `8938192ce637ff1d38db9dabb414f9df76ff2cef` (2026-11-04, "Define GitDatNote 2.0 UI design and experience") | same commit |
+| Git blob SHA at the introducing commit | equal to current | equal to current |
+| Intervening commits changing the artifact | none — `git log --follow` lists exactly one commit per file | none |
+
+Directory-level cross-check: `git log --diff-filter=AMDR -- 'docs/Design/'` across the full 127-commit branch history lists exactly one commit ever touching `docs/Design/` — the introducing commit `8938192`. No add, modify, rename, or delete of either artifact (or anything else under `docs/Design/`) has occurred anywhere in this repository's committed history.
+
+The computed SHA-256 values match the full hashes recorded in the established prior verification records (the task 7.3/8.1 preservation inventories). The expected prefixes (`43850a84…`, `156da364…`) were confirmed against freshly computed full hashes, never inferred from the prefixes. Hash checkpoints: a pre-task snapshot was recorded before this section was written; the post-verification re-hash (after this task's validation battery) is confirmed in the task handoff report.
+
+### Confirmation
+
+- Neither artifact was generated, edited, moved, renamed, or replaced during the `design-gitdatnote-ui` change or by this task: the only committed version of either file in the repository's full history is the one introduced by `8938192` (2026-11-04), which predates every task of this change, and both paths are clean in the working tree.
+- This task's scope is `audit.md` only; `tasks.md` is untouched and the Task 8.2 checkbox remains `- [ ]` pending independent review.
+
+### Limitations of the historical verification
+
+- Provenance is established from this repository's local history (127 commits; first commit `6ae9476…` "Initial", 2023-11-09). The claim "unchanged since `8938192`" is bounded by that history; any provenance outside this repository is not independently verified here.
+- Verification is content-hash based (SHA-256 and Git blob SHAs); no pixel-level or semantic re-inspection of the PNG was performed — the task records preservation, not a re-review of the design content.
+- `git log --follow` rename detection is heuristic; the directory-level `--diff-filter=AMDR` check compensates, since it would catch any add/modify/rename/delete under `docs/Design/` regardless of per-file rename tracking.
+- Commit and blob SHAs are computed locally against the current clone; the introducing commit was not cross-checked against remote-side attestations or signatures for this task.
+
+### Independent review passed; finalization record (2026-12-24)
+
+- Independent review of this preservation record **passed**. The reviewer retrieved both design artifacts from GitHub, verified the full SHA-256 hashes recorded above, confirmed byte-identical content at the introducing commit `8938192ce637ff1d38db9dabb414f9df76ff2cef` and at the current development baseline `355478eb3c2902fff1e6952f610afe75ea9b67f6`, and applied the approved review patch `gitdatnote-task-8.2-review-v1.diff` (6,227 bytes, SHA-256 `32ed20da65dceb8c796f7369ea8ed45bbfc141940e71f68144d03e67c7677b35`; scope `audit.md` only, +46/−0) at the baseline, reproducing this file byte-identically (applied SHA-256 `77c6a81e71b961c43c676b8edf84aedc37299125fec0b1a700381ca18b754e7b`).
+- Sole-file clarification: `audit.md` was the sole file in the reviewed implementation patch. `tasks.md` is not part of the reviewed patch; it is updated only during this authorized finalization (Task 8.2 and historical Task 4.4 checkboxes plus Done annotations). The historical statement above that "`tasks.md` is untouched" described the state of the reviewed patch, not the finalization.
+- Wording clarification on modification history: neither design artifact has been modified since its introducing commit — both were **added** by `8938192ce637ff1d38db9dabb414f9df76ff2cef` ("Define GitDatNote 2.0 UI design and experience", 2026-11-04) and are unmodified since; the "no intervening commits" verification means unmodified since introduction, not that no initial addition occurred.
+- Artifact integrity re-verified at finalization (2026-12-24): `docs/Design/GitDatNote 2.0 UI Showcase.png` — 1,487,034 bytes, SHA-256 `43850a847a56710efb7c3bdb60e2a13271901741473665f1c13588fbf5b756c5`, blob `31985262c2bf78450d752d24646995ea88195398`; `docs/Design/GitDatNote 2.0 Vision Analysis.txt` — 3,896 bytes, SHA-256 `156da3640774bbd44b2e461ced6814f711d817442a866b02105f300e2fc38cfc`, blob `a58d47b57c9a24e6c648e91a28446b257b09849a`. Both tracked, working tree clean, blob SHAs equal to baseline and to the introducing commit.
+- Verification-records factual note (to avoid conflation in any record citing run `51683281550`): hosted CI run 51683281550 (on `355478eb…`, Node 24 + 26) reported **1,616 Vitest tests passed and one pre-existing environment-conditional test skipped** in `tests/unit/server/session.test.ts`; separately, the workflow's **failure-only Playwright artifact-upload step was skipped because the jobs succeeded** (an upload-condition skip, not a test skip). Local Vitest runs in this repository report **1,617 tests passed with no skips**. These are three distinct facts; no historical record is rewritten by this note.
+
+### Historical Task 4.4 reconciliation — completion-record omission (2026-12-24)
+
+During this finalization, Task 4.4's `tasks.md` checkbox was found unchecked although its implementation is committed and its regression coverage passes. Classified as a **historical completion-record omission**: the bookkeeping was never performed when the work landed; there is no implementation or regression-coverage gap (searches for `- [x] 4.4` and `Done (Task 4.4)` in the `tasks.md` history are empty; the line dates to `8938192…`).
+
+- Original implementation commit: `ca4aa618676f874b8494122c8a33a3cbe227a88c` — "Handle article editor conflicts and save failures (task 4.4)" — verified an ancestor of baseline `355478eb…` (`git merge-base --is-ancestor` → 0). Scope: 5 files, +1,554/−42 (`src/web/api.ts` +5; `src/web/components/ArticleList.tsx` +380; `src/web/components/article-list.css` +73; `tests/e2e/article-editor-conflict.spec.ts` new, 415 lines; `tests/web/article-list.test.tsx` +723). The in-app navigation guard `src/web/unsaved-exit-guard.ts` landed with the Task 4.3 follow-up, so the mapping below targets the current committed implementation.
+- Requirement: canonical `tasks.md` 4.4 text (editor error states per `design.md` §5.4, lines 221–236; "Error states" bullet at line 229) plus `design.md` §5.4's unsaved-change protection and save-status requirements.
+- Requirement-to-evidence mapping (all 11 behaviors verified against the live tree; implementation anchors in `src/web/components/ArticleList.tsx` unless noted):
+  1. Unsaved-change indicator → save-status indicator / status pill JSX (~:2010–2075); asserted via "Unsaved changes" in `tests/e2e/article-editor-save.spec.ts` :283/:330/:973/:989, `article-editor-responsive.spec.ts` :472/:498, `article-editor-insert-image.spec.ts` :269/:516.
+  2. `beforeunload` protection → wiring at ~:1880–1935 (add/remove :1891/:1893); `tests/web/unsaved-exit-guard.test.tsx`; component assertions `tests/web/article-list.test.tsx` :4933/:4957.
+  3. In-app navigation guard → `confirmUnsavedExit` in `src/web/unsaved-exit-guard.ts`, wired at ~:1880–1935; same tests.
+  4. Saving/saved/failed-save states → `saveState`/`SaveState` + failure banner (`role="alert"`, `article-editor-error`); component describe "article editor — Task 4.4 error states" `tests/web/article-list.test.tsx` :5116 (10 tests).
+  5. Network interruption, retry, edit preservation → failed/retry path ~:1455–1570; `tests/e2e/article-editor-save.spec.ts` :617 "a failed save announces the server message with a working retry and loses no edits" (361 ms).
+  6. Revoked access / write protection → `REPO_NOT_ALLOWED` / `readOnly` branch ~:1455–1570; component + e2e coverage above.
+  7. `409 SHA_CONFLICT` dialog reachable with a mocked 409 → `SHA_CONFLICT` handling (6 sites) + conflict-dialog JSX ~:2180–2245; `tests/web/article-list.test.tsx` :5116 describe (mocked-409 tests); `tests/e2e/article-editor-conflict.spec.ts` (new, 415 lines).
+  8. "Keep editing" preserves draft and baseline SHA → state semantics ~:870–935 + handler ~:1745–1800; component tests.
+  9. Explicit Reload retrieves current content and adopts the matching SHA → settle effect ~:1040–1070 + adoption/failure handling ~:1800–1878; component + `article-editor-conflict.spec.ts`.
+  10. No automatic merging or unsafe overwrite → conflict-response `currentSha` carried for display only (~:862–866: "the editor never adopts it to retry the local draft against a newer file"); server-side `expectedSha`-guarded PUT with 409 on conflict: `tests/unit/server/content-endpoint.test.ts` "File update (Task 4.4) — SHA-protected PUT" (:1983).
+  11. Publication failure preserves the confirmed publication status → `confirmedStatus`/publication handling; `tests/e2e/article-editor-save.spec.ts` :683 "the pill stays Draft, the edits survive, and retry publishes for real" (383 ms).
+- Concurrency-safeguard clarification (required distinction): the `currentSha` returned in a `409` conflict response is **displayed only** — the editor never adopts it to retry the local draft against a newer file (~:862–866). Only the explicit **Reload** request returns current repository content whose **matching SHA** the editor adopts for the next write (~:1800–1878). The existing safeguards (server `expectedSha` guard, 409 on mismatch, no automatic merge/overwrite) are preserved, not weakened, to satisfy a literal reading of the historical wording.
+- Focused verification results (re-derived 2026-12-24, fresh runs — not reused counts): Vitest `npx vitest run tests/web/unsaved-exit-guard.test.tsx tests/web/article-list.test.tsx tests/unit/server/content-endpoint.test.ts` → exit 0, **3 files, 262 passed (262)** (4.41 s); Playwright `CI=1 npx playwright test tests/e2e/article-editor-conflict.spec.ts tests/e2e/article-editor-save.spec.ts` → exit 0, **21 passed** (8.2 s), 1 worker, 0 `ECONNREFUSED`. No stop trigger: all requirements verified; the unchecked box was a bookkeeping omission only.
